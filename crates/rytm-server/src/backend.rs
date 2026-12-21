@@ -13,15 +13,17 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 
+use rytm_core::{ApplyHardwareSetupRequest, HardwareDiagnosis};
 use rytm_core::{
     AccountStatus, AdaptivePalette, AppAxis, AppConfig, ApprovePlaylistProposalRequest,
     ApprovePlaylistProposalResponse, AudioDeviceInfo, CacheSummary, ChannelSubscription,
-    ChannelVideosPage, DiscoveryFeed, EqSettings, HiddenRecommendation, ListeningStats,
-    LyricsBundle, MusicChartsData, MusicHomeData, MusicSearchResults, MusicShelfPlaylist,
-    PlaybackSnapshot, Playlist, PlaylistProposal, PopularMix, ProposePlaylistRequest, QueueState,
-    SleepTimerStatus, SponsorSegment, TalkTranslateRequest, TalkTranslateResponse,
-    TalkTranslateStatus, Track, UpdateStatus, VideoDetails, VideoItem, VideoProgressItem,
-    VideoStreamCatalog, WaveformUpdate, YouTubeComment, YouTubeHomeData,
+    ChannelVideosPage, ChordChartUpdate, DiscoveryFeed, EqSettings, HiddenRecommendation,
+    ListeningStats, LyricsBundle, MusicChartsData, MusicHomeData, MusicSearchResults,
+    MusicShelfPlaylist, PlaybackSnapshot, Playlist, PlaylistProposal, PopularMix,
+    ProposePlaylistRequest, QueueState, SheetSageStatus, SleepTimerStatus, SponsorSegment,
+    TalkTranslateRequest, TalkTranslateResponse, TalkTranslateStatus, Track, UpdateStatus,
+    VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, WaveformUpdate, YouTubeComment,
+    YouTubeHomeData,
 };
 use serde::{Deserialize, Serialize};
 
@@ -271,6 +273,13 @@ pub trait RytmBackend: Send + Sync + 'static {
     }
     /// Load the persisted [`AppConfig`].
     fn get_config(&self) -> BoxedFut<'_, BackendResult<AppConfig>>;
+
+    fn hardware_diagnosis(&self) -> BoxedFut<'_, BackendResult<HardwareDiagnosis>>;
+
+    fn apply_hardware_setup(
+        &self,
+        req: ApplyHardwareSetupRequest,
+    ) -> BoxedFut<'_, BackendResult<AppConfig>>;
     /// Persist and return a new [`AppConfig`].
     fn update_config(&self, config: AppConfig) -> BoxedFut<'_, BackendResult<AppConfig>>;
 
@@ -546,6 +555,10 @@ pub trait RytmBackend: Send + Sync + 'static {
     fn play(&self, request: PlayRequest) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>>;
     /// `POST /api/player/pause`.
     fn pause(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>>;
+    /// Pauses only while `video_id` is the video in the player, and returns the player as it
+    /// is afterwards. The check and the pause are one step. A caller that reads the player
+    /// first and pauses second can pause the video that started in between.
+    fn pause_video(&self, video_id: String) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>>;
     /// `POST /api/player/resume`.
     fn resume(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>>;
     /// `POST /api/player/next`.
@@ -735,6 +748,24 @@ pub trait RytmBackend: Send + Sync + 'static {
         artist: Option<String>,
         duration_ms: Option<u64>,
     ) -> BoxedFut<'_, BackendResult<LyricsBundle>>;
+    /// `GET /api/lyrics/:id?refresh=true&title=..&artist=..&duration_ms=..`.
+    fn refresh_lyrics(
+        &self,
+        id: String,
+        title: Option<String>,
+        artist: Option<String>,
+        duration_ms: Option<u64>,
+    ) -> BoxedFut<'_, BackendResult<LyricsBundle>> {
+        self.lyrics(id, title, artist, duration_ms)
+    }
+    /// `PUT /api/lyrics/:id/instrumental`.
+    fn set_lyrics_instrumental(
+        &self,
+        _track_id: String,
+        _instrumental: bool,
+    ) -> BoxedFut<'_, BackendResult<LyricsBundle>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
     /// `GET /api/lyrics/:id/offset`.
     fn get_lyrics_offset(&self, _track_id: String) -> BoxedFut<'_, BackendResult<i64>> {
         Box::pin(async { Ok(0) })
@@ -753,6 +784,26 @@ pub trait RytmBackend: Send + Sync + 'static {
         _track_id: String,
     ) -> BoxedFut<'_, BackendResult<Option<WaveformUpdate>>> {
         Box::pin(async { Ok(None) })
+    }
+    /// `GET /api/tracks/{id}/chord-chart?transcribe=..`.
+    fn track_chord_chart(
+        &self,
+        _track_id: String,
+        _transcribe: bool,
+    ) -> BoxedFut<'_, BackendResult<Option<ChordChartUpdate>>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// `GET /api/sheetsage/status`.
+    fn sheetsage_status(&self) -> BoxedFut<'_, BackendResult<SheetSageStatus>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `POST /api/sheetsage/start`.
+    fn sheetsage_start(&self) -> BoxedFut<'_, BackendResult<SheetSageStatus>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `POST /api/sheetsage/stop`.
+    fn sheetsage_stop(&self) -> BoxedFut<'_, BackendResult<SheetSageStatus>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
     }
     /// `GET /api/sponsorblock/:id?axis=..`.
     fn sponsorblock(

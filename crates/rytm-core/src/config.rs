@@ -13,7 +13,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::types::{AppConfig, CustomThemeConfig, EqSettings};
+use crate::types::{AppConfig, CinemaPreferences, CustomThemeConfig, EqSettings};
 
 /// Folder name used under the OS config directory in normal installs.
 pub const APP_DIR_NAME: &str = "RustYouTubeMusic";
@@ -117,10 +117,52 @@ pub fn normalize_output_device(id: Option<&str>) -> Option<&str> {
         .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("default"))
 }
 
+pub fn parse_sheetsage_loopback_endpoint(raw: &str) -> Option<(&str, Option<u16>)> {
+    let (scheme, authority) = raw.trim().split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    let (host, port) = if authority.ends_with(']') {
+        (authority, None)
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let port = port.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        (host, Some(port))
+    } else {
+        (authority, None)
+    };
+    let host = if host.eq_ignore_ascii_case("localhost") {
+        "localhost"
+    } else if matches!(host, "127.0.0.1" | "[::1]") {
+        host
+    } else {
+        return None;
+    };
+    Some((host, port))
+}
+
 pub fn sanitize_config(config: &mut AppConfig) {
     sanitize_config_floats(config);
     config.audio_output_device =
         normalize_output_device(config.audio_output_device.as_deref()).map(str::to_owned);
+    config.cinema.caption_size_percent =
+        CinemaPreferences::nearest_caption_size(config.cinema.caption_size_percent);
+    let ep = config.sheetsage.endpoint.trim();
+    config.sheetsage.endpoint = if parse_sheetsage_loopback_endpoint(ep).is_none() {
+        crate::DEFAULT_SHEETSAGE_ENDPOINT.to_string()
+    } else {
+        ep.to_string()
+    };
+    config.sheetsage.threads = config.sheetsage.threads.min(32);
+    if config.sheetsage.idle_unload_secs != 0 {
+        config.sheetsage.idle_unload_secs = config.sheetsage.idle_unload_secs.clamp(60, 86_400);
+    }
 }
 
 /// Replaces non-finite (`NaN`/`Infinity`) floats with field defaults and clamps
@@ -404,6 +446,44 @@ bass_boost = 0.0
         assert_eq!(cfg.waveform_fx_mode, WaveformFxMode::Dynamic);
         assert!(cfg.bluetooth_music_mode);
         assert_eq!(cfg.stage, crate::StagePreferences::default());
+        assert!(cfg.cinema.autoplay);
+        assert_eq!(cfg.cinema.caption_size_percent, 100);
+        assert!(cfg.cinema.ambient_mode);
+    }
+
+    #[test]
+    fn cinema_preferences_survive_a_cold_start() {
+        let dir = temp_dir("cinema");
+        let manager = ConfigManager::from_dir(&dir);
+        let mut cfg = AppConfig {
+            cinema: CinemaPreferences {
+                autoplay: false,
+                caption_size_percent: 150,
+                ambient_mode: false,
+            },
+            ..AppConfig::default()
+        };
+        manager.save(&cfg).unwrap();
+        assert_eq!(ConfigManager::from_dir(&dir).load().unwrap(), cfg);
+        for (requested, expected) in [(0, 50), (120, 100), (130, 150), (260, 300), (9_000, 400)] {
+            cfg.cinema.caption_size_percent = requested;
+            manager.save(&cfg).unwrap();
+            assert_eq!(
+                manager.load().unwrap().cinema.caption_size_percent,
+                expected
+            );
+        }
+        let partial: CinemaPreferences =
+            toml::from_str("autoplay = false\nlater_setting = 'future'").unwrap();
+        assert_eq!(
+            partial,
+            CinemaPreferences {
+                autoplay: false,
+                ..CinemaPreferences::default()
+            }
+        );
+        std::fs::remove_file(manager.config_path()).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
@@ -431,6 +511,18 @@ bass_boost = 0.0
         let newer: StagePreferences =
             toml::from_str("visualizer = 'hologram'\nlyrics = 'future'").unwrap();
         assert_eq!(newer, StagePreferences::default());
+        cfg.stage.lyrics = LyricsDisplayMode::ChordChart;
+        cfg.stage.focus_lyrics = LyricsDisplayMode::ChordChart;
+        cfg.sheetsage.enabled = true;
+        cfg.sheetsage.threads = 99;
+        cfg.sheetsage.endpoint = "  ".to_string();
+        manager.save(&cfg).unwrap();
+        let reloaded = manager.load().unwrap();
+        assert_eq!(reloaded.stage.lyrics, LyricsDisplayMode::ChordChart);
+        assert_eq!(reloaded.stage.focus_lyrics, LyricsDisplayMode::ChordChart);
+        assert!(reloaded.sheetsage.enabled);
+        assert_eq!(reloaded.sheetsage.threads, 32);
+        assert_eq!(reloaded.sheetsage.endpoint, crate::DEFAULT_SHEETSAGE_ENDPOINT);
         std::fs::remove_file(manager.config_path()).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
@@ -608,5 +700,44 @@ surface_alpha = -inf
         assert_eq!(leftover_temps, 0);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hardware_setup_toml_roundtrip_and_legacy_defaults() {
+        use crate::{AudioOptimizationProfile, SheetSageBackendTier};
+
+        let mut legacy: toml::Table =
+            toml::from_str(&toml::to_string(&AppConfig::default()).unwrap()).unwrap();
+        legacy.remove("hardware_setup_completed");
+        let sheetsage = legacy.get_mut("sheetsage").unwrap().as_table_mut().unwrap();
+        sheetsage.remove("idle_unload_secs");
+        sheetsage.insert("enabled".into(), toml::Value::Boolean(true));
+        let legacy: AppConfig = toml::from_str(&toml::to_string(&legacy).unwrap()).unwrap();
+        assert!(legacy.sheetsage.enabled);
+        assert!(!legacy.hardware_setup_completed);
+        assert_eq!(legacy.audio_profile, None);
+        assert_eq!(legacy.sheetsage.idle_unload_secs, 300);
+        assert_eq!(legacy.sheetsage.preferred_tier, None);
+
+        let mut config = AppConfig::default();
+        AudioOptimizationProfile::WirelessSafe.apply_to(&mut config);
+        config.sheetsage.idle_unload_secs = 777;
+        config.sheetsage.preferred_tier = Some(SheetSageBackendTier::Mps);
+        let parsed: AppConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert!(parsed.hardware_setup_completed);
+        assert_eq!(parsed.audio_profile, config.audio_profile);
+        assert_eq!(parsed.sheetsage, config.sheetsage);
+    }
+
+    #[test]
+    fn clamps_idle_unload_without_enabling_a_disabled_timeout() {
+        let mut config = AppConfig::default();
+        for (raw, expected) in [
+            (0, 0), (1, 60), (59, 60), (61, 61), (86_400, 86_400), (u32::MAX, 86_400),
+        ] {
+            config.sheetsage.idle_unload_secs = raw;
+            sanitize_config(&mut config);
+            assert_eq!(config.sheetsage.idle_unload_secs, expected);
+        }
     }
 }

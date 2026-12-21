@@ -435,6 +435,8 @@ pub struct LyricLine {
 pub struct LyricsBundle {
     pub track_id: String,
     pub synced: bool,
+    #[serde(default)]
+    pub instrumental: bool,
     pub source: String,
     pub lines: Vec<LyricLine>,
     pub plain: Option<String>,
@@ -569,7 +571,56 @@ fn clean_lyric_text(raw: &str, allow_newlines: bool, max_chars: usize) -> String
     out
 }
 
+fn is_instrumental_placeholder(raw: &str) -> bool {
+    let mut s = raw.trim();
+    while s.starts_with('[')
+        && let Some(end) = s.find(']')
+    {
+        let tag = &s[1..end];
+        let is_ts = tag.len() >= 4
+            && tag.contains(':')
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b':' || b == b'.');
+        if is_ts {
+            s = s[end + 1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "[instrumental]"
+            | "(instrumental)"
+            | "instrumental"
+            | "インストゥルメンタル"
+            | "インスト"
+    )
+}
+
 impl LyricsBundle {
+    pub fn empty(track_id: impl Into<String>, source: impl Into<String>) -> Self {
+        Self {
+            track_id: track_id.into(),
+            synced: false,
+            instrumental: false,
+            source: source.into(),
+            lines: Vec::new(),
+            plain: None,
+        }
+    }
+
+    pub fn instrumental(track_id: impl Into<String>, source: impl Into<String>) -> Self {
+        Self {
+            track_id: track_id.into(),
+            synced: false,
+            instrumental: true,
+            source: source.into(),
+            lines: Vec::new(),
+            plain: None,
+        }
+    }
+
     /// Enforce strict structural and byte budgets on untrusted lyric payloads:
     /// at most 1,000 lines, 500 characters per line, 100 words per line, and
     /// 128 KiB total text, stripping control characters and keeping timestamps
@@ -645,6 +696,44 @@ impl LyricsBundle {
             if !trimmed.is_empty() {
                 self.plain = Some(trimmed);
             }
+        }
+
+        if !self.instrumental {
+            let line_texts: Vec<&str> = self
+                .lines
+                .iter()
+                .map(|line| line.text.trim())
+                .filter(|text| !text.is_empty())
+                .collect();
+            let plain_lines: Vec<&str> = self
+                .plain
+                .as_deref()
+                .map(|plain| {
+                    plain
+                        .lines()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let lines_are_placeholder = !line_texts.is_empty()
+                && line_texts.iter().all(|text| is_instrumental_placeholder(text));
+            let plain_is_placeholder = !plain_lines.is_empty()
+                && plain_lines
+                    .iter()
+                    .all(|text| is_instrumental_placeholder(text));
+            if (lines_are_placeholder && (plain_lines.is_empty() || plain_is_placeholder))
+                || (line_texts.is_empty() && plain_is_placeholder)
+            {
+                self.instrumental = true;
+            }
+        }
+
+        if self.instrumental {
+            self.synced = false;
+            self.lines.clear();
+            self.plain = None;
+            return;
         }
 
         if self.lines.is_empty() {
@@ -1171,6 +1260,7 @@ impl VisualizerMode {
 #[serde(rename_all = "snake_case")]
 pub enum LyricsDisplayMode {
     Kinetic,
+    ChordChart,
     #[default]
     #[serde(other)]
     Calm,
@@ -1192,6 +1282,38 @@ impl Default for StagePreferences {
             lyrics: LyricsDisplayMode::Calm,
             focus_lyrics: LyricsDisplayMode::Kinetic,
             font_scale: 1.0,
+        }
+    }
+}
+
+/// What the Cinema player remembers between runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CinemaPreferences {
+    pub autoplay: bool,
+    pub caption_size_percent: u16,
+    pub ambient_mode: bool,
+}
+
+impl CinemaPreferences {
+    /// The caption sizes the player offers, in percent.
+    pub const CAPTION_SIZES: [u16; 7] = [50, 75, 100, 150, 200, 300, 400];
+
+    /// The offered caption size closest to `percent`.
+    pub fn nearest_caption_size(percent: u16) -> u16 {
+        Self::CAPTION_SIZES
+            .into_iter()
+            .min_by_key(|size| size.abs_diff(percent))
+            .unwrap_or(100)
+    }
+}
+
+impl Default for CinemaPreferences {
+    fn default() -> Self {
+        Self {
+            autoplay: true,
+            caption_size_percent: 100,
+            ambient_mode: true,
         }
     }
 }
@@ -1241,9 +1363,17 @@ pub struct AppConfig {
     #[serde(default)]
     pub talk_translate: TalkTranslateConfig,
     #[serde(default)]
+    pub sheetsage: crate::SheetSageConfig,
+    #[serde(default)]
+    pub hardware_setup_completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_profile: Option<crate::AudioOptimizationProfile>,
+    #[serde(default)]
     pub waveform_fx_mode: WaveformFxMode,
     #[serde(default)]
     pub stage: StagePreferences,
+    #[serde(default)]
+    pub cinema: CinemaPreferences,
 }
 
 impl Default for AppConfig {
@@ -1283,8 +1413,12 @@ impl Default for AppConfig {
             update_include_prereleases: true,
             window_placement: WindowPlacementConfig::default(),
             talk_translate: TalkTranslateConfig::default(),
+            sheetsage: crate::SheetSageConfig::default(),
+            hardware_setup_completed: false,
+            audio_profile: None,
             waveform_fx_mode: WaveformFxMode::Dynamic,
             stage: StagePreferences::default(),
+            cinema: CinemaPreferences::default(),
         }
     }
 }
@@ -1346,6 +1480,7 @@ pub enum WsEvent {
     AiStep(serde_json::Value),
     LyricsUpdated(LyricsBundle),
     WaveformUpdated(WaveformUpdate),
+    ChordChartUpdated(crate::ChordChartUpdate),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1886,6 +2021,7 @@ mod tests {
             minutes: Some(1),
             remaining_ms: 60_000,
             fading: false,
+            fired: false,
         };
         let prog_dec: VideoProgressItem =
             serde_json::from_str(&serde_json::to_string(&prog).unwrap()).unwrap();
@@ -1898,6 +2034,50 @@ mod tests {
         let old_status: SleepTimerStatus = serde_json::from_value(legacy).unwrap();
         assert_eq!(old_status.minutes, None);
         assert_eq!(old_status.remaining_ms, 60_000);
+        assert!(!old_status.fired);
+    }
+
+    #[test]
+    fn a_sleep_timer_report_only_grows_a_field_when_the_timer_fired() {
+        let running = SleepTimerStatus {
+            active: true,
+            mode: "countdown".to_string(),
+            minutes: Some(1),
+            remaining_ms: 60_000,
+            fading: false,
+            fired: false,
+        };
+        // What every client has always been sent.
+        assert_eq!(
+            serde_json::to_value(WsEvent::SleepTimer(running)).unwrap(),
+            serde_json::json!({
+                "type": "sleep_timer",
+                "payload": {
+                    "active": true,
+                    "mode": "countdown",
+                    "minutes": 1,
+                    "remaining_ms": 60_000,
+                    "fading": false
+                }
+            })
+        );
+        let fired = WsEvent::SleepTimer(SleepTimerStatus {
+            mode: "off".to_string(),
+            fired: true,
+            ..SleepTimerStatus::default()
+        });
+        let sent = serde_json::to_value(&fired).unwrap();
+        assert_eq!(
+            sent["payload"],
+            serde_json::json!({
+                "active": false,
+                "mode": "off",
+                "remaining_ms": 0,
+                "fading": false,
+                "fired": true
+            })
+        );
+        assert_eq!(serde_json::from_value::<WsEvent>(sent).unwrap(), fired);
     }
 
     #[test]
@@ -1951,6 +2131,7 @@ mod tests {
         let mut bundle = LyricsBundle {
             track_id: "truncated".into(),
             synced: true,
+            instrumental: false,
             source: "test".into(),
             lines,
             plain: None,
@@ -1968,6 +2149,7 @@ mod tests {
         let mut bundle = LyricsBundle {
             track_id: "t-html".to_string(),
             synced: true,
+            instrumental: false,
             source: "lrclib".to_string(),
             lines: vec![
                 LyricLine {

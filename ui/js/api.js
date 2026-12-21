@@ -22,6 +22,39 @@
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
   }
 
+  function previewChordChart(durationMs) {
+    const barMs = 3200;
+    const downbeats = [];
+    for (let ms = 0; ms < durationMs; ms += barMs) downbeats.push(ms);
+    const progression = [["E♭M7"], ["Fm7"], ["B♭7"], ["E♭M7"], ["Cm7"], ["F7"], ["Fm7", "B♭7"], ["B♭7sus4", "B♭7", "E♭/G"]];
+    const chords = downbeats.flatMap((start, bar) => {
+      const names = progression[bar % progression.length];
+      const step = Math.floor(barMs / names.length);
+      return names.map((label, i) => ({ start_ms: start + i * step, end_ms: start + (i + 1) * step, label }));
+    });
+    const scale = [63, 65, 67, 70, 72];
+    const melody = downbeats.flatMap((start, bar) => [0, 800, 1600, 2400].map((offset, beat) => (
+      { start_ms: start + offset, end_ms: start + offset + 560, pitch: scale[(bar * 3 + beat) % scale.length] }
+    )));
+    const plan = [["intro", 4], ["verse", 8], ["prechorus", 4], ["chorus", 8], ["interlude", 4], ["chorus", 8], ["outro", 4]];
+    const sections = [];
+    for (let bar = 0, part = 0; bar < downbeats.length; bar += plan[part % plan.length][1], part++) {
+      const [label, bars] = plan[part % plan.length];
+      sections.push({ label, start_ms: downbeats[bar], end_ms: Math.min(durationMs, downbeats[bar] + bars * barMs) });
+    }
+    return {
+      version: 1,
+      duration_ms: durationMs,
+      bpm: 75,
+      key_label: "E♭ major",
+      meter_label: "4/4",
+      downbeats_ms: downbeats,
+      chords: chords.filter((chord) => chord.start_ms < durationMs),
+      melody: melody.filter((note) => note.end_ms <= durationMs),
+      sections
+    };
+  }
+
   function makePreviewState() {
     const tracks = [
       {
@@ -243,6 +276,9 @@
       videos,
       palettes,
       audioDevices,
+      instrumentalTracks: new Set(),
+      chordCharts: new Set(),
+      sheetsageRunning: false,
       config: {
         locale: "auto",
         theme: "studio-noir",
@@ -278,7 +314,16 @@
         hide_shorts: true,
         waveform_fx_mode: "dynamic",
         auto_check_updates: true,
-        update_include_prereleases: true
+        update_include_prereleases: true,
+        sheetsage: {
+          enabled: false,
+          endpoint: "http://127.0.0.1:17862",
+          auto_start: true,
+          auto_switch_no_lyrics: true,
+          prefetch_next: true,
+          threads: 0
+        },
+        stage: { visualizer: "aurora", lyrics: "calm", focus_lyrics: "kinetic", font_scale: 1.0 }
       },
       snapshot: {
         axis: "music",
@@ -753,6 +798,8 @@
     // ---- Health & Settings ----
     getHealth() { return this.request("GET", "/api/health"); }
     getSettings() { return this.request("GET", "/api/settings"); }
+    getHardwareDiagnosis() { return this.request("GET", "/api/system/hardware"); }
+    applyHardwareSetup(body) { return this.request("POST", "/api/system/hardware/apply", body); }
     putSettings(cfg) { return this.request("PUT", "/api/settings", cfg); }
 
     // ---- Auto-Update ----
@@ -999,13 +1046,23 @@
     getStats() { return this.request("GET", "/api/library/stats"); }
     getCache() { return this.request("GET", "/api/library/cache"); }
     clearCache() { return this.request("DELETE", "/api/library/cache"); }
-    getLyrics(id, title, artist, durationMs) {
+    getLyrics(id, meta = {}, opts = {}) {
       const qs = new URLSearchParams();
-      if (title) qs.set("title", title);
-      if (artist) qs.set("artist", artist);
-      if (durationMs) qs.set("duration_ms", String(durationMs));
+      if (meta.title) qs.set("title", meta.title);
+      if (meta.artist) qs.set("artist", meta.artist);
+      if (meta.duration_ms) qs.set("duration_ms", String(meta.duration_ms));
+      if (opts.refresh) qs.set("refresh", "true");
       return this.request("GET", `/api/lyrics/${encodeURIComponent(id)}?${qs.toString()}`);
     }
+    setLyricsInstrumental(id, instrumental) {
+      return this.request("PUT", `/api/lyrics/${encodeURIComponent(id)}/instrumental`, { instrumental: Boolean(instrumental) });
+    }
+    getTrackChordChart(id, transcribe = false) {
+      return this.request("GET", `/api/tracks/${encodeURIComponent(id)}/chord-chart${transcribe ? "?transcribe=true" : ""}`);
+    }
+    getSheetSageStatus() { return this.request("GET", "/api/sheetsage/status"); }
+    startSheetSage() { return this.request("POST", "/api/sheetsage/start"); }
+    stopSheetSage() { return this.request("POST", "/api/sheetsage/stop"); }
     getSponsorBlock(id, axis = "music") {
       return this.request("GET", `/api/sponsorblock/${encodeURIComponent(id)}?axis=${encodeURIComponent(this.normalizeAxis(axis))}`);
     }
@@ -1096,6 +1153,51 @@
       if (pn === "/api/settings") {
         if (method === "PUT" && body) p.config = { ...p.config, ...body };
         return p.config;
+      }
+      if (pn === "/api/system/hardware" && method === "GET") {
+        const devices = [{
+          id: "preview-speakers", name: "Preview speakers", interface_kind: "built_in",
+          mix_rate_hz: 48000, mix_channels: 2, supports_exclusive: true
+        }, {
+          id: "preview-bluetooth", name: "Preview Bluetooth headphones", interface_kind: "bluetooth",
+          mix_rate_hz: 48000, mix_channels: 2, supports_exclusive: false
+        }];
+        const active = devices.find(({ id }) => id === p.config.audio_output_device) || devices[0];
+        const install = "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-sheetsage2.ps1 -Backend";
+        return {
+          os: "windows", arch: "x86_64", cpu_brand: "AMD Ryzen 7 7700", logical_cores: 16,
+          total_ram_mb: 32768, free_disk_mb: 245760,
+          gpus: [{ name: "NVIDIA GeForce RTX 4070", vendor: "nvidia", vram_mb: 12288, compute_capability: [8, 9] }],
+          audio_devices: devices, active_audio_device: active,
+          recommended_audio_profile: active.interface_kind === "bluetooth" ? "wireless_safe" : "studio_balanced",
+          recommended_sheetsage_tier: "cuda126",
+          sheetsage_install_commands: { cuda128: `${install} cu128`, cuda126: `${install} cu126`, cpu: `${install} cpu` },
+          sheetsage_status: { installed: false }
+        };
+      }
+      if (pn === "/api/system/hardware/apply" && method === "POST") {
+        const config = { ...p.config, hardware_setup_completed: true };
+        if (!body.dismiss_only) {
+          if (body.audio_profile) {
+            const direct = body.audio_profile === "bit_perfect";
+            config.audio_profile = body.audio_profile;
+            config.wasapi_exclusive = direct;
+            config.bluetooth_music_mode = true;
+            config.eq = { ...config.eq, pure_direct: direct };
+            if (!direct) {
+              Object.assign(config.eq, { enabled: true, loudness_norm: true, true_peak_limiter: true, auto_headroom: true });
+            }
+            snap.eq = config.eq;
+          }
+          if (body.set_audio_output_device) config.audio_output_device = body.audio_output_device;
+          config.sheetsage = { ...config.sheetsage };
+          if (body.sheetsage_tier) config.sheetsage.preferred_tier = body.sheetsage_tier;
+          if (body.sheetsage_tier === "skip_lightweight") config.sheetsage.enabled = false;
+          else if (typeof body.enable_sheetsage === "boolean") config.sheetsage.enabled = body.enable_sheetsage;
+          if (body.sheetsage_idle_unload_secs != null) config.sheetsage.idle_unload_secs = body.sheetsage_idle_unload_secs;
+        }
+        p.config = config;
+        return config;
       }
       if (pn === "/api/update/status") {
         return { ...p.updateStatus };
@@ -1870,11 +1972,42 @@
         }
         return { entry_count: 42, total_bytes: 348 * 1024 * 1024, max_bytes: p.config.cache_max_mb * 1024 * 1024, cache_dir: "%LOCALAPPDATA%\\rytm\\cache" };
       }
+      if (pn === "/api/sheetsage/status" || (method === "POST" && (pn === "/api/sheetsage/start" || pn === "/api/sheetsage/stop"))) {
+        if (method === "POST") p.sheetsageRunning = pn.endsWith("/start");
+        return {
+          installed: true,
+          running: p.sheetsageRunning,
+          busy: false,
+          managed_by_app: true,
+          endpoint: p.config.sheetsage.endpoint,
+          device: p.sheetsageRunning ? "Preview" : null,
+          model_name: "SheetSage2 (preview data)",
+          engine_label: "SheetSage2 (Local)",
+          license: "CC BY-NC 4.0 (Non-Commercial)",
+          install_hint: "scripts/install-sheetsage2.ps1"
+        };
+      }
+      if (pn.startsWith("/api/tracks/") && pn.endsWith("/chord-chart") && method === "GET") {
+        const trackId = decodeURIComponent(pn.slice("/api/tracks/".length, -"/chord-chart".length));
+        if (url.searchParams.get("transcribe") === "true") p.chordCharts.add(trackId);
+        if (!p.chordCharts.has(trackId)) return null;
+        const track = p.tracks.find((t) => t.id === trackId) || snap.current_track;
+        return { track_id: trackId, stage: "ready", chart: previewChordChart(Math.max(30000, Number(track?.duration_ms) || 240000)) };
+      }
       if (pn.startsWith("/api/lyrics/")) {
-        const id = decodeURIComponent(pn.split("/").pop());
+        const segments = pn.split("/");
+        const id = decodeURIComponent(segments[3]);
+        if (segments[4] === "instrumental" && method === "PUT") {
+          if (body?.instrumental) p.instrumentalTracks.add(id);
+          else p.instrumentalTracks.delete(id);
+        }
+        if (p.instrumentalTracks.has(id)) {
+          return { track_id: id, synced: false, instrumental: true, source: "manual", lines: [], plain: null };
+        }
         return {
           track_id: id,
           synced: true,
+          instrumental: false,
           source: "LRCLIB",
           lines: [
             { time_ms: 0, end_ms: 14000, text: "Neon reflections soften on midnight rain", translation: "真夜中の雨にネオンの残光が滲む" },

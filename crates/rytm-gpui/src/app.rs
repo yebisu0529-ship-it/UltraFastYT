@@ -13,7 +13,7 @@ use gpui::{
     StyledImage, Window, WindowBounds, div, hash, img, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::{ActiveTheme as _, WindowExt as _, notification::Notification};
-use rytm_core::{AppAxis, PlaybackStatus, WaveformFxMode};
+use rytm_core::{AppAxis, PlaybackStatus, SheetSageStatus, WaveformFxMode};
 use rytm_server::{BackendResult, RytmBackend};
 use serde_json::{Value, json};
 use smallvec::{SmallVec, smallvec};
@@ -420,6 +420,7 @@ fn decode_wallpaper_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
 pub struct UltraFastApp {
     pub store: AppStore,
     pub video_engine: Box<dyn NativeVideoEngine>,
+    pub(crate) cinema: Entity<views::cinema::CinemaState>,
     pub window_focus: FocusHandle,
     pub(crate) visible: bool,
     pub(crate) tray_available: bool,
@@ -469,6 +470,7 @@ pub enum Overlay {
     Settings,
     Shortcuts,
     Queue,
+    HardwareSetup,
 }
 
 #[derive(Clone, Copy)]
@@ -548,6 +550,25 @@ fn primary_modifier(mods: gpui::Modifiers, macos: bool) -> bool {
     !mods.alt
         && !mods.function
         && ((mods.control && !mods.platform) || (macos && mods.platform && !mods.control))
+}
+
+/// Where the keyboard focus is, as far as plain-key shortcuts care.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KeyFocus {
+    /// A text field has the keyboard.
+    pub text_input: bool,
+    /// The window itself has the focus and no control in it.
+    pub window: bool,
+    /// One of the app's own controls has it. They leave plain keys to the shortcuts.
+    pub own_control: bool,
+}
+
+impl KeyFocus {
+    /// Whether a plain key is a shortcut. Any other control keeps its keys: a button reached
+    /// with Tab takes Space and Enter for itself.
+    pub(crate) fn takes_shortcuts(self) -> bool {
+        !self.text_input && (self.window || self.own_control)
+    }
 }
 
 fn command_toggle(key: &str, shift: bool, cinema: bool, held: bool) -> Option<ControlAction> {
@@ -713,9 +734,12 @@ impl UltraFastApp {
         let window_focus = cx.focus_handle();
         window_focus.focus(window, cx);
         let artwork_cache = BoundedImageCache::new(cx);
+        let cinema = cx.new(|_| views::cinema::CinemaState::default());
+        cx.observe(&cinema, |_, _, cx| cx.notify()).detach();
         let mut app = Self {
             store,
             video_engine,
+            cinema,
             window_focus,
             visible: true,
             tray_available,
@@ -1122,6 +1146,10 @@ impl UltraFastApp {
     }
 
     pub fn dispatch(&mut self, action: ControlAction, window: &mut Window, cx: &mut Context<Self>) {
+        // `window_action` records the dismissal itself when the mini player closes the setup.
+        let in_first_run_setup = !matches!(action, ControlAction::Window(_))
+            && self.overlay() == Some(Overlay::HardwareSetup)
+            && !self.store.config.hardware_setup_completed;
         match action {
             ControlAction::Playback(command) => self.playback(command, cx),
             ControlAction::Music(view) => {
@@ -1201,6 +1229,10 @@ impl UltraFastApp {
                 self.set_overlay(None);
                 self.window_focus.focus(window, cx);
             }
+            ControlAction::Toggle(Overlay::HardwareSetup) if !self.store.hardware_setup_open => {
+                self.open_hardware_setup(cx);
+                self.window_focus.focus(window, cx);
+            }
             ControlAction::Toggle(overlay) => {
                 let open = self.overlay() == Some(overlay);
                 self.set_overlay((!open).then_some(overlay));
@@ -1231,6 +1263,9 @@ impl UltraFastApp {
             }
             ControlAction::Auth(switch) => (self.store.on_open_auth)(switch),
             ControlAction::Window(action) => self.window_action(action, window, cx),
+        }
+        if in_first_run_setup && self.overlay() != Some(Overlay::HardwareSetup) {
+            self.dismiss_hardware_setup(cx);
         }
         cx.notify();
     }
@@ -1334,7 +1369,175 @@ impl UltraFastApp {
         );
     }
 
+    pub fn sync_chord_chart_for_current_track(&mut self, cx: &mut Context<Self>, transcribe: bool) {
+        let Some(track_id) = self
+            .store
+            .playback
+            .current_track
+            .as_ref()
+            .map(|track| track.id.clone())
+        else {
+            return;
+        };
+        let generation = self.store.begin_chord_chart_request(&track_id, transcribe);
+        let expected_id = track_id.clone();
+        let job = self.store.spawn_backend(move |backend| async move {
+            backend.track_chord_chart(track_id, transcribe).await
+        });
+        cx.spawn(async move |view, cx| {
+            let answer = match job.await {
+                Ok(answer) => answer.map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = view.update(cx, |app, cx| {
+                app.store
+                    .finish_chord_chart_request(&expected_id, generation, answer);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Asks for an already stored chart, so it shows as soon as the track does.
+    fn load_stored_chord_chart(&mut self, cx: &mut Context<Self>) {
+        if self
+            .store
+            .playback
+            .current_track
+            .as_ref()
+            .is_some_and(|track| self.store.chord_chart_request_needed(&track.id, false))
+        {
+            self.sync_chord_chart_for_current_track(cx, false);
+        }
+    }
+
+    /// Reads the SheetSage2 status without reporting a failure, for views that only display it.
+    pub fn refresh_sheetsage_status(&mut self, cx: &mut Context<Self>) {
+        self.store.sheetsage_probed = true;
+        let job = self
+            .store
+            .spawn_backend(|backend| async move { backend.sheetsage_status().await });
+        cx.spawn(async move |view, cx| {
+            let Ok(Ok(status)) = job.await else {
+                return;
+            };
+            let _ = view.update(cx, |app, cx| {
+                app.store.sheetsage_status = Some(status);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Unlike `refresh_sheetsage_status`, this reports a failure, because the listener asked.
+    pub(crate) fn run_sheetsage_command<F, Fut>(&self, command: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce(Arc<dyn RytmBackend>) -> Fut + Send + 'static,
+        Fut: Future<Output = BackendResult<SheetSageStatus>> + Send + 'static,
+    {
+        self.run_backend(
+            command,
+            |app, status, _| app.store.sheetsage_status = Some(status),
+            cx,
+        );
+    }
+
+    pub(crate) fn open_hardware_setup(&mut self, cx: &mut Context<Self>) {
+        self.store.hardware_diagnosis = None;
+        self.set_overlay(Some(Overlay::HardwareSetup));
+        self.refresh_hardware_diagnosis(cx);
+    }
+
+    pub(crate) fn refresh_hardware_diagnosis(&mut self, cx: &mut Context<Self>) {
+        let generation = self.store.begin_hardware_diagnosis();
+        let job = self
+            .store
+            .spawn_backend(|backend| async move { backend.hardware_diagnosis().await });
+        cx.spawn(async move |view, cx| {
+            let answer = match job.await {
+                Ok(answer) => answer.map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = view.update(cx, |app, cx| {
+                if app.store.finish_hardware_diagnosis(generation, answer) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Closes the setup and records that it was seen, so it does not open again at the next start.
+    pub(crate) fn dismiss_hardware_setup(&mut self, cx: &mut Context<Self>) {
+        if self.overlay() == Some(Overlay::HardwareSetup) {
+            self.set_overlay(None);
+        }
+        if !self.store.config.hardware_setup_completed {
+            self.run_hardware_setup_request(
+                views::hardware_setup::dismiss_request(),
+                |app, config, cx| app.apply_config(config, cx),
+                |_, _| {},
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Runs one Apply at a time. Its answer closes only the opening of the setup it began in.
+    pub(crate) fn apply_hardware_setup(
+        &mut self,
+        req: rytm_core::ApplyHardwareSetupRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.store.begin_hardware_setup_apply() else {
+            return;
+        };
+        self.run_hardware_setup_request(
+            req,
+            move |app, config, cx| {
+                app.apply_config(config, cx);
+                if app.store.finish_hardware_setup_apply(session)
+                    && app.overlay() == Some(Overlay::HardwareSetup)
+                {
+                    app.set_overlay(None);
+                }
+                app.run_backend(
+                    |backend| async move { backend.audio_devices().await },
+                    |app, devices, _| app.store.audio_output = devices,
+                    cx,
+                );
+                app.refresh_sheetsage_status(cx);
+                let message = app
+                    .store
+                    .t("Optimization applied.", "最適化を適用しました。");
+                app.store.toast("info", message);
+            },
+            |app, _| app.store.hardware_setup_applying = false,
+            cx,
+        );
+    }
+
+    fn run_hardware_setup_request(
+        &self,
+        req: rytm_core::ApplyHardwareSetupRequest,
+        complete: impl FnOnce(&mut Self, rytm_core::AppConfig, &mut Context<Self>) + 'static,
+        on_error: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_backend_with_err(
+            move |backend| async move {
+                let _guard = views::settings::CONFIG_WRITE.lock().await;
+                backend.apply_hardware_setup(req).await
+            },
+            complete,
+            on_error,
+            cx,
+        );
+    }
+
     pub(crate) fn sync_waveform_for_current_track(&mut self, cx: &mut Context<Self>, force: bool) {
+        self.load_stored_chord_chart(cx);
         let Some(track_id) = self
             .store
             .playback
@@ -1420,6 +1623,29 @@ impl UltraFastApp {
             |app, cx| {
                 app.store.finish_stage_write(None);
                 app.remember_stage(cx);
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn remember_cinema(&mut self, cx: &mut Context<Self>) {
+        let Some(cinema) = self.store.begin_cinema_write() else {
+            return;
+        };
+        self.run_backend_with_err(
+            move |backend| async move {
+                let _guard = views::settings::CONFIG_WRITE.lock().await;
+                let mut config = backend.get_config().await?;
+                config.cinema = cinema;
+                Ok(backend.update_config(config).await?.cinema)
+            },
+            |app, saved, cx| {
+                app.store.finish_cinema_write(Some(saved));
+                app.remember_cinema(cx);
+            },
+            |app, cx| {
+                app.store.finish_cinema_write(None);
+                app.remember_cinema(cx);
             },
             cx,
         );
@@ -1555,6 +1781,7 @@ impl UltraFastApp {
             (self.store.settings_open, Overlay::Settings),
             (self.store.shortcuts_open, Overlay::Shortcuts),
             (self.store.queue_open, Overlay::Queue),
+            (self.store.hardware_setup_open, Overlay::HardwareSetup),
         ]
         .into_iter()
         .find_map(|(open, overlay)| open.then_some(overlay))
@@ -1564,11 +1791,15 @@ impl UltraFastApp {
         if self.overlay() != overlay {
             self.last_ui_controls = None;
         }
+        if overlay == Some(Overlay::HardwareSetup) && !self.store.hardware_setup_open {
+            self.store.hardware_setup_session = self.store.hardware_setup_session.wrapping_add(1);
+        }
         self.store.copilot_open = overlay == Some(Overlay::Copilot);
         self.store.palette_open = overlay == Some(Overlay::Palette);
         self.store.settings_open = overlay == Some(Overlay::Settings);
         self.store.shortcuts_open = overlay == Some(Overlay::Shortcuts);
         self.store.queue_open = overlay == Some(Overlay::Queue);
+        self.store.hardware_setup_open = overlay == Some(Overlay::HardwareSetup);
     }
 
     pub(crate) fn active_palette(&self) -> RytmThemePalette {
@@ -1745,6 +1976,20 @@ impl UltraFastApp {
         }));
     }
 
+    /// Whether a plain key is a shortcut right now. Key-down asks this, and so does a key the
+    /// player still holds down, because the focus can move before the key comes up.
+    pub(crate) fn shortcuts_focused(&self, window: &mut Window, cx: &mut App) -> bool {
+        KeyFocus {
+            text_input: window.has_focused_input(cx),
+            window: self.window_focus.is_focused(window),
+            own_control: window
+                .context_stack()
+                .last()
+                .is_some_and(|context| context.contains(SHORTCUT_CONTEXT)),
+        }
+        .takes_shortcuts()
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         let mods = key.modifiers;
@@ -1778,6 +2023,8 @@ impl UltraFastApp {
             {
                 self.store.close_popovers();
                 self.dispatch(ControlAction::CloseOverlay, window, cx);
+                cx.stop_propagation();
+            } else if !input_focused && views::cinema::handle_watch_key(self, event, window, cx) {
                 cx.stop_propagation();
             } else if !input_focused && window.is_fullscreen() {
                 self.dispatch(ControlAction::CloseOverlay, window, cx);
@@ -1822,17 +2069,12 @@ impl UltraFastApp {
             }
         }
 
-        if input_focused
-            || event.prefer_character_input
-            || (!self.window_focus.is_focused(window)
-                && !window
-                    .context_stack()
-                    .last()
-                    .is_some_and(|context| context.contains(SHORTCUT_CONTEXT)))
-        {
+        if event.prefer_character_input || !self.shortcuts_focused(window, cx) {
             return;
         }
-        if mods.alt || (mods.platform && !primary) || mods.function {
+        let chapter_chord =
+            self.watching_video() && views::cinema::is_chapter_chord(&key.key, mods);
+        if !chapter_chord && (mods.alt || (mods.platform && !primary) || mods.function) {
             return;
         }
         if primary && mods.shift {
@@ -1878,7 +2120,9 @@ impl UltraFastApp {
             cx.stop_propagation();
             return;
         }
-        if modifier != Modifier::Control && views::cinema::handle_watch_key(self, event, cx) {
+        if (modifier != Modifier::Control || chapter_chord)
+            && views::cinema::handle_watch_key(self, event, window, cx)
+        {
             cx.stop_propagation();
             return;
         }
@@ -1908,6 +2152,14 @@ impl UltraFastApp {
             {
                 self.dispatch(shortcut.action, window, cx);
             }
+            cx.stop_propagation();
+        }
+    }
+
+    /// Key releases matter to one shortcut. Space on a video plays or pauses on the way up,
+    /// because holding it is the 2x hold.
+    fn key_up(&mut self, event: &gpui::KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if views::cinema::handle_watch_key_up(self, event, window, cx) {
             cx.stop_propagation();
         }
     }
@@ -1980,9 +2232,17 @@ impl UltraFastApp {
                 self.store.mini_mode = !self.store.mini_mode;
                 self.last_ui_controls = None;
                 set_topmost(window, self.store.mini_mode);
+                let closes_first_run_setup = self.overlay() == Some(Overlay::HardwareSetup)
+                    && !self.store.config.hardware_setup_completed;
                 self.set_overlay(None);
+                if closes_first_run_setup {
+                    self.dismiss_hardware_setup(cx);
+                }
                 self.window_focus.focus(window, cx);
                 self.window_action(WindowAction::Show, window, cx);
+                if self.store.pending_hardware_setup && self.store.first_run_hardware_setup_due() {
+                    self.open_hardware_setup(cx);
+                }
             }
             WindowAction::ToggleFullscreen => {
                 if self.store.mini_mode {
@@ -2378,6 +2638,7 @@ impl Render for UltraFastApp {
         self.artwork_cache
             .update(cx, |cache, _| cache.begin_frame());
         self.store.fullscreen = window.is_fullscreen();
+        views::cinema::sync_interactions(self, window, cx);
         if self.store.axis != AppAxis::Music || self.store.music_view != MusicView::Stage {
             self.store.focus_mode = false;
         }
@@ -2418,6 +2679,9 @@ impl Render for UltraFastApp {
             .track_focus(&self.window_focus)
             .text_color(cx.theme().foreground)
             .on_key_down(cx.listener(Self::key_down))
+            // On the way down, so that whatever has the focus by then cannot keep the release
+            // of a Space press that the player took.
+            .capture_key_up(cx.listener(Self::key_up))
             .on_drop(cx.listener(|app, paths: &ExternalPaths, _, _| {
                 app.drop_files(paths.paths().to_vec())
             }));
@@ -2514,6 +2778,9 @@ impl Render for UltraFastApp {
                 }
                 Overlay::Settings => {
                     shell = shell.child(views::settings::render(self, window, cx));
+                }
+                Overlay::HardwareSetup => {
+                    shell = shell.child(views::hardware_setup::render(self, window, cx));
                 }
                 Overlay::Shortcuts => {
                     let close_btn = control_button(CLOSE_OVERLAY, self, cx).into_any_element();

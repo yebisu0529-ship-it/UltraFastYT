@@ -1375,7 +1375,13 @@ pub fn render(
                                     .child(icon(volume::icon_for(shown_volume)).size(px(14.0))),
                                 )
                                 .when(plan.volume_rail, |cluster| {
-                                    cluster.child(volume::render_volume_canvas(app, &palette, cx))
+                                    cluster.child(volume::render_volume_canvas(
+                                        app,
+                                        &palette,
+                                        volume::WheelStep::Fine,
+                                        volume::RailSize::Regular,
+                                        cx,
+                                    ))
                                 }),
                         ),
                 ),

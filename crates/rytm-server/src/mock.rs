@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{SecondsFormat, Utc};
 use parking_lot::Mutex;
+use rytm_core::{ApplyHardwareSetupRequest, HardwareDiagnosis};
 use rytm_core::{
     AccountStatus, AdaptivePalette, AppAxis, AppConfig, ApprovePlaylistProposalRequest,
     ApprovePlaylistProposalResponse, ArtistCount, AudioDeviceInfo, CacheSummary, CaptionTrack,
@@ -151,6 +152,8 @@ struct Inner {
     ai: MockAiState,
     ui_command_results: Vec<Value>,
     lyrics_offsets: HashMap<String, i64>,
+    instrumental_tracks: std::collections::HashSet<String>,
+    sheetsage_running: bool,
 }
 
 impl Inner {
@@ -208,7 +211,10 @@ impl MockBackend {
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
         Self {
             inner: Mutex::new(Inner {
-                config: AppConfig::default(),
+                config: AppConfig {
+                    hardware_setup_completed: true,
+                    ..AppConfig::default()
+                },
                 account: AccountStatus::default(),
                 player: rytm_core::state::PlayerEngineState::new(1),
                 snapshot: PlaybackSnapshot::default(),
@@ -231,11 +237,14 @@ impl MockBackend {
                     minutes: None,
                     remaining_ms: 0,
                     fading: false,
+                    fired: false,
                 },
                 wallpaper: None,
                 ai: MockAiState::default(),
                 ui_command_results: Vec::new(),
                 lyrics_offsets: HashMap::new(),
+                instrumental_tracks: Default::default(),
+                sheetsage_running: false,
             }),
             cache_dir: cache_dir.into(),
             events: None,
@@ -824,11 +833,62 @@ impl RytmBackend for MockBackend {
         Box::pin(async move { Ok(self.with_inner(|inner| inner.config.clone())) })
     }
 
+    fn hardware_diagnosis(&self) -> BoxedFut<'_, BackendResult<HardwareDiagnosis>> {
+        Box::pin(async move {
+            let status = self.sheetsage_status().await?;
+            let (devices, pinned) = self.with_inner(|inner| {
+                (inner.devices.clone(), inner.config.audio_output_device.clone())
+            });
+            let mut diag = rytm_core::build_hardware_diagnosis(
+                "windows".into(), "x86_64".into(), Some("Mock CPU".into()),
+                8, 16_384, Some(20_480), Vec::new(), devices, pinned.as_deref(), status,
+            );
+            diag.sheetsage_status.install_hint = diag.sheetsage_install_commands
+                .command_for(diag.recommended_sheetsage_tier).to_owned();
+            Ok(diag)
+        })
+    }
+
+    fn apply_hardware_setup(
+        &self,
+        req: ApplyHardwareSetupRequest,
+    ) -> BoxedFut<'_, BackendResult<AppConfig>> {
+        Box::pin(async move {
+            Ok(self.with_inner(|inner| {
+                req.apply_to(&mut inner.config);
+                rytm_core::config::sanitize_config(&mut inner.config);
+                if !inner.config.sheetsage.enabled {
+                    inner.sheetsage_running = false;
+                }
+                inner.config.clone()
+            }))
+        })
+    }
+
     fn update_config(&self, mut config: AppConfig) -> BoxedFut<'_, BackendResult<AppConfig>> {
         Box::pin(async move {
+            if !config.sheetsage.endpoint.trim().is_empty()
+                && rytm_core::config::parse_sheetsage_loopback_endpoint(&config.sheetsage.endpoint)
+                    .is_none()
+            {
+                return Err(BackendError::bad_request("invalid SheetSage2 loopback endpoint"));
+            }
             config.theme = migrate_legacy_theme(&config.theme);
             rytm_core::config::sanitize_config(&mut config);
             Ok(self.with_inner(|inner| {
+                let prev = &inner.config;
+                if config.audio_profile == prev.audio_profile
+                    && (config.wasapi_exclusive != prev.wasapi_exclusive
+                        || config.eq.pure_direct != prev.eq.pure_direct)
+                {
+                    config.audio_profile = None;
+                }
+                if !config.sheetsage.enabled
+                    || config.sheetsage.endpoint != prev.sheetsage.endpoint
+                    || config.sheetsage.threads != prev.sheetsage.threads
+                {
+                    inner.sheetsage_running = false;
+                }
                 inner.config = config.clone();
                 config.clone()
             }))
@@ -1853,6 +1913,23 @@ impl RytmBackend for MockBackend {
         })
     }
 
+    fn pause_video(&self, video_id: String) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let (paused, snapshot) = self.with_inner(|inner| {
+                let current = inner.player.snapshot.current_video.as_ref();
+                let paused = current.is_some_and(|video| video.id == video_id);
+                if paused {
+                    apply_pause(inner);
+                }
+                (paused, inner.sync_snapshot())
+            });
+            if paused {
+                self.emit_state(&snapshot);
+            }
+            Ok(snapshot)
+        })
+    }
+
     fn resume(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
             let snapshot = self.with_inner(|inner| {
@@ -2203,6 +2280,7 @@ impl RytmBackend for MockBackend {
                         minutes: None,
                         remaining_ms: 0,
                         fading: false,
+                        fired: false,
                     };
                     Ok(inner.sleep_timer.clone())
                 }
@@ -2217,6 +2295,7 @@ impl RytmBackend for MockBackend {
                         minutes: None,
                         remaining_ms,
                         fading: false,
+                        fired: false,
                     };
                     Ok(inner.sleep_timer.clone())
                 }
@@ -2229,6 +2308,7 @@ impl RytmBackend for MockBackend {
                             minutes: None,
                             remaining_ms: 0,
                             fading: false,
+                            fired: false,
                         };
                     } else {
                         inner.sleep_timer = SleepTimerStatus {
@@ -2237,6 +2317,7 @@ impl RytmBackend for MockBackend {
                             minutes: Some(mins.min(480)),
                             remaining_ms: u64::from(mins.min(480)) * 60_000,
                             fading: false,
+                            fired: false,
                         };
                     }
                     Ok(inner.sleep_timer.clone())
@@ -2533,6 +2614,9 @@ impl RytmBackend for MockBackend {
             if id.is_empty() {
                 return Err(BackendError::not_found("empty track id"));
             }
+            if self.inner.lock().instrumental_tracks.contains(&id) {
+                return Ok(LyricsBundle::instrumental(id, "user:instrumental"));
+            }
             let title = title.unwrap_or_else(|| "Unknown Title".to_string());
             let artist = artist.unwrap_or_else(|| "Unknown Artist".to_string());
             let total = duration_ms.unwrap_or(180_000).max(30_000);
@@ -2562,10 +2646,144 @@ impl RytmBackend for MockBackend {
             Ok(LyricsBundle {
                 track_id: id,
                 synced: true,
+                instrumental: false,
                 source: "rytm-mock".to_string(),
                 lines,
                 plain: Some(texts.join("\n")),
             })
+        })
+    }
+
+    fn refresh_lyrics(
+        &self,
+        id: String,
+        title: Option<String>,
+        artist: Option<String>,
+        duration_ms: Option<u64>,
+    ) -> BoxedFut<'_, BackendResult<LyricsBundle>> {
+        Box::pin(async move {
+            self.inner.lock().instrumental_tracks.remove(&id);
+            self.lyrics(id, title, artist, duration_ms).await
+        })
+    }
+
+    fn set_lyrics_instrumental(
+        &self,
+        id: String,
+        instrumental: bool,
+    ) -> BoxedFut<'_, BackendResult<LyricsBundle>> {
+        Box::pin(async move {
+            if instrumental {
+                self.inner.lock().instrumental_tracks.insert(id.clone());
+                self.lyrics(id, None, None, None).await
+            } else {
+                self.refresh_lyrics(id, None, None, None).await
+            }
+        })
+    }
+
+    fn track_chord_chart(
+        &self,
+        track_id: String,
+        _transcribe: bool,
+    ) -> BoxedFut<'_, BackendResult<Option<rytm_core::ChordChartUpdate>>> {
+        Box::pin(async move {
+            use rytm_core::{
+                ChordChartJobStage, ChordChartUpdate, ChordSectionSpan, ChordSegment,
+                MelodyContourNote, TrackChordChart,
+            };
+            let progression = ["Am7", "Dm7", "G7", "Cmaj7", "Fmaj7", "Bm7♭5", "E7", "Am7"];
+            let chords = progression
+                .into_iter()
+                .enumerate()
+                .map(|(index, label)| {
+                    let start_ms = index as u32 * 3200;
+                    ChordSegment {
+                        start_ms,
+                        end_ms: start_ms + 3200,
+                        label: label.into(),
+                    }
+                })
+                .collect();
+            let melody = [
+                69, 72, 74, 77, 71, 74, 72, 76, 77, 76, 74, 71, 68, 71, 69, 72,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, pitch)| {
+                let start_ms = index as u32 * 1600;
+                MelodyContourNote {
+                    start_ms,
+                    end_ms: start_ms + 1200,
+                    pitch,
+                }
+            })
+            .collect();
+            Ok(Some(ChordChartUpdate {
+                track_id,
+                stage: ChordChartJobStage::Ready,
+                message: None,
+                chart: Some(TrackChordChart {
+                    duration_ms: 25_600,
+                    bpm: Some(75.0),
+                    key_label: Some("A minor".into()),
+                    meter_label: Some("4/4".into()),
+                    downbeats_ms: (0..25_600).step_by(3200).collect(),
+                    chords,
+                    melody,
+                    sections: vec![
+                        ChordSectionSpan {
+                            start_ms: 0,
+                            end_ms: 12_800,
+                            label: "intro".into(),
+                        },
+                        ChordSectionSpan {
+                            start_ms: 12_800,
+                            end_ms: 25_600,
+                            label: "verse".into(),
+                        },
+                    ],
+                    ..Default::default()
+                }),
+            }))
+        })
+    }
+
+    fn sheetsage_status(&self) -> BoxedFut<'_, BackendResult<rytm_core::SheetSageStatus>> {
+        Box::pin(async move {
+            let running = self.inner.lock().sheetsage_running;
+            Ok(rytm_core::SheetSageStatus {
+                installed: true,
+                running,
+                busy: false,
+                managed_by_app: running,
+                endpoint: rytm_core::DEFAULT_SHEETSAGE_ENDPOINT.into(),
+                device: Some("cpu".into()),
+                model_name: Some("SheetSage2".into()),
+                engine_label: rytm_core::SHEETSAGE_ENGINE_LABEL.into(),
+                license: rytm_core::SHEETSAGE_LICENSE_LABEL.into(),
+                install_hint: if cfg!(windows) {
+                    "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-sheetsage2.ps1"
+                } else {
+                    "bash scripts/install-sheetsage2.sh"
+                }
+                .into(),
+                error: None,
+            })
+        })
+    }
+
+    fn sheetsage_start(&self) -> BoxedFut<'_, BackendResult<rytm_core::SheetSageStatus>> {
+        Box::pin(async move {
+            self.inner.lock().sheetsage_running = true;
+            self.sheetsage_status().await
+        })
+    }
+
+    fn sheetsage_stop(&self) -> BoxedFut<'_, BackendResult<rytm_core::SheetSageStatus>> {
+        Box::pin(async move {
+            self.inner.lock().sheetsage_running = false;
+            self.sheetsage_status().await
         })
     }
 

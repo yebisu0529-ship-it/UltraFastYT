@@ -1,11 +1,36 @@
 (() => {
   const RYTM = (window.RYTM = window.RYTM || {});
 
-  const RATES = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+  const SPEED_CHIPS = [1, 1.25, 1.5, 2, 3];
+  const SPEED_MIN = 0.25;
+  const SPEED_STEP_MAX = 2;
+  const CAPTION_SIZES = [50, 75, 100, 150, 200, 300, 400];
+  const SLEEP_MINUTES = [10, 15, 20, 30, 45, 60];
+  const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
+  // Timings measured on the live youtube.com player (see the wave-2 parity spec).
+  const HOLD_MS = 500;
+  const HOLD_SLOP_PX = 10;
+  const HOLD_RATE = 2;
+  const CLICK_TOGGLE_MS = 200;
+  const TAP_WINDOW_MS = 350;
+  const TAP_SEEK_SECONDS = 10;
+  const CONTROLS_IDLE_MS = 3000;
+  const BEZEL_MS = 1000;
+  const SEEK_FADE_MS = 180;
+  const SEEK_LINGER_MS = 1000;
+  const AUTONAV_MS = 8000;
+  const AUTONAV_FULLSCREEN_MS = 3000;
+  const SEND_RETRY_MS = [250, 500, 1000];
+  const SEND_TIMEOUT_MS = 3000;
+  // How long the backend's reports may take to show a play or pause request the backend already answered.
+  const REPORT_WAIT_MS = 1000;
+  const PREFS_KEY = "rytm_youtube_player";
+  const IS_MAC = /Mac|iPhone|iPad/.test(String(globalThis.navigator?.platform || ""));
   const QUALITY_OPTIONS = ["auto", "2160p", "1440p", "1080p", "720p", "480p", "360p"];
   const MAX_STREAM_RETRIES = 3;
   const STREAM_STALL_MS = 9000;
-  const CANVAS_CLICK_EXCLUSIONS = "#ytPlayerControls, #ytSettingsMenu, #ytContextMenu, #ytTopBar, #ytStatsOverlay, #ytErrorOverlay, button, select, input, a";
+  const CANVAS_CLICK_EXCLUSIONS = "#ytPlayerControls, #ytSettingsMenu, #ytContextMenu, #ytChaptersPopover, #ytAutonavOverlay, #ytMoreVideos, #ytTopBar, #ytStatsOverlay, #ytErrorOverlay, button, select, input, a";
+  const MORE_VIDEOS_MAX = 12;
   const SYNC_CFG = {
     deadbandMinMs: 25,
     softMaxMs: 150,
@@ -48,6 +73,62 @@
     return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4"/></svg>';
   }
 
+  function svgNextIcon() {
+    return '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M5 4l10 8-10 8V4zm12 0h2v16h-2V4z"/></svg>';
+  }
+
+  function svgPreviousIcon() {
+    return '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M19 4 9 12l10 8V4zM5 4h2v16H5z"/></svg>';
+  }
+
+  function svgReplayIcon() {
+    return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.6-5.9"/><path d="M4 4v4.5h4.5"/></svg>';
+  }
+
+  function svgCaptionsIcon(on) {
+    const slash = on ? "" : '<line x1="3" y1="3" x2="21" y2="21"/>';
+    return `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 10.2a2.2 2.2 0 1 0 0 3.6M16.5 10.2a2.2 2.2 0 1 0 0 3.6" stroke-linecap="round"/>${slash}</svg>`;
+  }
+
+  function svgMiniplayerIcon() {
+    return '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="currentColor" stroke="none"/></svg>';
+  }
+
+  function svgFastForwardIcon() {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4 6.5v11l7.5-5.5zm8 0v11l7.5-5.5z"/></svg>';
+  }
+
+  function clampNumber(value, min, max) {
+    return Math.max(min, Math.min(max, value));
+  }
+
+  function roundRate(rate) {
+    return Math.round(rate * 100) / 100;
+  }
+
+  // "1.25", "2": what the bezel and readouts show before the "x".
+  function rateText(rate) {
+    return String(Number(roundRate(rate).toFixed(2)));
+  }
+
+  function loadPlayerPrefs() {
+    let raw = {};
+    try {
+      raw = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}") || {};
+    } catch (_) {}
+    return {
+      autoplay: raw.autoplay !== false,
+      ambient: raw.ambient !== false,
+      captionSize: CAPTION_SIZES.includes(raw.captionSize) ? raw.captionSize : 100
+    };
+  }
+
+  function savePlayerPrefs(prefs) {
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    } catch (_) {}
+  }
+
   function fullscreenElement() {
     return document.fullscreenElement || document.webkitFullscreenElement || null;
   }
@@ -76,8 +157,7 @@
 
   function parseYouTubeInput(raw) {
     const text = String(raw || "").trim();
-    const videoId = /^[A-Za-z0-9_-]{11}$/;
-    if (videoId.test(text)) return { id: text, startMs: null };
+    if (VIDEO_ID.test(text)) return { id: text, startMs: null };
 
     let url;
     try {
@@ -94,7 +174,7 @@
       if (route === "watch") id = url.searchParams.get("v");
       else if (["shorts", "embed", "live"].includes(route)) id = pathId;
     }
-    if (!id || !videoId.test(id)) return null;
+    if (!id || !VIDEO_ID.test(id)) return null;
 
     const time = url.searchParams.get("t") ?? url.searchParams.get("start")
       ?? new URLSearchParams(url.hash.slice(1)).get("t");
@@ -436,11 +516,298 @@
     return normalizeSnapState(snap) === "playing";
   }
 
+  // One per input source (the pointer on the video, the Space key):
+  // idle -> pressed -> released early (a click) or holding (2x) -> idle. A press that reaches 500 ms while
+  // the other source already holds 2x is consumed: its release neither clicks nor ends that hold.
+  class PressGesture {
+    constructor({ startHold, endHold }) {
+      this.startHold = startHold;
+      this.endHold = endHold;
+      this.state = { phase: "idle" };
+      this.lastRelease = null;
+      this.generation = 0;
+    }
+
+    get holding() {
+      return this.state.phase === "holding";
+    }
+
+    get active() {
+      return this.state.phase !== "idle";
+    }
+
+    owns(pointerId) {
+      return this.active && this.state.origin?.pointerId === pointerId;
+    }
+
+    press(origin = null) {
+      this.cancel();
+      const generation = ++this.generation;
+      const timer = setTimeout(() => this.engage(generation), HOLD_MS);
+      this.state = { phase: "pressed", origin, timer, generation };
+    }
+
+    // A press that travels 10 px stops being a hold candidate but still clicks.
+    move(x, y) {
+      const { state } = this;
+      if (state.phase !== "pressed" || state.timer === null || !state.origin) return;
+      if (Math.hypot(x - state.origin.x, y - state.origin.y) < HOLD_SLOP_PX) return;
+      clearTimeout(state.timer);
+      this.state = { ...state, timer: null };
+    }
+
+    engage(generation) {
+      const { state } = this;
+      if (state.phase !== "pressed" || state.generation !== generation) return;
+      const hold = this.startHold();
+      if (hold === "busy") this.state = { phase: "consumed", origin: state.origin, generation };
+      else if (hold) this.state = { phase: "holding", origin: state.origin, generation };
+      else this.state = { ...state, timer: null };
+    }
+
+    release() {
+      const { state } = this;
+      this.state = { phase: "idle" };
+      if (state.phase === "pressed") clearTimeout(state.timer);
+      if (state.phase === "holding") this.endHold();
+      const result = { pressed: "click", holding: "held", consumed: "consumed" }[state.phase] || null;
+      this.lastRelease = result && { result, pointerType: state.origin?.pointerType || null };
+      return result;
+    }
+
+    // Returns true when a hold was undone.
+    cancel() {
+      const { state } = this;
+      this.state = { phase: "idle" };
+      this.lastRelease = null;
+      if (state.phase === "pressed") clearTimeout(state.timer);
+      if (state.phase === "holding") this.endHold();
+      return state.phase === "holding";
+    }
+
+    takeRelease() {
+      const release = this.lastRelease;
+      this.lastRelease = null;
+      return release;
+    }
+  }
+
+  // Settles like `promise`, or rejects after `ms`. A later answer is dropped.
+  function withinMs(promise, ms) {
+    let timer = null;
+    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timed out")), ms); });
+    return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+  }
+
+  // Sends only the newest value: while one request is in flight, later values replace each other. A request
+  // that fails or has not answered within 3 s is retried after 250 ms, 500 ms and 1 s unless a newer value
+  // replaced it or shouldRetry() refuses; shouldSend() drops a value that no longer applies. Each attempt ends in
+  // onAnswer() or onFail(). `inFlight` stays true until nothing is left to send; onIdle(failed) runs then, with
+  // failed true when the last value never got through.
+  class LatestSender {
+    constructor(send, { shouldSend = () => true, shouldRetry = () => true, onAnswer = () => {}, onFail = () => {}, onIdle = () => {} } = {}) {
+      this.send = send;
+      this.shouldSend = shouldSend;
+      this.shouldRetry = shouldRetry;
+      this.onAnswer = onAnswer;
+      this.onFail = onFail;
+      this.onIdle = onIdle;
+      this.queued = null;
+      this.inFlight = false;
+    }
+
+    push(value) {
+      this.queued = value;
+      this.flush();
+    }
+
+    async flush() {
+      if (this.inFlight) return;
+      this.inFlight = true;
+      let failures = 0;
+      let failed = false;
+      while (this.queued !== null) {
+        const value = this.queued;
+        this.queued = null;
+        if (!this.shouldSend(value)) continue;
+        try {
+          const answer = await withinMs(this.send(value), SEND_TIMEOUT_MS);
+          failures = 0;
+          failed = false;
+          this.onAnswer(value, answer);
+        } catch (_) {
+          failed = true;
+          this.onFail(value);
+          if (this.queued !== null || failures >= SEND_RETRY_MS.length || !this.shouldRetry(value)) {
+            failures = 0;
+            continue;
+          }
+          await new Promise((resolve) => setTimeout(resolve, SEND_RETRY_MS[failures++]));
+          if (this.queued === null && this.shouldRetry(value)) this.queued = value;
+        }
+      }
+      this.inFlight = false;
+      this.onIdle(failed);
+    }
+  }
+
+  // Three independent slots, so a seek overlay, a bezel and the 2x pill can show together.
+  // Every timer is one-shot and checks the generation it was armed with.
+  class PlayerFeedback {
+    constructor(getRoot) {
+      this.getRoot = getRoot;
+      this.generation = 0;
+      this.bezel = null;
+      this.seek = null;
+    }
+
+    el(id) {
+      return this.getRoot()?.querySelector(`#${id}`) || null;
+    }
+
+    restartAnimation(el, className) {
+      if (!el) return;
+      el.classList.remove(className);
+      void el.offsetWidth;
+      el.classList.add(className);
+    }
+
+    // icon: SVG markup for the 78 px circle; text: the label near the top; label: what a screen reader hears.
+    showBezel({ icon = "", text = "", label = text } = {}) {
+      const circle = this.el("ytBezelCircle");
+      const top = this.el("ytBezelText");
+      const status = this.el("ytBezelLabel");
+      if (!circle || !top) return;
+      if (this.bezel) clearTimeout(this.bezel.timer);
+      circle.innerHTML = icon;
+      circle.classList.toggle("hidden", !icon);
+      top.textContent = text;
+      top.classList.toggle("hidden", !text);
+      if (status) status.textContent = label;
+      if (icon) this.restartAnimation(circle, "is-pulsing");
+      if (text) this.restartAnimation(top, "is-pulsing");
+      const generation = ++this.generation;
+      this.bezel = { generation, timer: setTimeout(() => this.bezel?.generation === generation && this.hideBezel(), BEZEL_MS) };
+    }
+
+    hideBezel() {
+      if (this.bezel) clearTimeout(this.bezel.timer);
+      this.bezel = null;
+      this.el("ytBezelCircle")?.classList.add("hidden");
+      this.el("ytBezelText")?.classList.add("hidden");
+    }
+
+    // side: -1 backward, 1 forward. Presses in the same direction while it shows add up.
+    showSeek(side, seconds) {
+      const seek = this.seek;
+      const total = seek && seek.title === null && seek.side === side ? seek.seconds + seconds : seconds;
+      this.renderSeek({ side, seconds: total, title: null }, Boolean(seek && total !== seconds));
+    }
+
+    showChapter(side, title) {
+      this.renderSeek({ side, seconds: 0, title }, false);
+    }
+
+    renderSeek(next, accumulated) {
+      const overlay = this.el("ytSeekOverlay");
+      const text = this.el("ytSeekText");
+      if (!overlay || !text) return;
+      if (this.seek) clearTimeout(this.seek.timer);
+      overlay.dataset.side = next.side < 0 ? "back" : "forward";
+      overlay.classList.toggle("is-chapter", next.title !== null);
+      text.textContent = next.title ?? `${next.side < 0 ? "\u2212" : "+"} ${next.seconds}`;
+      const wasVisible = Boolean(this.seek) && !overlay.classList.contains("hidden");
+      overlay.classList.remove("hidden", "is-leaving");
+      if (!wasVisible) this.restartAnimation(overlay, "is-entering");
+      if (accumulated) this.restartAnimation(text, "is-bumped");
+      const generation = ++this.generation;
+      const leave = () => {
+        if (this.seek?.generation !== generation) return;
+        overlay.classList.add("is-leaving");
+        this.seek.timer = setTimeout(() => this.seek?.generation === generation && this.hideSeek(), SEEK_FADE_MS);
+      };
+      this.seek = { ...next, generation, timer: setTimeout(leave, SEEK_FADE_MS + SEEK_LINGER_MS) };
+    }
+
+    hideSeek() {
+      if (this.seek) clearTimeout(this.seek.timer);
+      this.seek = null;
+      this.el("ytSeekOverlay")?.classList.add("hidden");
+    }
+
+    setSpeedmaster(on) {
+      this.el("ytSpeedmasterPill")?.classList.toggle("hidden", !on);
+    }
+
+    reset() {
+      this.hideBezel();
+      this.hideSeek();
+      this.setSpeedmaster(false);
+    }
+  }
+
+  // Keys typed here belong to the field, never to the player.
+  function isTextEntry(el) {
+    return Boolean(el && (["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName) || el.isContentEditable));
+  }
+
+  // Characters typed with Shift on US and JIS keyboards match without the Shift.
+  const SHIFTED_SYMBOLS = new Set(["?", "<", ">", "+", "="]);
+
+  function keyChord(e) {
+    const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    const shift = e.shiftKey && !SHIFTED_SYMBOLS.has(e.key);
+    return [e.ctrlKey && "Ctrl", e.metaKey && "Meta", e.altKey && "Alt", shift && "Shift", key].filter(Boolean).join("+");
+  }
+
+  // YouTube's player keys (digits seek to tenths and are handled beside this table). An action that
+  // returns false declines the key, so app.js and the browser keep it.
+  const PLAYER_KEYS = new Map(Object.entries({
+    " ": (player, e) => player.pressSpace(e),
+    k: (player) => player.togglePlaybackWithBezel(),
+    m: (player) => {
+      player.toggleMute();
+      player.showVolumeBezel();
+    },
+    j: (player) => player.keySeek(-10),
+    l: (player) => player.keySeek(10),
+    ArrowLeft: (player) => player.keySeek(-5),
+    ArrowRight: (player) => player.keySeek(5),
+    ArrowUp: (player) => player.stepVolume(1),
+    ArrowDown: (player) => player.stepVolume(-1),
+    Home: (player) => player.seekToMs(0),
+    End: (player) => player.seekToEnd(),
+    ",": (player) => player.stepFrame(-1),
+    ".": (player) => player.stepFrame(1),
+    "<": (player) => player.stepPlaybackRate(-1),
+    ">": (player) => player.stepPlaybackRate(1),
+    "Shift+,": (player) => player.stepPlaybackRate(-1),
+    "Shift+.": (player) => player.stepPlaybackRate(1),
+    f: (player) => player.toggleFullscreen(),
+    t: (player) => player.toggleTheater(),
+    i: (player) => player.toggleMiniplayer(),
+    c: (player) => player.keyToggleCaptions(),
+    "+": (player) => player.stepCaptionSize(1),
+    "=": (player) => player.stepCaptionSize(1),
+    "-": (player) => player.stepCaptionSize(-1),
+    "Shift+n": (player, e) => player.keyNextVideo(e),
+    "Shift+p": (player, e) => player.keyPreviousVideo(e),
+    "Shift+l": (player) => player.keyToggleLoop(),
+    "?": (player) => player.keyShortcuts(),
+    "Ctrl+ArrowLeft": (player, e) => player.keyChapter(e, -1),
+    "Ctrl+ArrowRight": (player, e) => player.keyChapter(e, 1),
+    "Alt+ArrowLeft": (player, e) => player.keyChapter(e, -1),
+    "Alt+ArrowRight": (player, e) => player.keyChapter(e, 1),
+    "Ctrl+Shift+l": (player, e) => player.keyTalk(e),
+    "Meta+Shift+l": (player, e) => player.keyTalk(e)
+  }));
+
   class YouTubeCinemaAxis {
     constructor() {
       this.root = null;
       this.hooks = {};
       this.eventsBound = false;
+      this.prefs = loadPlayerPrefs();
 
       this.activeTab = "home";
       this.drawerOpen = true;
@@ -472,6 +839,13 @@
       this.subscriptions = [];
       this.subFeed = [];
       this.watchLater = [];
+      this.watchHistoryStack = [];
+      // null while the video has not ended; otherwise the end screen and its Up next countdown, if any.
+      this.endScreen = null;
+      // The fullscreen drawer of more videos the wheel pulls up (the ended video shows them by itself).
+      this.moreVideosOpen = false;
+      this.moreVideosHtml = "";
+      this.sleep = { status: null, armedEndOfVideo: false, firedSeq: null };
 
       this.sponsorSegments = [];
       this.skippedUuids = new Set();
@@ -480,6 +854,39 @@
       this.pendingA = null;
       this.abLoopInFlight = 0;
       this.playbackRate = 1.0;
+      // The 2x hold in progress, if any: { savedRate, wasPaused }.
+      this.hold = null;
+      // Every command this player sends (play, pause, speed, volume) carries the owner it was made under. Music
+      // taking playback over starts a new owner, so nothing still queued or retrying reaches the Music track.
+      this.backendOwner = 0;
+      const owned = ({ owner, seq = this.loadSeq }) => owner === this.backendOwner && seq === this.loadSeq;
+      // A failed rate change is retried for the video it was asked for, so a lost 2x restore cannot let the
+      // next snapshot bring 2x back.
+      this.rateSender = new LatestSender(({ rate }) => RYTM.api.setVolume({ playback_rate: rate }), {
+        shouldSend: ({ owner }) => owner === this.backendOwner,
+        shouldRetry: owned
+      });
+      this.volumeSender = new LatestSender(({ volume, muted }) => RYTM.api.setVolume({ volume, muted }), {
+        shouldSend: ({ owner }) => owner === this.backendOwner,
+        shouldRetry: ({ owner }) => owner === this.backendOwner
+      });
+      // Native audio plays in the backend. Play and pause requests go out one at a time, and `playIntent`
+      // ({ playing, restart, unseen, timer, since }) is the state the player shows and the element follows until
+      // the backend has answered every request and its own reports have caught up. `unseen` holds the requests
+      // sent whose effect no report has shown yet: the backend reports each request in a sync frame and a state,
+      // in order, so until then a report that still shows what a request changes was sent before it (see
+      // reportPredatesRequests). `restart` marks a play request that reopens the video from its end.
+      this.playIntent = null;
+      this.playSender = new LatestSender((request) => {
+        this.playIntent?.unseen.push(request);
+        return request.playing ? RYTM.api.resume() : RYTM.api.pause();
+      }, {
+        shouldSend: owned,
+        shouldRetry: owned,
+        onAnswer: (request, snap) => this.onPlayAnswer(request, snap),
+        onFail: (request) => this.forgetPlayRequest(request),
+        onIdle: (failed) => (failed ? this.reconcilePlayIntent() : this.awaitPlayReports())
+      });
 
       this.volumeState = { volume: 0.85, muted: false };
       this.latestSnapshot = null;
@@ -565,22 +972,40 @@
       this.previewPosMs = 0;
       this.previewPlaying = false;
       this.previewTick = null;
+      this.reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
       this.glowRaf = null;
       this.lastGlowAt = 0;
+      this.lastGlowFrame = -1;
       this.settingsOpen = false;
       this.settingsPage = "home";
+      this.settingsHtml = "";
       this.contextMenuOpen = false;
+      this.chaptersOpen = false;
       this.statsOpen = false;
       this.statsTimer = null;
       this.idleTimer = null;
-      this.controlsIdle = false;
       this.pointerInControls = false;
-      this.bezelTimer = null;
-      this.clickPlayTimer = null;
-      this.suppressNextCanvasClick = false;
-      this.sampleCanvas = document.createElement("canvas");
-      this.sampleCanvas.width = 24;
-      this.sampleCanvas.height = 14;
+      this.controlsPointerDown = false;
+      this.hasPlayed = false;
+      this.timeRemaining = false;
+      this.volumeWheelRemainder = 0;
+
+      this.feedback = new PlayerFeedback(() => this.root);
+      const hold = { startHold: () => this.startHold(), endHold: (state) => this.endHold(state) };
+      this.pointerPress = new PressGesture(hold);
+      this.spacePress = new PressGesture(hold);
+      this.gestureGeneration = 0;
+      // A click on the video toggles 200 ms later unless a second click cancels it.
+      this.clickToggle = null;
+      // Consecutive clicks that started and ended on the video surface; a dblclick needs two.
+      this.surfaceClicks = 0;
+      // idle | single (toggle waits out the double-tap window) | seeking (side double taps add up)
+      this.touchTaps = { phase: "idle" };
+    }
+
+    // The axis is live exactly while app.js shows its root (setAxisUI toggles .hidden).
+    get axisActive() {
+      return Boolean(this.root && !this.root.classList.contains("hidden"));
     }
 
     mount(root, hooks = {}) {
@@ -600,43 +1025,101 @@
       }
 
       const onFullscreenChange = () => {
-        const active = Boolean(fullscreenElement());
-        RYTM.api?.ipc?.("fullscreen", { enabled: active });
+        const active = this.isPlayerFullscreen();
+        RYTM.api?.ipc?.("fullscreen", { enabled: Boolean(fullscreenElement()) });
         const frame = this.root?.querySelector("#ytPlayerFrame");
         if (frame) frame.classList.toggle("is-fullscreen", active);
         this.closeMenus();
+        if (!active) this.setMoreVideosOpen(false);
         this.wakePlayerControls();
         this.syncFullscreenUi(active);
       };
       document.addEventListener("fullscreenchange", onFullscreenChange);
       document.addEventListener("webkitfullscreenchange", onFullscreenChange);
 
-      document.addEventListener("pointerdown", (e) => {
-        this.suppressNextCanvasClick = false;
-        const settingsDismissed = this.settingsOpen &&
-          !e.target?.closest?.("#ytSettingsMenu, #ytSettingsBtn, #ytRatePill, #ytAbPill");
-        const contextDismissed = this.contextMenuOpen && !e.target?.closest?.("#ytContextMenu");
-        if (settingsDismissed) this.closeSettingsMenu();
-        if (contextDismissed) this.closeContextMenu();
-        const frame = this.root?.querySelector("#ytPlayerFrame");
-        if ((settingsDismissed || contextDismissed) && e.button === 0 && frame?.contains(e.target) &&
-            !e.target?.closest?.(CANVAS_CLICK_EXCLUSIONS)) {
-          this.suppressNextCanvasClick = true;
-          clearTimeout(this.clickPlayTimer);
+      // The press is followed wherever the pointer goes, so dragging out of the player still cancels the hold.
+      window.addEventListener("pointermove", (e) => {
+        if (this.pointerPress.owns(e.pointerId)) this.pointerPress.move(e.clientX, e.clientY);
+      }, true);
+      window.addEventListener("pointerup", (e) => {
+        if (this.pointerPress.owns(e.pointerId)) this.releasePointerPress(e);
+        this.controlsPointerDown = false;
+      }, true);
+      window.addEventListener("pointercancel", (e) => {
+        if (this.pointerPress.owns(e.pointerId)) {
+          this.pointerPress.cancel();
+          this.clearTouchTaps();
+          this.surfaceClicks = 0;
+          this.syncControlsAutoHide();
         }
+        this.controlsPointerDown = false;
+      }, true);
+      window.addEventListener("blur", () => this.endHolds());
+      document.addEventListener("visibilitychange", () => this.endHolds());
+      this.reducedMotion?.addEventListener?.("change", () => this.syncAmbientMode());
+      RYTM.themes?.onChange?.(() => this.syncAmbientMode());
+
+      // Presses inside the player dismiss its menus in the frame's own pointerdown handler.
+      document.addEventListener("pointerdown", (e) => {
+        if (this.root?.querySelector("#ytPlayerFrame")?.contains(e.target)) return;
+        this.dismissMenusFor(e.target);
+        this.surfaceClicks = 0;
       }, true);
 
+      // Space pressed before a text field takes focus belongs to the text: the armed press neither holds nor toggles.
+      document.addEventListener("focusin", (e) => {
+        if (isTextEntry(e.target) && this.spacePress.state.phase === "pressed") this.spacePress.cancel();
+      });
+
       document.addEventListener("keydown", (e) => {
-        if (e.isComposing || e.keyCode === 229) return;
-        if (e.key !== "Escape") return;
-        if (this.settingsOpen) this.closeSettingsMenu({ restoreFocus: true });
-        else if (this.contextMenuOpen) this.closeContextMenu();
-        else if (this.statsOpen) this.toggleStatsForNerds(false);
-        else if (this.isPlayerFullscreen()) this.toggleFullscreen();
-        else return;
+        if (e.key !== "Escape" || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (document.querySelector("#setupModal.open, #settingsModal.open, #shortcutsModal.open, dialog[open]") || RYTM.commandPalette?.isOpen?.()) return;
+        if (!this.escapeTopLayer()) return;
         e.preventDefault();
         e.stopPropagation();
       }, true);
+
+      // Space toggles on keyup; its keydown (routed through app.js to handleMediaKey) only arms the 2x hold.
+      // In a text field or an IME composition the keyup only ends a 2x hold that is already playing.
+      document.addEventListener("keyup", (e) => {
+        if (e.key !== " ") return;
+        if (e.isComposing || e.keyCode === 229 || isTextEntry(document.activeElement)) {
+          if (this.spacePress.holding) this.spacePress.release();
+          else this.spacePress.cancel();
+          return;
+        }
+        const result = this.spacePress.release();
+        if (!result) return;
+        e.preventDefault();
+        if (result === "click") this.togglePlaybackWithBezel();
+      });
+    }
+
+    // One Escape closes one layer: an open menu (and a 2x hold under it), the hold, the countdown, stats,
+    // then fullscreen. Menus go first whatever has focus, so the next click cannot land on a stale menu item.
+    escapeTopLayer() {
+      if (this.settingsOpen || this.contextMenuOpen || this.chaptersOpen) {
+        this.endHolds();
+        this.closeMenus({ restoreFocus: true });
+        return true;
+      }
+      if (this.endHolds()) return true;
+      if (this.endScreen?.countdown) this.cancelCountdown({ restoreFocus: true });
+      else if (this.statsOpen) this.toggleStatsForNerds(false);
+      else if (this.moreVideosMode() === "drawer") this.setMoreVideosOpen(false);
+      else if (this.isPlayerFullscreen()) this.toggleFullscreen();
+      else return false;
+      return true;
+    }
+
+    dismissMenusFor(target) {
+      const settings = this.settingsOpen && !target?.closest?.("#ytSettingsMenu, #ytSettingsBtn, #ytRatePill, #ytAbPill");
+      const context = this.contextMenuOpen && !target?.closest?.("#ytContextMenu");
+      const chapters = this.chaptersOpen && !target?.closest?.("#ytChaptersPopover, #ytCurrentChapter");
+      if (settings) this.closeSettingsMenu();
+      if (context) this.closeContextMenu();
+      if (chapters) this.closeChaptersPopover();
+      return settings || context || chapters;
     }
 
     setConfig(cfg) {
@@ -647,6 +1130,20 @@
       }
       if (cfg.video_preferred_quality) {
         this.stream.preferredQuality = normalizeQuality(cfg.video_preferred_quality);
+      }
+      // The server's copy wins: localStorage is per origin, and the desktop app gets a new port each launch.
+      if (cfg.cinema && typeof cfg.cinema === "object") {
+        const size = Number(cfg.cinema.caption_size_percent);
+        this.prefs = {
+          autoplay: cfg.cinema.autoplay !== false,
+          ambient: cfg.cinema.ambient_mode !== false,
+          captionSize: CAPTION_SIZES.includes(size) ? size : 100
+        };
+        savePlayerPrefs(this.prefs);
+        this.syncAutoplayUi();
+        this.syncCaptionSize();
+        this.syncAmbientMode();
+        this.renderSettingsMenuIfOpen();
       }
       if (!this.latestSnapshot?.video_mode && typeof cfg.video_sync_native_audio === "boolean") {
         this.stream.videoMode = cfg.video_sync_native_audio ? "synced_native" : "muxed_browser";
@@ -688,23 +1185,26 @@
       return this.hideShorts ? items.filter((item) => item && !item.is_short) : items.slice();
     }
 
+    // The player keeps its DOM while another tab shows, so its lists and pick follow the filter from any tab.
     onHideShortsUpdated() {
-      if (this.activeTab === "cinema" && this.currentVideo) {
+      if (this.currentVideo) {
         this.renderDrawerBody();
-      } else if (this.activeTab === "search" && this.lastSearchQuery) {
-        this.runSearch(this.lastSearchQuery);
-        return;
-      } else if (this.activeTab === "home") {
-        this.loadHomeFeed(true);
-        return;
+        this.syncNextPick();
       }
-      if (this.activeTab !== "cinema") {
-        this.renderActiveTab();
-      }
+      if (this.activeTab === "search" && this.lastSearchQuery) this.runSearch(this.lastSearchQuery);
+      else if (this.activeTab === "home") this.loadHomeFeed(true);
+      else if (this.activeTab !== "cinema") this.renderActiveTab();
     }
 
     setTab(tab) {
       this.activeTab = tab || "home";
+      if (this.activeTab === "cinema" && this.cornerMiniActive) this.hooks.setMiniplayer?.(false);
+      if (this.activeTab !== "cinema") {
+        this.resetGestures();
+        this.cancelCountdown();
+        this.closeMenus();
+      }
+      this.syncAmbientMode();
       this.syncTabButtons();
       this.renderActiveTab();
       if (this.activeTab === "home" && !this.homeLoaded) this.loadHomeFeed();
@@ -764,7 +1264,7 @@
           if (typeof startPositionMs === "number") {
             this.stream.pendingSeekMs = startPositionMs;
           }
-          this.startGlowLoop();
+          this.syncAmbientMode();
           return;
         }
         if (this.currentVideo && this.currentVideo.id === initialVideoId) {
@@ -791,18 +1291,18 @@
         }
       }
 
-      this.startGlowLoop();
+      this.syncAmbientMode();
     }
 
     deactivate() {
+      this.resetGestures();
+      this.cancelCountdown();
       this.disconnectHomeObserver();
       this.closeMenus();
       this.toggleStatsForNerds(false);
       ++this.qualitySeq;
       this.cancelQualityStage?.();
       clearTimeout(this.idleTimer);
-      clearTimeout(this.bezelTimer);
-      clearTimeout(this.clickPlayTimer);
       this.saveCurrentProgress(true);
       const videoEl = this.getVideoEl();
       if (videoEl && !videoEl.paused && !this.cornerMiniActive) {
@@ -811,14 +1311,14 @@
       this.previewPlaying = false;
       clearInterval(this.previewTick);
       if (!this.cornerMiniActive) {
+        this.releaseBackend();
         if (this.recovery.retryTimer !== null && videoEl) this.releaseMediaSource(videoEl);
         this.clearStreamRecovery();
         this.stopSyncLoop();
         this.stopAudioTap();
         this.stopCompanionAudio({ clearSrc: false });
       }
-      cancelAnimationFrame(this.glowRaf);
-      this.glowRaf = null;
+      this.syncAmbientMode();
     }
 
     getVideoEl() {
@@ -856,6 +1356,8 @@
       const poster = this.root?.querySelector("#ytPreviewPoster");
       this.cornerMiniActive = false;
       this.cornerMiniSlot = null;
+      // The corner player closing over Music leaves playback to Music.
+      if (!this.axisActive) this.releaseBackend();
       if (videoEl && frame && videoEl.parentElement !== frame) {
         const shouldResume = !videoEl.paused || this.isBackendOrLocalPlaying();
         if (typeof frame.moveBefore === "function") {
@@ -876,14 +1378,135 @@
 
     isBackendOrLocalPlaying() {
       if (RYTM.api.previewMode) return this.previewPlaying;
-      if (this.isSyncedNative()) {
-        if (this.sync.anchor && this.sync.anchor.media_id === this.currentVideo?.id) {
-          return this.sync.anchor.running;
-        }
-        return this.latestSnapshot?.current_video?.id === this.currentVideo?.id && isPlayingState(this.latestSnapshot);
-      }
+      if (this.isSyncedNative()) return this.playIntent ? this.playIntent.playing : this.backendRunning();
       const videoEl = this.getVideoEl();
       return Boolean(videoEl && !videoEl.paused);
+    }
+
+    // What the backend last reported for this video's native audio.
+    backendRunning() {
+      if (this.sync.anchor && this.sync.anchor.media_id === this.currentVideo?.id) {
+        return this.sync.anchor.running;
+      }
+      return this.latestSnapshot?.current_video?.id === this.currentVideo?.id && isPlayingState(this.latestSnapshot);
+    }
+
+    // The muted element runs with the backend's audio, and never while a pending request asks for a pause.
+    nativeElementShouldRun() {
+      return this.backendRunning() && this.playIntent?.playing !== false;
+    }
+
+    syncNativeElement() {
+      const videoEl = this.getVideoEl();
+      if (!this.isSyncedNative() || !this.isCurrentMedia(videoEl) || this.stream.audioOnly || this.recovery.retryTimer !== null) return;
+      const run = this.nativeElementShouldRun();
+      // Latched, so media load events start the element as soon as data is available.
+      this.stream.pendingAutoplay = run;
+      if (run && videoEl.paused) {
+        if (videoEl.readyState >= 1) videoEl.play().catch(() => {});
+      } else if (!run && !videoEl.paused) {
+        videoEl.pause();
+      }
+    }
+
+    // `restart` reopens a video the backend stopped at its end (Replay, Loop).
+    requestPlaying(playing, { restart = false } = {}) {
+      const previous = this.playIntent;
+      clearTimeout(previous?.timer);
+      restart = playing && restart;
+      // `since` is the report a restart answers: a newer one that still shows the end means it did not take.
+      this.playIntent = { playing, restart, unseen: previous?.unseen || [], timer: null, since: restart ? this.latestSnapshot : null };
+      this.playSender.push({ playing, restart, seq: this.loadSeq, owner: this.backendOwner });
+      this.syncNativeElement();
+      this.syncPlayPauseUi();
+    }
+
+    // A report sent before the oldest unseen request took effect still shows what that request changes: the
+    // playback a pause stops, the pause a resume ends, the end a restart leaves. The first report that shows the
+    // change marks the request seen; reports before it are dropped. An end after an ordinary resume is news.
+    reportPredatesRequests(running, atEnd) {
+      const unseen = this.playIntent?.unseen;
+      while (unseen?.length) {
+        const { playing, restart } = unseen[0];
+        const before = restart ? atEnd : (playing ? !running && !atEnd : running);
+        if (before) return true;
+        unseen.shift();
+      }
+      return false;
+    }
+
+    // An answer is the newest state the player has, unless the reports already showed the request.
+    onPlayAnswer(request, snap) {
+      if (snap && this.playIntent?.unseen.includes(request)) this.onBackendState(snap, { answer: true });
+    }
+
+    forgetPlayRequest(request) {
+      const unseen = this.playIntent?.unseen;
+      if (unseen?.includes(request)) unseen.splice(unseen.indexOf(request), 1);
+    }
+
+    // Every request is answered: the intent settles once the reports show them all, or REPORT_WAIT_MS later.
+    awaitPlayReports() {
+      const intent = this.playIntent;
+      if (!intent) return;
+      if (!intent.unseen.length) {
+        this.settlePlayIntent();
+        return;
+      }
+      clearTimeout(intent.timer);
+      intent.timer = setTimeout(() => this.playIntent === intent && this.settlePlayIntent(), REPORT_WAIT_MS);
+    }
+
+    settleIfCaughtUp() {
+      const intent = this.playIntent;
+      if (intent && !intent.unseen.length && !this.playSender.inFlight) this.settlePlayIntent();
+    }
+
+    // The last request never got through: the backend's own state decides what the player shows.
+    reconcilePlayIntent() {
+      const intent = this.playIntent;
+      if (!intent) return;
+      withinMs(Promise.resolve(RYTM.api.getPlayerState?.()), SEND_TIMEOUT_MS).then((snap) => {
+        if (this.playIntent !== intent || !snap) return;
+        intent.unseen.length = 0;
+        this.onBackendState(snap, { answer: true });
+      }).catch(() => {}).finally(() => {
+        if (this.playIntent === intent) this.settlePlayIntent({ failed: true });
+      });
+    }
+
+    // Snapshots and frames drive the element and the button again. A restart the backend did not take shows the
+    // end instead of trying again: every request failed, or a report newer than the restarted end still shows it.
+    settlePlayIntent({ failed = false } = {}) {
+      const intent = this.playIntent;
+      if (!intent) return;
+      clearTimeout(intent.timer);
+      this.playIntent = null;
+      this.syncNativeElement();
+      this.syncPlayPauseUi();
+      if (intent.restart && (failed || this.latestSnapshot !== intent.since) && this.nativeStoppedAtEnd()) this.markEnded();
+    }
+
+    dropPlayIntent() {
+      clearTimeout(this.playIntent?.timer);
+      this.playIntent = null;
+    }
+
+    // Music took playback over: nothing this player still has queued or retrying may reach the backend.
+    releaseBackend() {
+      this.backendOwner += 1;
+      this.dropPlayIntent();
+    }
+
+    nativeStoppedAtEnd(snap = this.latestSnapshot) {
+      if (!snap || snap.current_video?.id !== this.currentVideo?.id) return false;
+      const duration = Number(snap.duration_ms || this.currentVideo?.duration_ms);
+      return normalizeSnapState(snap) === "stopped" && duration > 0 && Number(snap.position_ms) >= duration;
+    }
+
+    frameAtEnd(frame) {
+      const duration = Number(this.latestSnapshot?.duration_ms || this.currentVideo?.duration_ms);
+      return !frame.running && duration > 0 && Number(frame.media_pts_ms) >= duration;
     }
 
     getCurrentPositionMs() {
@@ -951,12 +1574,24 @@
       return null;
     }
 
-    async loadVideoById(id, startPositionMs = null, { notifyBackend = true, videoHint = null, abLoop = null } = {}) {
+    async loadVideoById(id, startPositionMs = null, { notifyBackend = true, videoHint = null, abLoop = null, fromHistory = false } = {}) {
+      // Picking a video while the miniplayer shows (from the home feed behind it) expands it, as on YouTube.
+      if (this.cornerMiniActive) this.hooks.setMiniplayer?.(false);
+      this.resetGestures();
+      this.clearEndScreen();
+      this.hasPlayed = false;
+      this.dropPlayIntent();
       const previousSeq = this.loadSeq;
       const seq = ++this.loadSeq;
       ++this.qualitySeq;
       this.cancelQualityStage?.();
-      if (this.currentVideo?.id !== id) this.saveCurrentProgress(true, previousSeq);
+      if (this.currentVideo?.id !== id) {
+        this.saveCurrentProgress(true, previousSeq);
+        if (this.currentVideo && !fromHistory) {
+          this.watchHistoryStack.push(this.currentVideo);
+          if (this.watchHistoryStack.length > 30) this.watchHistoryStack.shift();
+        }
+      }
       this.clearStreamRecovery();
       this.recovery.attempts = 0;
       this.stopSyncLoop();
@@ -972,8 +1607,6 @@
       this.captions.vttBlobUrl = null;
       clearInterval(this.previewTick);
       this.previewPlaying = false;
-      clearTimeout(this.clickPlayTimer);
-      this.suppressNextCanvasClick = false;
       this.loadingVideoId = id;
       this.closeMenus();
       this.skippedUuids.clear();
@@ -1027,6 +1660,9 @@
       };
 
       this.currentVideo = seed;
+      this.related = [];
+      this.moreVideosOpen = false;
+      this.syncMoreVideos();
       this.lastMirroredMuxedState = null;
       this.previewPosMs = this.stream.pendingSeekMs;
       this.activeTab = "cinema";
@@ -1049,7 +1685,7 @@
       this.renderDrawerBody();
       this.setOverlayState({ loading: true, error: null });
       this.updateTimelineHud();
-      this.startGlowLoop();
+      this.syncAmbientMode();
 
       if (notifyBackend) {
         const command = { video: seed, video_id: id, axis: "youtube", position_ms: Math.round(initialPosMs) };
@@ -1101,7 +1737,7 @@
     }
 
     prefetchTopRelated() {
-      const next = this.filterShorts(this.related)[0];
+      const next = this.nextVideoHint();
       if (!next || !next.id || !RYTM.api.prefetchMedia) return;
       if (this.prefetchAbort) {
         try { this.prefetchAbort.abort(); } catch (_) {}
@@ -1207,7 +1843,11 @@
         if (this.abLoop && this.previewPosMs >= this.abLoop[1]) {
           this.previewPosMs = this.abLoop[0];
         } else if (this.previewPosMs >= dur) {
-          this.previewPosMs = 0;
+          this.previewPosMs = this.loopSingle ? 0 : dur;
+          if (!this.loopSingle) {
+            this.previewPlaying = false;
+            this.markEnded();
+          }
         }
         this.checkSponsorBlock(this.previewPosMs);
         this.updateTimelineHud();
@@ -1448,10 +2088,10 @@
       if (!this.isCurrentMedia(videoEl) || this.stream.audioOnly || this.recovery.retryTimer !== null) return;
       const label = formatQualityLabel(normalized);
       const ja = RYTM.i18n?.getLocale?.() === "ja";
-      this.showBezel(tr("yt_quality_switching", ja ? "{quality} に切替中..." : "Switching to {quality}...", { quality: label }));
+      this.showTextBezel(tr("yt_quality_switching", ja ? "{quality} に切替中..." : "Switching to {quality}...", { quality: label }));
       const swapped = await this.stageQualitySwap(candidates, normalized, seq, qualitySeq);
       if (!swapped && seq === this.loadSeq && qualitySeq === this.qualitySeq) {
-        this.showBezel(tr("yt_quality_switch_error", ja ? "画質を切り替えられませんでした" : "Could not switch quality"));
+        this.showTextBezel(tr("yt_quality_switch_error", ja ? "画質を切り替えられませんでした" : "Could not switch quality"));
       }
     }
 
@@ -1642,11 +2282,14 @@
       }, 250 * (2 ** (attempt - 1)));
     }
 
-    onBackendState(snap) {
+    // `answer`: the snapshot answers this player's own play or pause request, so it cannot predate it.
+    onBackendState(snap, { answer = false } = {}) {
       if (!snap) return;
       const axis = RYTM.api.normalizeAxis(snap.axis);
       if (axis === "youtube" && this.currentVideo && snap.current_video?.id !== this.currentVideo.id) return;
       if (snap.sync_epoch && snap.sync_epoch < this.sync.syncEpoch) return;
+      if (!answer && axis === "youtube" && this.currentVideo &&
+          this.reportPredatesRequests(isPlayingState(snap), this.nativeStoppedAtEnd(snap))) return;
       this.latestSnapshot = snap;
 
       if (typeof snap.volume === "number") {
@@ -1655,7 +2298,8 @@
       if (typeof snap.muted === "boolean") {
         this.volumeState.muted = snap.muted;
       }
-      if (typeof snap.playback_rate === "number" && snap.playback_rate > 0) {
+      if (!this.rateSender.inFlight && !this.activeHold() &&
+          typeof snap.playback_rate === "number" && snap.playback_rate > 0) {
         this.playbackRate = snap.playback_rate;
       }
       if (typeof snap.sync_epoch === "number" && snap.sync_epoch > 0) {
@@ -1700,16 +2344,8 @@
         if (videoEl && !RYTM.api.previewMode) {
           this.applyAudioOwnershipToElement(videoEl);
           const canPlay = this.isCurrentMedia(videoEl) && !this.stream.audioOnly && this.recovery.retryTimer === null;
-          if (this.isSyncedNative() && canPlay) {
-            const shouldPlay = isPlayingState(snap);
-            if (shouldPlay && videoEl.paused) {
-              // Latch autoplay so media load events resume as soon as data is available.
-              this.stream.pendingAutoplay = true;
-              if (videoEl.readyState >= 1) videoEl.play().catch(() => {});
-            } else if (!shouldPlay && !videoEl.paused) {
-              videoEl.pause();
-              this.stream.pendingAutoplay = false;
-            }
+          if (this.isSyncedNative()) {
+            this.syncNativeElement();
           } else if (canPlay) {
             const snapState = normalizeSnapState(snap);
             if (snapState && snapState !== this.lastMirroredMuxedState) {
@@ -1757,6 +2393,11 @@
         this.syncRateUi();
         this.syncStatsHud();
       }
+      if (axis === "youtube" && this.isSyncedNative()) {
+        if (this.nativeStoppedAtEnd(snap)) this.onPlaybackComplete("backend");
+        else if (isPlayingState(snap) && this.endScreen) this.clearEndScreen();
+      }
+      this.settleIfCaughtUp();
     }
 
     onVideoSyncFrame(frame) {
@@ -1767,6 +2408,7 @@
       const previous = this.sync.anchor;
       if (previous?.media_id === frame.media_id && previous.sync_epoch === epoch
           && previous.seq > 0 && seq <= previous.seq) return;
+      if (this.reportPredatesRequests(Boolean(frame.running), this.frameAtEnd(frame))) return;
       this.sync.syncEpoch = epoch;
 
       this.sync.anchor = {
@@ -1780,20 +2422,11 @@
       };
 
       if (this.isSyncedNative()) {
-        const videoEl = this.getVideoEl();
-        if (this.isCurrentMedia(videoEl) && !this.stream.audioOnly && this.recovery.retryTimer === null) {
-          if (frame.running && videoEl.paused) {
-            // Latch autoplay so media load events resume as soon as data is available.
-            this.stream.pendingAutoplay = true;
-            if (videoEl.readyState >= 1) videoEl.play().catch(() => {});
-          } else if (!frame.running && !videoEl.paused) {
-            videoEl.pause();
-            this.stream.pendingAutoplay = false;
-          }
-        }
+        this.syncNativeElement();
         this.syncPlayPauseUi();
         this.updateTimelineHud();
       }
+      this.settleIfCaughtUp();
     }
 
     startSyncLoop() {
@@ -1857,9 +2490,10 @@
       const fps = Math.max(15, Number(this.stream.activeFormat?.fps) || 30);
       const deadbandMs = Math.max(SYNC_CFG.deadbandMinMs, 500 / fps);
 
-      if (native && !anchor.running) {
+      if (native && !this.nativeElementShouldRun()) {
         if (!videoEl.paused) videoEl.pause();
-        if (Math.abs(driftMs) > deadbandMs && now - this.sync.lastHardSeekAt >= SYNC_CFG.hardSeekCooldownMs) {
+        // While a request is pending the anchor predates it, so the frame holds until the backend answers.
+        if (!this.playIntent && Math.abs(driftMs) > deadbandMs && now - this.sync.lastHardSeekAt >= SYNC_CFG.hardSeekCooldownMs) {
           videoEl.currentTime = Math.max(0, targetMs / 1000);
           this.sync.lastHardSeekAt = now;
         }
@@ -1961,31 +2595,27 @@
 
     togglePlayPause() {
       if (!this.currentVideo || this.stream.audioOnly) return;
+      const replay = Boolean(this.endScreen);
+      this.clearEndScreen();
       if (RYTM.api.previewMode) {
+        if (replay || this.previewPosMs >= this.getDurationMs()) this.previewPosMs = 0;
         this.previewPlaying = !this.previewPlaying;
         this.syncPlayPauseUi();
         return;
       }
       if (this.isSyncedNative()) {
-        const playing = this.isBackendOrLocalPlaying();
-        const seq = this.loadSeq;
-        this.stream.pendingAutoplay = !playing;
-        (playing ? RYTM.api.pause() : RYTM.api.resume())
-          .then((snap) => { if (seq === this.loadSeq && snap) this.onBackendState(snap); })
-          .catch(() => {});
-        const videoEl = this.getVideoEl();
-        if (videoEl) {
-          if (playing && !videoEl.paused) videoEl.pause();
-          else if (!playing && videoEl.paused) this.maybeAutoplayVideo(videoEl);
-        }
+        // A replay needs no seek: the backend reopens a video stopped at its end from the start.
+        if (replay) this.requestPlaying(true, { restart: true });
+        else this.requestPlaying(!this.isBackendOrLocalPlaying());
         return;
       }
       const videoEl = this.getVideoEl();
       if (!videoEl) return;
       if (videoEl.paused) {
+        if (replay) this.seekToMs(0, { notifyBackend: false });
         this.stream.pendingAutoplay = true;
         this.maybeAutoplayVideo(videoEl);
-        RYTM.api.resume().catch(() => {});
+        this.resumeBackend();
       } else {
         this.stream.pendingAutoplay = false;
         videoEl.pause();
@@ -1993,7 +2623,40 @@
       }
     }
 
+    // Browser playback: the backend follows the element. Once the backend has heard this video end, playing it
+    // again is a new playback with its own sync epoch, so the backend hears that end too.
+    resumeBackend() {
+      if (this.sync.endedReportedEpoch !== this.sync.syncEpoch) {
+        RYTM.api.resume().catch(() => {});
+        return;
+      }
+      this.sync.endedReportedEpoch = null;
+      const seq = this.loadSeq;
+      const video = this.currentVideo;
+      RYTM.api.play({ video, video_id: video.id, axis: "youtube", position_ms: Math.round(this.getCurrentPositionMs()) })
+        .then((snap) => { if (seq === this.loadSeq && snap) this.onBackendState(snap); })
+        .catch(() => {});
+    }
+
+    setPlaying(playing) {
+      if (playing !== this.isBackendOrLocalPlaying()) this.togglePlayPause();
+    }
+
+    playPauseBezel(willPlay) {
+      return willPlay
+        ? { icon: svgPlayIcon(), label: tr("yt_bezel_play", "Play") }
+        : { icon: svgPauseIcon(), label: tr("yt_bezel_pause", "Pause") };
+    }
+
+    // `k`, the Space keyup and a touch tap: the center bezel shows the action as it happens.
+    togglePlaybackWithBezel() {
+      const willPlay = !this.isBackendOrLocalPlaying();
+      this.togglePlayPause();
+      this.feedback.showBezel(this.playPauseBezel(willPlay));
+    }
+
     seekToMs(ms, { notifyBackend = true } = {}) {
+      this.clearEndScreen();
       const dur = this.getDurationMs() || 1;
       const clamped = Math.max(0, Math.min(dur, Math.round(ms)));
       const videoEl = this.getVideoEl();
@@ -2024,6 +2687,39 @@
       this.seekToMs(this.getCurrentPositionMs() + deltaMs);
     }
 
+    // Seeks and shows the side overlay; a seek that cannot move (already at the start or end) shows nothing.
+    seekWithOverlay(deltaMs, side, seconds) {
+      const from = this.getCurrentPositionMs();
+      const duration = this.getDurationMs();
+      const to = clampNumber(from + deltaMs, 0, duration > 0 ? duration : Math.max(0, from + deltaMs));
+      if (Math.abs(to - from) < 1) return;
+      this.seekToMs(to);
+      this.feedback.showSeek(side, seconds);
+    }
+
+    // Arrow keys and J/L scale with the playback rate, as on YouTube; the overlay shows the nominal seconds.
+    keySeek(seconds) {
+      this.seekWithOverlay(seconds * 1000 * this.playbackRate, Math.sign(seconds), Math.abs(seconds));
+    }
+
+    seekToTenth(tenth) {
+      const duration = this.getDurationMs();
+      if (duration > 0) this.seekToMs((tenth / 10) * duration);
+    }
+
+    seekToEnd() {
+      const duration = this.getDurationMs();
+      if (duration > 0) this.seekToMs(Math.max(0, duration - 2000));
+    }
+
+    // `,` and `.` step one frame, only while paused.
+    stepFrame(direction) {
+      if (this.isBackendOrLocalPlaying()) return false;
+      const fps = Number(this.stream.activeFormat?.fps) || 30;
+      this.seekToMs(this.getCurrentPositionMs() + (direction * 1000) / fps);
+      return true;
+    }
+
     setVolume(volume, muted = undefined) {
       const clamped = Math.max(0, Math.min(1, Number(volume)));
       this.volumeState.volume = clamped;
@@ -2042,18 +2738,46 @@
         }
       }
       this.syncVolumeUi();
-      RYTM.api.setVolume({
-        volume: this.volumeState.volume,
-        muted: this.volumeState.muted
-      }).catch(() => {});
+      this.volumeSender.push({ volume: this.volumeState.volume, muted: this.volumeState.muted, owner: this.backendOwner });
     }
 
     toggleMute() {
       this.setVolume(this.volumeState.volume, !this.volumeState.muted);
-      const ja = RYTM.i18n?.getLocale?.() === "ja";
-      this.showBezel(this.volumeState.muted
-        ? tr("yt_muted", ja ? "ミュート" : "Muted")
-        : tr("yt_unmuted", ja ? "ミュート解除" : "Unmuted"));
+      this.wakePlayerControls();
+    }
+
+    // `m`, Up and Down: the speaker in the circle and the level near the top ("0%" while muted).
+    showVolumeBezel() {
+      const muted = this.volumeState.muted || this.volumeState.volume === 0;
+      const text = `${muted ? 0 : Math.round(this.volumeState.volume * 100)}%`;
+      this.feedback.showBezel({ icon: svgVolumeIcon(muted, this.volumeState.volume), text });
+    }
+
+    // Up and Down change the level without unmuting, as on YouTube.
+    stepVolume(direction) {
+      const level = clampNumber(Math.round(this.volumeState.volume * 100) + 5 * direction, 0, 100);
+      this.setVolume(level / 100, this.volumeState.muted);
+      this.showVolumeBezel();
+    }
+
+    // About 10% per wheel notch. Pixel deltas carry their remainder, so 4 px touchpad bursts add up.
+    onVolumeWheel(e) {
+      e.preventDefault();
+      const raw = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : -e.deltaY;
+      if (!raw) return;
+      let points;
+      if (e.deltaMode) {
+        points = Math.sign(raw) * 10;
+      } else {
+        const total = this.volumeWheelRemainder + clampNumber(raw, -100, 100);
+        points = Math.trunc(total / 10);
+        this.volumeWheelRemainder = total - points * 10;
+      }
+      if (!points) return;
+      const level = clampNumber(Math.round(this.volumeState.volume * 100) + points, 0, 100);
+      this.setVolume(level / 100, this.volumeState.muted);
+      // The slider usually keeps its value while focused, so a drag is never overwritten; the wheel moved it.
+      this.syncVolumeUi({ force: true });
       this.wakePlayerControls();
     }
 
@@ -2061,9 +2785,17 @@
       this.loopSingle = !this.loopSingle;
       this.syncLoopUi();
       if (!this.loopSingle || !this.currentVideo) return;
+      this.cancelCountdown();
+      if (RYTM.api.previewMode && this.previewPosMs >= this.getDurationMs()) {
+        this.previewPosMs = 0;
+        this.previewPlaying = true;
+        this.clearEndScreen();
+        this.syncPlayPauseUi();
+        return;
+      }
       const videoEl = this.getVideoEl();
       if (!videoEl || !videoEl.ended) return;
-      // Loop was enabled while the video had already finished — restart it immediately.
+      // Loop was enabled while the video had already finished, so restart it at once.
       this.stream.pendingAutoplay = true;
       this.seekToMs(0);
       this.maybeAutoplayVideo(videoEl);
@@ -2072,8 +2804,13 @@
       }
     }
 
+    // An explicit change ends a 2x hold first, so it applies to the rate the hold restored.
     setPlaybackRate(rate) {
-      const next = Math.max(0.25, Math.min(4.0, Number(rate) || 1.0));
+      this.endHolds();
+      this.applyPlaybackRate(clampNumber(roundRate(Number(rate) || 1), SPEED_MIN, 4));
+    }
+
+    applyPlaybackRate(next) {
       this.playbackRate = next;
       const videoEl = this.getVideoEl();
       if (videoEl) setMediaPlaybackRate(videoEl, next);
@@ -2083,30 +2820,489 @@
       this.syncRateUi();
       this.syncQualityUi();
       this.syncStatsHud();
-      RYTM.api.setVolume({ playback_rate: next }).catch(() => {});
+      this.rateSender.push({ rate: next, seq: this.loadSeq, owner: this.backendOwner });
     }
 
-    stepPlaybackRate(dir) {
-      let bestIdx = 0;
-      let bestDist = Infinity;
-      RATES.forEach((r, idx) => {
-        const d = Math.abs(r - this.playbackRate);
-        if (d < bestDist) {
-          bestDist = d;
-          bestIdx = idx;
-        }
-      });
-      const nextIdx = Math.max(0, Math.min(RATES.length - 1, bestIdx + dir));
-      const nextRate = RATES[nextIdx];
-      this.setPlaybackRate(nextRate);
-      const label = Math.abs(nextRate - 1.0) <= 0.001 ? tr("yt_speed_normal", "Normal") : `${nextRate}×`;
-      this.showBezel(label);
+    // The speed panel's - and + move 0.05 from the rate a 2x hold would restore, so the hold ends first.
+    stepFineSpeed(direction) {
+      this.endHolds();
+      this.setPlaybackRate(clampNumber(roundRate(this.playbackRate + 0.05 * direction), SPEED_MIN, SPEED_STEP_MAX));
+    }
+
+    // `<` and `>` step 0.25 inside 0.25-2x. Above 2x (the 3x chip), `>` does nothing and `<` returns to 2x.
+    stepPlaybackRate(direction) {
+      this.endHolds();
+      const current = this.playbackRate;
+      if (direction > 0 && current >= SPEED_STEP_MAX) return;
+      const next = clampNumber(roundRate(current + 0.25 * direction), SPEED_MIN, SPEED_STEP_MAX);
+      if (next === current) return;
+      this.applyPlaybackRate(next);
+      this.feedback.showBezel({ text: `${rateText(next)}x`, label: tr("yt_speed_is", "Speed is {rate}", { rate: rateText(next) }) });
+    }
+
+    activeHold() {
+      return [this.pointerPress, this.spacePress].find((press) => press.holding) || null;
+    }
+
+    isLive() {
+      return Boolean(this.videoMeta?.is_live || this.currentVideo?.is_live || this.currentVideo?.live);
+    }
+
+    // PressGesture calls this when a press reaches 500 ms. Returns the hold, "busy" while the other source
+    // already holds 2x, or null when 2x does not apply (the press then still clicks).
+    startHold() {
+      if (this.activeHold()) return "busy";
+      if (!this.currentVideo || this.stream.audioOnly || this.endScreen || this.isLive()) return null;
+      this.hold = { savedRate: this.playbackRate, wasPaused: !this.isBackendOrLocalPlaying() };
+      this.cancelClickToggle();
+      if (this.hold.wasPaused) this.setPlaying(true);
+      this.applyPlaybackRate(HOLD_RATE);
+      this.feedback.setSpeedmaster(true);
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+      this.setControlsHidden(true);
+      return this.hold;
+    }
+
+    endHold() {
+      const { savedRate, wasPaused } = this.hold;
+      this.hold = null;
+      this.applyPlaybackRate(savedRate);
+      if (wasPaused) this.setPlaying(false);
+      this.feedback.setSpeedmaster(false);
+      this.surfaceClicks = 0;
+      this.wakePlayerControls();
+    }
+
+    // The rate the viewer chose: during a 2x hold, the one the hold gives back.
+    chosenRate() {
+      return this.hold?.savedRate ?? this.playbackRate;
+    }
+
+    // Returns true when a 2x hold was undone.
+    endHolds() {
+      const pointer = this.pointerPress.cancel();
+      const space = this.spacePress.cancel();
+      return pointer || space;
+    }
+
+    cancelClickToggle() {
+      if (this.clickToggle) clearTimeout(this.clickToggle.timer);
+      this.clickToggle = null;
+    }
+
+    clearTouchTaps() {
+      if (this.touchTaps.timer) clearTimeout(this.touchTaps.timer);
+      this.touchTaps = { phase: "idle" };
+    }
+
+    // Ends holds and forgets half-finished clicks and taps: on a video change and when the player leaves view.
+    resetGestures() {
+      this.endHolds();
+      this.cancelClickToggle();
+      this.clearTouchTaps();
+      this.surfaceClicks = 0;
+      this.feedback.reset();
+    }
+
+    onFramePointerDown(e) {
+      this.wakePlayerControls();
+      const dismissed = this.dismissMenusFor(e.target);
+      const onSurface = !dismissed && e.isPrimary !== false && e.button === 0 && !e.target.closest(CANVAS_CLICK_EXCLUSIONS);
+      // A double click pairs two mouse or pen clicks on the video; a touch or any other press breaks the pair.
+      if (!onSurface || e.pointerType === "touch") this.surfaceClicks = 0;
+      if (!onSurface) return;
+      if (e.pointerType === "touch") this.touchDown();
+      this.pointerPress.press({ x: e.clientX, y: e.clientY, pointerId: e.pointerId, pointerType: e.pointerType });
+    }
+
+    // From the window's pointerup, so a press released outside the player still ends its hold.
+    releasePointerPress(e) {
+      const result = this.pointerPress.release();
+      if (result !== "click") this.surfaceClicks = 0;
+      // A held press kept the controls up; the idle clock starts now.
+      this.syncControlsAutoHide();
+      if (e.pointerType !== "touch") return;
+      this.pointerPress.takeRelease();
+      if (result === "click") this.touchTap(e.clientX);
+      else this.clearTouchTaps();
+    }
+
+    // Mouse and pen: a click on the video toggles 200 ms later; a second click inside that time cancels it.
+    onFrameClick(e) {
+      if (e.button !== 0) return;
+      const release = this.pointerPress.takeRelease();
+      if (release?.result !== "click" || e.target.closest(CANVAS_CLICK_EXCLUSIONS)) return;
+      this.surfaceClicks += 1;
+      if (this.clickToggle) {
+        this.cancelClickToggle();
+        this.feedback.hideBezel();
+        return;
+      }
+      this.feedback.showBezel(this.playPauseBezel(!this.isBackendOrLocalPlaying()));
+      const generation = ++this.gestureGeneration;
+      const timer = setTimeout(() => {
+        if (this.clickToggle?.generation !== generation) return;
+        this.clickToggle = null;
+        this.togglePlayPause();
+      }, CLICK_TOGGLE_MS);
+      this.clickToggle = { generation, timer };
+    }
+
+    // Only a double click whose two clicks both landed on the video toggles fullscreen.
+    onFrameDoubleClick(e) {
+      if (e.target.closest(CANVAS_CLICK_EXCLUSIONS) || this.surfaceClicks < 2) return;
+      this.surfaceClicks = 0;
+      this.toggleFullscreen();
+    }
+
+    // A touch inside the double-tap window holds back the pending single-tap toggle.
+    touchDown() {
+      const taps = this.touchTaps;
+      if (taps.phase === "idle" || performance.now() - taps.at > TAP_WINDOW_MS) return;
+      if (taps.timer) clearTimeout(taps.timer);
+      this.touchTaps = { ...taps, timer: null, continued: true };
+    }
+
+    // A single tap toggles once the window closes. A double tap on the left or right third seeks 10 s,
+    // and each further tap on that side inside the window adds 10 s more.
+    touchTap(clientX) {
+      const at = performance.now();
+      const side = this.tapSide(clientX);
+      if (this.touchTaps.continued) {
+        this.touchTaps = side ? { phase: "seeking", side, at } : { phase: "idle" };
+        if (side) this.seekWithOverlay(side * TAP_SEEK_SECONDS * 1000, side, TAP_SEEK_SECONDS);
+        return;
+      }
+      const generation = ++this.gestureGeneration;
+      const timer = setTimeout(() => {
+        if (this.touchTaps.generation !== generation) return;
+        this.touchTaps = { phase: "idle" };
+        this.togglePlaybackWithBezel();
+      }, TAP_WINDOW_MS);
+      this.touchTaps = { phase: "single", at, timer, generation };
+    }
+
+    tapSide(clientX) {
+      const rect = this.root?.querySelector("#ytPlayerFrame")?.getBoundingClientRect();
+      if (!rect?.width) return 0;
+      const x = (clientX - rect.left) / rect.width;
+      if (x < 1 / 3) return -1;
+      return x > 2 / 3 ? 1 : 0;
+    }
+
+    // Touch and pen long presses fire contextmenu too; those must not open the player menu.
+    onFrameContextMenu(e) {
+      if (e.target.closest("input, textarea, select, #ytContextMenu, #ytAutonavOverlay, #ytMoreVideos")) return;
+      e.preventDefault();
+      const pointerType = e.pointerType || this.pointerPress.state.origin?.pointerType;
+      if (pointerType === "touch" || pointerType === "pen") return;
+      this.openContextMenu(e.clientX, e.clientY);
     }
 
     playNextRelated() {
       const next = this.nextVideoHint();
       if (!next || !next.id) return false;
       this.loadVideoById(next.id, null, { videoHint: next });
+      return true;
+    }
+
+    playPreviousVideo() {
+      const previous = this.watchHistoryStack.pop();
+      if (!previous) return false;
+      this.loadVideoById(previous.id, null, { videoHint: previous, fromHistory: true });
+      return true;
+    }
+
+    updatePrefs(patch) {
+      this.prefs = { ...this.prefs, ...patch };
+      savePlayerPrefs(this.prefs);
+      this.hooks.onPlayerPrefsChange?.(this.prefs);
+    }
+
+    setAutoplay(on) {
+      this.updatePrefs({ autoplay: Boolean(on) });
+      if (!on) this.cancelCountdown();
+      this.syncAutoplayUi();
+    }
+
+    syncAutoplayUi() {
+      const button = this.root?.querySelector("#ytAutoplayBtn");
+      if (!button) return;
+      const on = this.prefs.autoplay;
+      const label = on ? tr("yt_autoplay_on", "Autoplay is on") : tr("yt_autoplay_off", "Autoplay is off");
+      button.setAttribute("aria-pressed", String(on));
+      button.setAttribute("aria-label", label);
+      button.title = label;
+      button.classList.toggle("active", on);
+    }
+
+    // The video reached its end: the element's ended event, or with native audio the backend stopping at the
+    // duration. Several signals can report one end; the first one counts, and while a restart is under way the
+    // end is the one it restarts (settlePlayIntent decides whether it took). An end-of-video sleep timer wins
+    // over Loop.
+    onPlaybackComplete(source) {
+      if (this.endScreen || this.playIntent?.restart) return;
+      const loopStart = this.sleepStopsAtThisEnd() ? null : (this.abLoop?.[0] ?? (this.loopSingle ? 0 : null));
+      if (loopStart !== null) {
+        // With native audio the backend repeats an A-B loop itself, and Loop waits for the backend's own stop.
+        if (this.isSyncedNative() && (this.abLoop || source !== "backend")) return;
+        this.restartAt(loopStart);
+        return;
+      }
+      this.saveCurrentProgress(true);
+      this.reportVideoEnded();
+      this.markEnded();
+    }
+
+    restartAt(ms) {
+      this.endHolds();
+      if (this.isSyncedNative()) {
+        // Resume reopens a video the backend stopped at its end from the start (or A); the element moves now.
+        this.seekToMs(ms, { notifyBackend: false });
+        this.requestPlaying(true, { restart: true });
+        return;
+      }
+      const videoEl = this.getVideoEl();
+      this.stream.pendingAutoplay = true;
+      this.seekToMs(ms);
+      this.maybeAutoplayVideo(videoEl);
+      if (!RYTM.api.previewMode && !this.isBackendOrLocalPlaying()) {
+        const seq = this.loadSeq;
+        RYTM.api.resume().then((snap) => { if (seq === this.loadSeq && snap) this.onBackendState(snap); }).catch(() => {});
+      }
+    }
+
+    // Once per sync epoch: the backend fires an end-of-video sleep timer and finishes native audio on it.
+    reportVideoEnded() {
+      if (this.sync.endedReportedEpoch === this.sync.syncEpoch) return;
+      this.sync.endedReportedEpoch = this.sync.syncEpoch;
+      RYTM.api.videoEnded(this.currentVideo.id, this.sync.syncEpoch).catch(() => {});
+    }
+
+    // The video reached its end. With autoplay on, count down to the next pick unless a loop, an
+    // end-of-video sleep timer or a player out of view means playback should stop here.
+    markEnded() {
+      if (this.endScreen) return;
+      this.endHolds();
+      this.cancelClickToggle();
+      this.clearTouchTaps();
+      this.endScreen = { countdown: null };
+      this.syncPlayPauseUi();
+      const next = this.autoplayAllowed() ? this.nextVideoHint() : null;
+      if (next) this.startCountdown(next);
+      this.syncMoreVideos();
+    }
+
+    autoplayAllowed() {
+      return this.prefs.autoplay && this.axisActive && this.activeTab === "cinema" && !this.cornerMiniActive &&
+        !this.abLoop && !this.loopSingle && !this.sleepStopsAtThisEnd();
+    }
+
+    countdownHtml(next, durationMs) {
+      const thumbnail = safeImageUrl(next.thumbnail_url);
+      const seconds = Math.ceil(durationMs / 1000);
+      const [before, after = ""] = tr("yt_up_next_countdown", "Up next in {seconds}").split("{seconds}");
+      return `
+        <div class="yt-autonav-card">
+          <div class="yt-autonav-header" id="ytAutonavHeader" role="timer">${escapeHtml(before)}<span class="yt-autonav-seconds" id="ytAutonavSeconds">${escapeHtml(seconds)}</span>${escapeHtml(after)}</div>
+          <div class="yt-autonav-media">
+            <div class="yt-autonav-thumb">
+              ${thumbnail ? `<img src="${escapeAttr(thumbnail)}" alt="">` : ""}
+              <svg class="yt-autonav-ring" viewBox="0 0 72 72" aria-hidden="true">
+                <circle class="yt-autonav-ring-track" cx="36" cy="36" r="32"></circle>
+                <circle class="yt-autonav-ring-progress" cx="36" cy="36" r="32" style="animation-duration:${escapeAttr(durationMs)}ms"></circle>
+                <path class="yt-autonav-ring-play" d="M30 24v24l18-12z"></path>
+              </svg>
+            </div>
+            <div class="yt-autonav-text">
+              <div class="yt-autonav-title" id="ytAutonavTitle">${escapeHtml(next.title || next.id)}</div>
+              <div class="yt-autonav-channel">${escapeHtml(next.channel || "")}</div>
+            </div>
+          </div>
+          <div class="yt-autonav-actions">
+            <button class="yt-autonav-button" id="ytAutonavCancel" type="button" aria-label="${escapeAttr(tr("yt_autonav_cancel_label", "Cancel autoplay"))}">${escapeHtml(tr("yt_autonav_cancel", "Cancel"))}</button>
+            <button class="yt-autonav-button yt-autonav-play" id="ytAutonavPlay" type="button" aria-label="${escapeAttr(tr("yt_autonav_play_label", "Play next video"))}">${escapeHtml(tr("yt_autonav_play", "Play Now"))}</button>
+          </div>
+        </div>`;
+    }
+
+    // Up next: 8 s, or 3 s in fullscreen, then the next pick plays. The control bar stays usable meanwhile.
+    startCountdown(next) {
+      const overlay = this.root?.querySelector("#ytAutonavOverlay");
+      if (!overlay || !this.endScreen) return;
+      const durationMs = this.isPlayerFullscreen() ? AUTONAV_FULLSCREEN_MS : AUTONAV_MS;
+      const generation = ++this.gestureGeneration;
+      const countdown = { next, generation, endsAt: performance.now() + durationMs, timer: null };
+      this.endScreen.countdown = countdown;
+      this.closeMenus();
+      overlay.innerHTML = this.countdownHtml(next, durationMs);
+      overlay.classList.remove("hidden");
+      overlay.querySelector("#ytAutonavPlay")?.addEventListener("click", () => this.playCountdownNext(generation, { now: true }));
+      overlay.querySelector("#ytAutonavCancel")?.addEventListener("click", () => this.cancelCountdown({ restoreFocus: true }));
+      const number = overlay.querySelector("#ytAutonavSeconds");
+      const tick = () => {
+        if (this.endScreen?.countdown?.generation !== generation) return;
+        const remaining = countdown.endsAt - performance.now();
+        if (remaining <= 0) {
+          this.playCountdownNext(generation);
+          return;
+        }
+        const seconds = Math.ceil(remaining / 1000);
+        if (number) number.textContent = String(seconds);
+        countdown.timer = setTimeout(tick, remaining - (seconds - 1) * 1000);
+      };
+      tick();
+    }
+
+    // Everything that shows the autoplay pick: the Next button, Up next while it counts down, and the grid of more
+    // videos. Runs whenever the pick's inputs change (related videos, watch history, the Shorts filter) and when
+    // the countdown runs out, so a video found to be watched or hidden never plays by itself.
+    syncNextPick() {
+      const next = this.nextVideoHint();
+      const nextBtn = this.root?.querySelector("#ytNextBtn");
+      if (nextBtn) nextBtn.disabled = !next;
+      const countdown = this.endScreen?.countdown;
+      if (countdown && countdown.next.id !== next?.id) {
+        this.cancelCountdown();
+        if (next && this.autoplayAllowed()) this.startCountdown(next);
+      }
+      this.syncMoreVideos();
+    }
+
+    // Play Now plays the video on the card; the countdown running out plays the pick as it stands then.
+    playCountdownNext(generation, { now = false } = {}) {
+      if (!now) this.syncNextPick();
+      const countdown = this.endScreen?.countdown;
+      if (countdown?.generation !== generation) return;
+      if (!now && !this.autoplayAllowed()) {
+        this.cancelCountdown();
+        return;
+      }
+      this.loadVideoById(countdown.next.id, 0, { videoHint: countdown.next });
+    }
+
+    // After Cancel the overlay goes away and the video stays ended.
+    cancelCountdown({ restoreFocus = false } = {}) {
+      const countdown = this.endScreen?.countdown;
+      if (!countdown) return;
+      clearTimeout(countdown.timer);
+      this.endScreen.countdown = null;
+      const overlay = this.root?.querySelector("#ytAutonavOverlay");
+      const hadFocus = Boolean(overlay?.contains(document.activeElement));
+      overlay?.classList.add("hidden");
+      if (overlay) overlay.innerHTML = "";
+      if (restoreFocus && hadFocus) this.root?.querySelector("#ytPlayPauseBtn")?.focus();
+      this.syncMoreVideos();
+    }
+
+    clearEndScreen() {
+      if (!this.endScreen) return;
+      this.cancelCountdown();
+      this.endScreen = null;
+      // A replay may end again with no timer armed; that end should autoplay.
+      this.sleep.firedSeq = null;
+      this.syncPlayPauseUi();
+      this.syncMoreVideos();
+    }
+
+    // Related videos over the player, as in the native app: over all of a video that ended with nothing
+    // counting down (autoplay off, Cancel, no unwatched pick), and in fullscreen as a drawer the wheel pulls up.
+    moreVideosMode() {
+      if (this.endScreen && !this.endScreen.countdown) return "endscreen";
+      return this.moreVideosOpen ? "drawer" : null;
+    }
+
+    moreVideosList() {
+      return this.filterShorts(this.related).filter((video) => video?.id && video.id !== this.currentVideo?.id).slice(0, MORE_VIDEOS_MAX);
+    }
+
+    // The drawer belongs to a video that plays in fullscreen and has more videos to offer. The end of the video,
+    // Up next, leaving fullscreen or an empty list closes it, so it never sits unseen over the player.
+    moreVideosDrawerFits() {
+      return Boolean(this.currentVideo) && !this.endScreen && this.isPlayerFullscreen() && this.moreVideosList().length > 0;
+    }
+
+    syncMoreVideos() {
+      const region = this.root?.querySelector("#ytMoreVideos");
+      if (!region) return;
+      if (this.moreVideosOpen && !this.moreVideosDrawerFits()) this.moreVideosOpen = false;
+      const mode = this.moreVideosMode();
+      const videos = mode ? this.moreVideosList() : [];
+      region.classList.toggle("hidden", !videos.length);
+      region.dataset.mode = videos.length ? mode : "";
+      const html = videos.length ? `
+        <div class="yt-more-heading">${escapeHtml(tr("yt_more_videos", "More videos"))}</div>
+        <div class="yt-more-grid">${videos.map((video) => {
+          const thumbnail = safeImageUrl(video.thumbnail_url);
+          const durationMs = Number(video.duration_ms);
+          return `
+          <button class="yt-more-tile" type="button" data-more-video="${escapeAttr(video.id)}">
+            <span class="yt-more-thumb">${thumbnail ? `<img src="${escapeAttr(thumbnail)}" alt="">` : ""}${durationMs >= 1000 ? `<span class="yt-more-duration">${escapeHtml(fmtTime(durationMs))}</span>` : ""}</span>
+            <span class="yt-more-title">${escapeHtml(video.title || video.id)}</span>
+            <span class="yt-more-channel">${escapeHtml(video.channel || "")}</span>
+          </button>`;
+        }).join("")}</div>` : "";
+      // Repainting only on change keeps the list's scroll position while snapshots arrive.
+      if (html !== this.moreVideosHtml) {
+        this.moreVideosHtml = html;
+        region.innerHTML = html;
+      }
+      this.syncControlsAutoHide();
+    }
+
+    setMoreVideosOpen(open) {
+      if (this.moreVideosOpen === open) return;
+      this.moreVideosOpen = open;
+      this.syncMoreVideos();
+    }
+
+    // In fullscreen the wheel down over the video pulls more videos up, and up from the top of the list puts
+    // them away (the video counts as the top). The normal view leaves the wheel over the video to the page.
+    onFrameWheel(e) {
+      if (!this.isPlayerFullscreen() || !this.currentVideo || !e.deltaY ||
+          e.target.closest("#ytPlayerControls, #ytSettingsMenu, #ytContextMenu, #ytChaptersPopover")) return;
+      const region = this.root.querySelector("#ytMoreVideos");
+      const onList = Boolean(region?.contains(e.target));
+      const atTop = !onList || (region.scrollTop || 0) <= 0;
+      if (!onList) e.preventDefault();
+      this.setMoreVideosOpen(e.deltaY > 0 || (this.moreVideosOpen && !atTop));
+      this.wakePlayerControls();
+    }
+
+    // app.js forwards every sleep-timer status. An end-of-video timer switches itself off when it fires,
+    // so remember that it fired at this video's end: Up next must not restart playback.
+    onSleepTimer(status) {
+      const armed = Boolean(status?.active) && status.mode === "end_of_track";
+      if (this.sleep.armedEndOfVideo && !armed && this.isAtVideoEnd()) this.sleep.firedSeq = this.loadSeq;
+      this.sleep = { ...this.sleep, status: status || null, receivedAt: performance.now(), armedEndOfVideo: armed };
+      if (this.sleepStopsAtThisEnd()) this.cancelCountdown();
+      this.renderSettingsMenuIfOpen();
+    }
+
+    sleepStopsAtThisEnd() {
+      return this.sleep.armedEndOfVideo || this.sleep.firedSeq === this.loadSeq;
+    }
+
+    isAtVideoEnd() {
+      const duration = this.getDurationMs();
+      return Boolean(this.endScreen) || (duration > 0 && this.getCurrentPositionMs() >= duration - 1500);
+    }
+
+    // `i`, the Miniplayer button and the context menu: the video moves to the corner while the axis
+    // shows its home feed; again returns to the full player.
+    toggleMiniplayer() {
+      if (this.cornerMiniActive) {
+        this.setTab("cinema");
+        return true;
+      }
+      if (!this.currentVideo) return false;
+      if (this.isPlayerFullscreen()) {
+        this.exitPlayerFullscreen().then((exited) => exited && this.toggleMiniplayer());
+        return true;
+      }
+      if (!this.hooks.setMiniplayer?.(true)) return false;
+      this.setTab("home");
       return true;
     }
 
@@ -2322,44 +3518,48 @@
       }
     }
 
-    setControlsIdle(idle) {
-      const next = Boolean(
-        idle &&
-        this.isBackendOrLocalPlaying() &&
-        !this.scrubbing &&
-        !this.settingsOpen &&
-        !this.contextMenuOpen &&
-        !this.pointerInControls
-      );
-      this.controlsIdle = next;
-      this.root?.querySelector("#ytPlayerFrame")?.classList.toggle("yt-controls-hidden", next);
+    // Controls over the video hide after 3 s without input while playing, and while paused once the
+    // video has played; never over the controls, with a button held (on them or on the video), a menu open
+    // or the video ended.
+    controlsMayHide() {
+      return Boolean(this.activeTab === "cinema" && this.currentVideo && this.hasPlayed && !this.endScreen &&
+        !this.scrubbing && !this.pointerInControls && !this.controlsPointerDown && !this.pointerPress.active &&
+        !this.settingsOpen && !this.contextMenuOpen && !this.chaptersOpen && !this.moreVideosOpen);
     }
 
-    wakePlayerControls(hideDelayMs = 2600) {
+    setControlsHidden(hidden) {
+      this.root?.querySelector("#ytPlayerFrame")?.classList.toggle("yt-controls-hidden", Boolean(hidden));
+    }
+
+    // Pointer and key input: show the controls and restart the idle clock.
+    wakePlayerControls() {
       clearTimeout(this.idleTimer);
-      this.setControlsIdle(false);
-      if (
-        this.activeTab === "cinema" &&
-        this.currentVideo &&
-        this.isBackendOrLocalPlaying() &&
-        !this.settingsOpen &&
-        !this.contextMenuOpen &&
-        !this.scrubbing &&
-        !this.pointerInControls
-      ) {
-        this.idleTimer = setTimeout(() => this.setControlsIdle(true), hideDelayMs);
+      this.idleTimer = null;
+      if (this.activeHold()) return;
+      this.setControlsHidden(false);
+      if (!this.controlsMayHide()) return;
+      this.idleTimer = setTimeout(() => {
+        this.idleTimer = null;
+        if (this.controlsMayHide() && !this.activeHold()) this.setControlsHidden(true);
+      }, CONTROLS_IDLE_MS);
+    }
+
+    // Playback or menu state changed without input: keep the controls up when they may not hide,
+    // otherwise start the idle clock if it is not already running.
+    syncControlsAutoHide() {
+      if (this.activeHold()) return;
+      if (!this.controlsMayHide()) {
+        clearTimeout(this.idleTimer);
+        this.idleTimer = null;
+        this.setControlsHidden(false);
+      } else if (this.idleTimer === null && !this.root?.querySelector("#ytPlayerFrame")?.classList.contains("yt-controls-hidden")) {
+        this.wakePlayerControls();
       }
     }
 
-    showBezel(label) {
-      const bezel = this.root?.querySelector("#ytBezel");
-      if (!bezel || !label) return;
-      clearTimeout(this.bezelTimer);
-      bezel.textContent = label;
-      bezel.classList.remove("hidden");
-      this.bezelTimer = setTimeout(() => {
-        bezel.classList.add("hidden");
-      }, 650);
+    // App extras without a YouTube bezel of their own (loop, A-B loop, quality) use the text label.
+    showTextBezel(text) {
+      this.feedback.showBezel({ text });
     }
 
     toggleStatsForNerds(force = undefined) {
@@ -2391,63 +3591,155 @@
       this.statsTimer = null;
     }
 
-    syncStatsHud() {
-      const body = this.root?.querySelector("#ytStatsBody");
-      const v = this.currentVideo;
-      if (!body || !this.statsOpen || !v) return;
+    playbackDebugInfo() {
       const videoEl = this.getVideoEl();
       const fmt = this.stream.activeFormat;
-      const resText = videoEl && videoEl.videoWidth > 0
+      const resolution = videoEl?.videoWidth > 0
         ? `${videoEl.videoWidth}x${videoEl.videoHeight}${fmt?.fps ? `@${Math.round(fmt.fps)}` : ""}`
         : (fmt?.height ? `${fmt.height}p` : "auto");
-      const modeText = this.isSyncedNative()
+      const pipeline = this.stream.audioOnly ? "Native Audio Only" : this.isSyncedNative()
         ? "Synced Native Rust (WSOLA)"
         : (this.shouldUseCompanionAudio() ? "Dual Companion" : "Browser Muxed");
-      const volPct = this.volumeState.muted ? "Muted" : `${Math.round((this.volumeState.volume ?? 0.85) * 100)}%`;
-      const speedText = Math.abs(this.playbackRate - 1.0) <= 0.001
-        ? tr("yt_speed_normal", "Normal")
-        : `${Number(this.playbackRate.toFixed(2))}x`;
-
-      let bufAhead = "0.0 s";
-      if (videoEl && videoEl.buffered && videoEl.buffered.length) {
-        const cur = videoEl.currentTime || 0;
-        let end = cur;
-        for (let i = 0; i < videoEl.buffered.length; i++) {
-          const s = videoEl.buffered.start(i);
-          const e = videoEl.buffered.end(i);
-          if (cur >= s - 0.5 && cur <= e + 0.5) {
-            end = e;
-            break;
-          }
-          if (e > end) end = e;
+      const currentTime = this.getCurrentPositionMs() / 1000;
+      let buffered = 0;
+      const mediaTime = videoEl?.currentTime || 0;
+      for (let i = 0; i < (videoEl?.buffered?.length || 0); i++) {
+        const start = videoEl.buffered.start(i);
+        const end = videoEl.buffered.end(i);
+        if (start <= mediaTime && mediaTime <= end) {
+          buffered = end - mediaTime;
+          break;
         }
-        bufAhead = `${Math.max(0, end - cur).toFixed(1)} s`;
       }
-
+      const videoId = this.currentVideo?.id;
       const audio = this.companionAudioEl;
-      let driftText = "n/a";
+      let drift = null;
       if (this.shouldUseCompanionAudio() && videoEl && this.isCurrentMedia(audio)) {
-        driftText = Math.round((audio.currentTime - videoEl.currentTime) * 1000) + " ms";
-      } else if (this.isSyncedNative() && this.sync.anchor?.media_id === v.id && videoEl) {
-        driftText = Math.round(this.getCurrentPositionMs() - videoEl.currentTime * 1000) + " ms";
+        drift = Math.round((audio.currentTime - mediaTime) * 1000);
+      } else if (videoEl && videoId && this.isSyncedNative() && this.sync.anchor?.media_id === videoId) {
+        drift = Math.round((currentTime - mediaTime) * 1000);
       }
+      const round = (value) => Math.round(value * 100) / 100;
+      return {
+        videoId, resolution, pipeline, speed: round(this.playbackRate),
+        volume: round(this.volumeState.volume), muted: this.volumeState.muted,
+        buffered: round(buffered), drift, currentTime: round(currentTime)
+      };
+    }
 
+    syncStatsHud() {
+      const body = this.root?.querySelector("#ytStatsBody");
+      if (!body || !this.statsOpen || !this.currentVideo) return;
+      const info = this.playbackDebugInfo();
       const rows = [
-        ["Video ID", v.id || "-"],
-        ["Viewport / Resolution", resText],
-        ["Audio Pipeline", modeText],
-        ["Speed", speedText],
-        ["Volume", volPct],
-        ["Buffer Ahead", bufAhead],
-        ["A/V Sync Drift", driftText]
+        ["Video ID", info.videoId || "-"],
+        ["Viewport / Resolution", info.resolution],
+        ["Audio Pipeline", info.pipeline],
+        ["Speed", info.speed === 1 ? tr("yt_speed_normal", "Normal") : `${info.speed}x`],
+        ["Volume", info.muted ? tr("yt_muted", "Muted") : `${Math.round(info.volume * 100)}%`],
+        ["Buffer Ahead", `${info.buffered.toFixed(1)} s`],
+        ["A/V Sync Drift", info.drift === null ? "n/a" : `${info.drift} ms`]
       ];
       body.innerHTML = rows.map(([k, val]) => (
         `<span class="yt-stats-k">${escapeHtml(k)}</span><span class="yt-stats-v">${escapeHtml(val)}</span>`
       )).join("");
     }
 
+    activeChapterIndex(position = this.getCurrentPositionMs()) {
+      return (this.currentVideo?.chapters || []).findLastIndex((chapter) => position >= Number(chapter.start_ms));
+    }
+
+    // Ctrl+Left always goes to the start of the chapter before the current one, never the current one's start.
+    jumpChapter(direction) {
+      const chapter = this.currentVideo?.chapters?.[this.activeChapterIndex() + direction];
+      if (!chapter) return false;
+      const startMs = Number(chapter.start_ms);
+      this.seekToMs(startMs);
+      this.feedback.showChapter(direction, chapter.title || fmtTime(startMs));
+      return true;
+    }
+
+    openChaptersPopover() {
+      const chapters = this.currentVideo?.chapters || [];
+      const popover = this.root?.querySelector("#ytChaptersPopover");
+      if (!chapters.length || !popover) return;
+      this.closeMenus();
+      this.chaptersOpen = true;
+      popover.innerHTML = `<div class="yt-chapters-heading">${escapeHtml(tr("yt_chapters", "Chapters"))}</div>` + chapters.map((chapter, index) => `
+        <button class="yt-menu-item" type="button" data-yt-chapter="${escapeAttr(index)}">
+          <span class="yt-chapter-title">${escapeHtml(chapter.title)}</span>
+          <span class="yt-menu-val mono">${escapeHtml(fmtTime(Number(chapter.start_ms)))}</span>
+        </button>`).join("");
+      popover.classList.remove("hidden");
+      this.root.querySelector("#ytCurrentChapter")?.setAttribute("aria-expanded", "true");
+      const active = this.activeChapterIndex();
+      const buttons = popover.querySelectorAll("[data-yt-chapter]");
+      buttons.forEach((button, index) => {
+        button.setAttribute("aria-current", String(index === active));
+        button.addEventListener("click", () => {
+          this.seekToMs(Number(chapters[index].start_ms));
+          this.closeChaptersPopover({ restoreFocus: true });
+        });
+      });
+      (buttons[active] || buttons[0])?.focus();
+      this.wakePlayerControls();
+    }
+
+    closeChaptersPopover({ restoreFocus = false } = {}) {
+      if (!this.chaptersOpen) return;
+      this.chaptersOpen = false;
+      this.root?.querySelector("#ytChaptersPopover")?.classList.add("hidden");
+      const button = this.root?.querySelector("#ytCurrentChapter");
+      button?.setAttribute("aria-expanded", "false");
+      if (restoreFocus) button?.focus();
+      this.wakePlayerControls();
+    }
+
+    // The YouTube font-size ladder; `+` and `-` move one step and stop at either end.
+    setCaptionSize(size) {
+      if (!CAPTION_SIZES.includes(size)) return;
+      this.updatePrefs({ captionSize: size });
+      this.syncCaptionSize();
+      this.feedback.showBezel({ icon: svgCaptionsIcon(true), text: `${size}%`, label: `${tr("yt_caption_size", "Font size")} ${size}%` });
+      this.renderSettingsMenuIfOpen();
+    }
+
+    stepCaptionSize(direction) {
+      const size = CAPTION_SIZES[CAPTION_SIZES.indexOf(this.prefs.captionSize) + direction];
+      if (size) this.setCaptionSize(size);
+    }
+
+    syncCaptionSize() {
+      this.root?.querySelector("#ytCaptionOverlay")?.style.setProperty("--yt-caption-scale", String(this.prefs.captionSize / 100));
+    }
+
+    // The player's keys, for app.js's shortcuts dialog and the in-player list shown in fullscreen.
+    shortcutRows() {
+      return [
+        [tr("shortcut_play_pause", "Play / pause"), "Space / K"],
+        [tr("yt_key_hold", "Hold for 2x speed"), tr("yt_key_hold_keys", "Hold Space or the video")],
+        [tr("yt_key_seek_5", "Back / forward 5 seconds"), "← / →"],
+        [tr("yt_key_seek_10", "Back / forward 10 seconds"), "J / L"],
+        [tr("yt_key_volume", "Volume up / down 5%"), "↑ / ↓"],
+        [tr("shortcut_mute", "Mute"), "M"],
+        [tr("yt_key_seek_percent", "Seek to 0% to 90%"), "0-9"],
+        [tr("yt_key_start_end", "Start / end of the video"), "Home / End"],
+        [tr("yt_key_frame", "Previous / next frame while paused"), ", / ."],
+        [tr("yt_playback_speed", "Playback speed"), "< / >"],
+        [tr("yt_key_chapter", "Previous / next chapter"), IS_MAC ? "Option+← / Option+→" : "Ctrl+← / Ctrl+→"],
+        [tr("yt_fullscreen", "Fullscreen"), "F"],
+        [tr("yt_theater_mode", "Theater mode"), "T"],
+        [tr("yt_miniplayer", "Miniplayer"), "I"],
+        [tr("yt_captions", "Captions"), "C"],
+        [tr("yt_key_caption_size", "Subtitle font size"), "+ / -"],
+        [tr("yt_video_navigation", "Previous / next video"), "Shift+P / Shift+N"],
+        [tr("yt_key_escape", "Close a menu or exit fullscreen"), "Esc"]
+      ];
+    }
+
     openSettingsMenu(page = "home") {
       this.closeContextMenu();
+      this.closeChaptersPopover();
       this.settingsPage = page || "home";
       this.settingsOpen = true;
       this.renderSettingsMenu();
@@ -2455,13 +3747,14 @@
       const btn = this.root?.querySelector("#ytSettingsBtn");
       if (btn) btn.setAttribute("aria-expanded", "true");
       requestAnimationFrame(() => {
-        this.root?.querySelector("#ytSettingsMenu button")?.focus();
+        this.root?.querySelector("#ytSettingsMenu button:not(:disabled)")?.focus();
       });
     }
 
     closeSettingsMenu({ restoreFocus = false } = {}) {
       if (!this.settingsOpen) return;
       this.settingsOpen = false;
+      this.settingsHtml = "";
       const menu = this.root?.querySelector("#ytSettingsMenu");
       if (menu) menu.classList.add("hidden");
       const btn = this.root?.querySelector("#ytSettingsBtn");
@@ -2477,8 +3770,140 @@
       else this.openSettingsMenu("home");
     }
 
+    // State updates arrive often; the speed panel updates in place and other pages repaint only on change.
     renderSettingsMenuIfOpen() {
-      if (this.settingsOpen) this.renderSettingsMenu();
+      if (!this.settingsOpen) return;
+      if (this.settingsPage === "speed" && this.root?.querySelector("#ytSpeedSlider")) this.syncSpeedPanel();
+      else this.renderSettingsMenu();
+    }
+
+    // The panel sets the viewer's rate, so a 2x hold leaves it showing (and stepping from) the rate it gives back.
+    syncSpeedPanel() {
+      const menu = this.root?.querySelector("#ytSettingsMenu");
+      const slider = menu?.querySelector("#ytSpeedSlider");
+      if (!slider) return;
+      const rate = this.chosenRate();
+      const readout = `${rate.toFixed(2)}x`;
+      menu.querySelector("#ytSpeedReadout").textContent = readout;
+      slider.value = String(Math.min(SPEED_STEP_MAX, rate));
+      slider.setAttribute("aria-valuetext", readout);
+      menu.querySelector('[data-speed-step="-1"]').disabled = rate <= SPEED_MIN;
+      menu.querySelector('[data-speed-step="1"]').disabled = rate >= SPEED_STEP_MAX;
+      menu.querySelectorAll("[data-speed-chip]").forEach((chip) => {
+        chip.setAttribute("aria-pressed", String(Math.abs(Number(chip.dataset.speedChip) - rate) <= 0.001));
+      });
+    }
+
+    sleepRemainingMs() {
+      const status = this.sleep.status;
+      if (!status?.active) return 0;
+      return Math.max(0, Number(status.remaining_ms || 0) - (performance.now() - (this.sleep.receivedAt || 0)));
+    }
+
+    sleepValueLabel() {
+      const status = this.sleep.status;
+      if (!status?.active) return tr("yt_off", "Off");
+      if (status.mode === "end_of_track") return tr("yt_sleep_end_of_video", "End of video");
+      return tr("yt_sleep_minutes_left", "{minutes} min", { minutes: Math.max(1, Math.ceil(this.sleepRemainingMs() / 60000)) });
+    }
+
+    settingsPageHtml(page) {
+      const chevronRight = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>';
+      const chevronLeft = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>';
+      const header = (title, back = "home") => `<button class="yt-menu-header" type="button" data-menu-nav="${escapeAttr(back)}" data-menu-key="back" aria-label="${escapeAttr(`${tr("yt_back_menu", "Back to previous menu")}: ${title}`)}">${chevronLeft}<span>${escapeHtml(title)}</span></button>`;
+      const nav = (key, label, value, target, disabled = false) => `<button class="yt-menu-item" type="button" role="menuitem" data-menu-key="${escapeAttr(key)}" data-menu-nav="${escapeAttr(target)}" ${disabled ? "disabled" : ""}><span>${escapeHtml(label)}</span><span class="yt-menu-val">${escapeHtml(value)} ${disabled ? "" : chevronRight}</span></button>`;
+      const radio = (key, label, checked, data, secondary = "") => `<button class="yt-menu-item" type="button" role="menuitemradio" aria-checked="${checked}" data-menu-key="${escapeAttr(key)}" ${data}><span>${escapeHtml(label)}</span><span class="yt-menu-val">${escapeHtml(secondary)}${checked ? " ✓" : ""}</span></button>`;
+      const action = (key, label, value, data) => `<button class="yt-menu-item" type="button" role="menuitem" data-menu-key="${escapeAttr(key)}" ${data}><span>${escapeHtml(label)}</span><span class="yt-menu-val">${escapeHtml(value)}</span></button>`;
+
+      if (page === "speed") {
+        const chips = SPEED_CHIPS.map((rate) => {
+          const sub = rate === 1 ? `<span class="yt-speed-chip-sub">${escapeHtml(tr("yt_speed_normal", "Normal"))}</span>` : "";
+          return `<button class="yt-speed-chip" type="button" data-menu-key="chip-${escapeAttr(rate)}" data-speed-chip="${escapeAttr(rate)}" aria-pressed="false"><span>${escapeHtml(Number.isInteger(rate) ? rate.toFixed(1) : String(rate))}</span>${sub}</button>`;
+        }).join("");
+        return `
+          ${header(tr("yt_playback_speed", "Playback speed"))}
+          <div class="yt-speed-panel">
+            <output class="yt-speed-readout" id="ytSpeedReadout"></output>
+            <div class="yt-speed-slider-row">
+              <button class="yt-speed-step" type="button" data-menu-key="speed-down" data-speed-step="-1" aria-label="${escapeAttr(tr("yt_speed_decrease", "Decrease playback speed 0.05"))}">\u2212</button>
+              <input class="yt-speed-slider" id="ytSpeedSlider" type="range" min="${SPEED_MIN}" max="${SPEED_STEP_MAX}" step="0.05" data-menu-key="speed-slider" aria-label="${escapeAttr(tr("yt_playback_speed", "Playback speed"))}">
+              <button class="yt-speed-step" type="button" data-menu-key="speed-up" data-speed-step="1" aria-label="${escapeAttr(tr("yt_speed_increase", "Increase playback speed 0.05"))}">+</button>
+            </div>
+            <div class="yt-speed-chips">${chips}</div>
+          </div>`;
+      }
+
+      if (page === "captions") {
+        const activeCode = this.captions.enabled ? this.captions.activeLang : null;
+        return `
+          ${header(tr("yt_subtitles_cc", "Subtitles/CC"))}
+          ${radio("cc-off", tr("yt_subtitles_off", "Off"), !this.captions.enabled, 'data-menu-cc="off"')}
+          ${this.captions.tracks.map((track, index) => radio(`cc-${index}`, captionTrackLabel(track), activeCode === track.lang_code, `data-menu-cc="${escapeAttr(track.lang_code)}"`)).join("")}
+          <div class="yt-menu-separator" role="separator"></div>
+          ${nav("caption-size", tr("yt_caption_size", "Font size"), `${this.prefs.captionSize}%`, "caption-size")}`;
+      }
+
+      if (page === "caption-size") {
+        return `
+          ${header(tr("yt_caption_size", "Font size"), "captions")}
+          ${CAPTION_SIZES.map((size) => radio(`size-${size}`, `${size}%`, size === this.prefs.captionSize, `data-menu-caption-size="${escapeAttr(size)}"`)).join("")}`;
+      }
+
+      if (page === "sleep") {
+        const status = this.sleep.status;
+        const countdown = Boolean(status?.active) && status.mode !== "end_of_track";
+        const remainingMs = Math.max(0, this.getDurationMs() - this.getCurrentPositionMs());
+        const videoLeft = remainingMs > 0
+          ? tr("yt_sleep_minutes_left", "{minutes} min", { minutes: Math.max(1, Math.ceil(remainingMs / 60000)) })
+          : "";
+        return `
+          ${header(tr("yt_sleep_timer", "Sleep timer"))}
+          ${radio("sleep-off", tr("yt_off", "Off"), !status?.active, 'data-menu-sleep="off"')}
+          ${SLEEP_MINUTES.map((minutes) => radio(`sleep-${minutes}`, tr("yt_sleep_minutes", "{minutes} minutes", { minutes }), countdown && Number(status.minutes) === minutes, `data-menu-sleep="${escapeAttr(minutes)}"`)).join("")}
+          ${radio("sleep-end", tr("yt_sleep_end_of_video", "End of video"), Boolean(status?.active) && status.mode === "end_of_track", 'data-menu-sleep="end"', videoLeft)}`;
+      }
+
+      if (page === "quality") {
+        const activeFmt = this.stream.activeFormat;
+        return `
+          ${header(tr("yt_quality", "Quality"))}
+          ${QUALITY_OPTIONS.map((q) => {
+            const suffix = q === "auto" && activeFmt?.height ? ` (${activeFmt.height}p)` : "";
+            return radio(`quality-${q}`, formatQualityLabel(q) + suffix, this.stream.activeQuality === q, `data-menu-quality="${escapeAttr(q)}"`);
+          }).join("")}`;
+      }
+
+      if (page === "shortcuts") {
+        return `
+          ${header(tr("yt_keyboard_shortcuts", "Keyboard shortcuts"))}
+          ${this.shortcutRows().map(([label, key]) => `<div class="yt-shortcut-row"><span>${escapeHtml(label)}</span><kbd>${escapeHtml(key)}</kbd></div>`).join("")}`;
+      }
+
+      const activeFmt = this.stream.activeFormat;
+      const qualVal = this.stream.activeQuality === "auto" && activeFmt?.height
+        ? `${formatQualityLabel("auto")} (${activeFmt.height}p)`
+        : formatQualityLabel(this.stream.activeQuality);
+      const activeTrack = this.captions.tracks.find((c) => c.lang_code === this.captions.activeLang);
+      const ccVal = !this.captions.tracks.length
+        ? tr("yt_subtitles_none", "Unavailable")
+        : (this.captions.enabled ? (activeTrack ? captionTrackLabel(activeTrack) : tr("yt_on", "On")) : tr("yt_subtitles_off", "Off"));
+      const speedVal = Math.abs(this.chosenRate() - 1) <= 0.001 ? tr("yt_speed_normal", "Normal") : rateText(this.chosenRate());
+      const abVal = this.abLoop
+        ? `${fmtTime(this.abLoop[0])}-${fmtTime(this.abLoop[1])}`
+        : (this.pendingA !== null ? `A ${fmtTime(this.pendingA)}` : tr("yt_ab_off", "Off"));
+      const abActionLabel = this.abLoop
+        ? tr("yt_ab_clear", "Clear A-B")
+        : (this.pendingA !== null ? `${tr("yt_ab_loop", "A-B Loop")} · ${tr("yt_ab_set_b", "Set B")}` : `${tr("yt_ab_loop", "A-B Loop")} · ${tr("yt_ab_set_a", "Set A")}`);
+      return `
+        <button class="yt-menu-item" type="button" role="menuitemcheckbox" aria-checked="${this.prefs.ambient}" data-menu-key="ambient" data-menu-action="ambient"><span>${escapeHtml(tr("yt_ambient_mode", "Ambient mode"))}</span><span class="yt-menu-switch" aria-hidden="true"></span></button>
+        ${nav("captions", tr("yt_subtitles_cc", "Subtitles/CC"), ccVal, "captions", !this.captions.tracks.length)}
+        ${nav("sleep", tr("yt_sleep_timer", "Sleep timer"), this.sleepValueLabel(), "sleep")}
+        ${nav("speed", tr("yt_playback_speed", "Playback speed"), speedVal, "speed")}
+        ${nav("quality", tr("yt_quality", "Quality"), qualVal, "quality")}
+        <div class="yt-menu-separator" role="separator"></div>
+        ${action("ab", abActionLabel, abVal, 'data-menu-action="ab"')}
+        ${this.pendingA !== null ? action("ab-cancel", tr("ab_cancel", "Cancel A"), "", 'data-menu-action="ab-cancel"') : ""}
+        ${action("shortcuts", tr("yt_keyboard_shortcuts", "Keyboard shortcuts"), "?", 'data-menu-action="shortcuts"')}`;
     }
 
     renderSettingsMenu() {
@@ -2488,130 +3913,74 @@
         menu.classList.add("hidden");
         return;
       }
-
-      const chevronRight = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>';
-      const chevronLeft = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>';
-
-      let html = "";
-      if (this.settingsPage === "speed") {
-        html = `
-          <button class="yt-menu-header" type="button" data-menu-nav="home">${chevronLeft}<span>${escapeHtml(tr("yt_playback_speed", "Playback speed"))}</span></button>
-          ${RATES.map((r) => {
-            const active = Math.abs(r - this.playbackRate) <= 0.001;
-            const lbl = Math.abs(r - 1.0) <= 0.001 ? tr("yt_speed_normal", "Normal") : `${r}×`;
-            return `<button class="yt-menu-item" type="button" role="menuitemradio" aria-checked="${active}" data-menu-rate="${r}"><span>${escapeHtml(lbl)}</span><span class="yt-menu-val">${active ? "✓" : ""}</span></button>`;
-          }).join("")}
-        `;
-      } else if (this.settingsPage === "quality") {
-        const activeFmt = this.stream.activeFormat;
-        html = `
-          <button class="yt-menu-header" type="button" data-menu-nav="home">${chevronLeft}<span>${escapeHtml(tr("yt_quality", "Quality"))}</span></button>
-          ${QUALITY_OPTIONS.map((q) => {
-            const active = this.stream.activeQuality === q;
-            const suffix = q === "auto" && activeFmt?.height ? ` (${activeFmt.height}p)` : "";
-            return `<button class="yt-menu-item" type="button" role="menuitemradio" aria-checked="${active}" data-menu-quality="${q}"><span>${escapeHtml(formatQualityLabel(q) + suffix)}</span><span class="yt-menu-val">${active ? "✓" : ""}</span></button>`;
-          }).join("")}
-        `;
-      } else if (this.settingsPage === "captions") {
-        const activeCode = this.captions.enabled ? this.captions.activeLang : null;
-        html = `
-          <button class="yt-menu-header" type="button" data-menu-nav="home">${chevronLeft}<span>${escapeHtml(tr("yt_captions", "Captions"))}</span></button>
-          <button class="yt-menu-item" type="button" role="menuitemradio" aria-checked="${!this.captions.enabled}" data-menu-cc="off"><span>${escapeHtml(tr("yt_subtitles_off", "Off"))}</span><span class="yt-menu-val">${!this.captions.enabled ? "✓" : ""}</span></button>
-          ${this.captions.tracks.map((c) => {
-            const active = this.captions.enabled && activeCode === c.lang_code;
-            const name = captionTrackLabel(c);
-            return `<button class="yt-menu-item" type="button" role="menuitemradio" aria-checked="${active}" data-menu-cc="${escapeAttr(c.lang_code)}"><span>${escapeHtml(name)}</span><span class="yt-menu-val">${active ? "✓" : ""}</span></button>`;
-          }).join("")}
-        `;
-      } else {
-        const speedVal = Math.abs(this.playbackRate - 1.0) <= 0.001
-          ? tr("yt_speed_normal", "Normal")
-          : `${Number(this.playbackRate.toFixed(2))}×`;
-        const activeFmt = this.stream.activeFormat;
-        const qualVal = this.stream.activeQuality === "auto" && activeFmt?.height
-          ? `${formatQualityLabel("auto")} (${activeFmt.height}p)`
-          : formatQualityLabel(this.stream.activeQuality);
-        const activeTrack = this.captions.tracks.find((c) => c.lang_code === this.captions.activeLang);
-        const ccVal = !this.captions.tracks.length
-          ? tr("yt_subtitles_none", "Unavailable")
-          : (this.captions.enabled ? (activeTrack ? captionTrackLabel(activeTrack) : tr("yt_on", "On")) : tr("yt_subtitles_off", "Off"));
-        const abVal = this.abLoop
-          ? `${fmtTime(this.abLoop[0])}-${fmtTime(this.abLoop[1])}`
-          : (this.pendingA !== null ? `A ${fmtTime(this.pendingA)}` : tr("yt_ab_off", "Off"));
-        const abActionLabel = this.abLoop
-          ? tr("yt_ab_clear", "Clear A-B")
-          : (this.pendingA !== null ? `${tr("yt_ab_loop", "A-B Loop")} · ${tr("yt_ab_set_b", "Set B")}` : `${tr("yt_ab_loop", "A-B Loop")} · ${tr("yt_ab_set_a", "Set A")}`);
-
-        html = `
-          <button class="yt-menu-item" type="button" role="menuitem" data-menu-nav="speed"><span>${escapeHtml(tr("yt_playback_speed", "Playback speed"))}</span><span class="yt-menu-val">${escapeHtml(speedVal)} ${chevronRight}</span></button>
-          <button class="yt-menu-item" type="button" role="menuitem" data-menu-nav="quality"><span>${escapeHtml(tr("yt_quality", "Quality"))}</span><span class="yt-menu-val">${escapeHtml(qualVal)} ${chevronRight}</span></button>
-          <button class="yt-menu-item" type="button" role="menuitem" data-menu-nav="captions" ${!this.captions.tracks.length ? "disabled" : ""}><span>${escapeHtml(tr("yt_captions", "Captions"))}</span><span class="yt-menu-val">${escapeHtml(ccVal)} ${this.captions.tracks.length ? chevronRight : ""}</span></button>
-          <button class="yt-menu-item" type="button" role="menuitemcheckbox" aria-checked="${Boolean(this.loopSingle)}" data-menu-action="loop"><span>${escapeHtml(tr("yt_loop", "Loop"))}</span><span class="yt-menu-val">${escapeHtml(this.loopSingle ? tr("yt_on", "On") : tr("yt_off", "Off"))}</span></button>
-          <button class="yt-menu-item" type="button" role="menuitem" data-menu-action="ab"><span>${escapeHtml(abActionLabel)}</span><span class="yt-menu-val">${escapeHtml(abVal)}</span></button>
-          ${this.pendingA !== null ? `<button class="yt-menu-item" type="button" role="menuitem" data-menu-action="ab-cancel"><span>${escapeHtml(tr("ab_cancel", "Cancel A"))}</span></button>` : ""}
-          <button class="yt-menu-item" type="button" role="menuitemcheckbox" aria-checked="${Boolean(this.statsOpen)}" data-menu-action="stats"><span>${escapeHtml(tr("yt_stats_for_nerds", "Stats for nerds"))}</span><span class="yt-menu-val">${escapeHtml(this.statsOpen ? tr("yt_on", "On") : tr("yt_off", "Off"))}</span></button>
-        `;
+      const html = this.settingsPageHtml(this.settingsPage);
+      if (html !== this.settingsHtml) {
+        const focused = menu.contains(document.activeElement) ? document.activeElement.closest?.("[data-menu-key]")?.dataset.menuKey : null;
+        this.settingsHtml = html;
+        menu.innerHTML = html;
+        if (focused) menu.querySelector(`[data-menu-key="${focused}"]`)?.focus();
       }
-
-      menu.innerHTML = html;
       menu.classList.remove("hidden");
+      if (this.settingsPage === "speed") this.syncSpeedPanel();
+    }
 
-      menu.querySelectorAll("[data-menu-nav]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          this.settingsPage = btn.dataset.menuNav || "home";
-          this.renderSettingsMenu();
-          requestAnimationFrame(() => menu.querySelector("button:not(:disabled)")?.focus());
-        });
-      });
+    showSettingsPage(page) {
+      this.settingsPage = page || "home";
+      this.renderSettingsMenu();
+      requestAnimationFrame(() => this.root?.querySelector("#ytSettingsMenu button:not(:disabled)")?.focus());
+    }
 
-      menu.querySelectorAll("[data-menu-rate]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const next = Number(btn.dataset.menuRate) || 1.0;
-          this.setPlaybackRate(next);
-          this.showBezel(Math.abs(next - 1.0) <= 0.001 ? tr("yt_speed_normal", "Normal") : `${next}×`);
-          this.settingsPage = "home";
-          this.closeSettingsMenu({ restoreFocus: true });
-        });
-      });
+    // One delegated listener for every page, since pages repaint their markup.
+    onSettingsMenuClick(e) {
+      const item = e.target.closest("[data-menu-nav], [data-menu-action], [data-menu-quality], [data-menu-cc], [data-menu-caption-size], [data-menu-sleep], [data-speed-step], [data-speed-chip]");
+      if (!item || item.disabled) return;
+      const data = item.dataset;
+      if (data.menuNav) {
+        this.showSettingsPage(data.menuNav);
+      } else if (data.speedStep) {
+        this.stepFineSpeed(Number(data.speedStep));
+      } else if (data.speedChip) {
+        this.setPlaybackRate(Number(data.speedChip));
+      } else if (data.menuQuality) {
+        this.changeQuality(data.menuQuality);
+        this.closeSettingsMenu({ restoreFocus: true });
+      } else if (data.menuCc) {
+        if (data.menuCc === "off") {
+          if (this.captions.enabled) this.toggleCaptions();
+        } else {
+          this.toggleCaptions(data.menuCc);
+        }
+        this.closeSettingsMenu({ restoreFocus: true });
+      } else if (data.menuCaptionSize) {
+        this.setCaptionSize(Number(data.menuCaptionSize));
+        this.showSettingsPage("captions");
+      } else if (data.menuSleep) {
+        const choice = data.menuSleep;
+        const payload = choice === "off" ? { mode: "off" }
+          : (choice === "end" ? { mode: "end_of_track" } : { mode: "countdown", minutes: Number(choice) });
+        this.hooks.setSleepTimer?.(payload);
+        this.closeSettingsMenu({ restoreFocus: true });
+      } else if (data.menuAction === "ambient") {
+        this.updatePrefs({ ambient: !this.prefs.ambient });
+        this.syncAmbientMode();
+        this.renderSettingsMenu();
+      } else if (data.menuAction === "ab") {
+        this.cycleAbLoop();
+      } else if (data.menuAction === "ab-cancel") {
+        this.cancelPendingAbLoop();
+      } else if (data.menuAction === "shortcuts") {
+        this.openShortcuts();
+      }
+    }
 
-      menu.querySelectorAll("[data-menu-quality]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const q = btn.dataset.menuQuality || "auto";
-          this.changeQuality(q);
-          this.settingsPage = "home";
-          this.closeSettingsMenu({ restoreFocus: true });
-        });
-      });
-
-      menu.querySelectorAll("[data-menu-cc]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const cc = btn.dataset.menuCc;
-          if (cc === "off") {
-            if (this.captions.enabled) this.toggleCaptions();
-          } else {
-            this.toggleCaptions(cc);
-          }
-          this.settingsPage = "home";
-          this.closeSettingsMenu({ restoreFocus: true });
-        });
-      });
-
-      menu.querySelectorAll("[data-menu-action]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const act = btn.dataset.menuAction;
-          if (act === "loop") {
-            this.toggleLoopSingle();
-            this.showBezel(this.loopSingle ? tr("yt_loop_on", "Loop On") : tr("yt_loop_off", "Loop Off"));
-          } else if (act === "ab") {
-            this.cycleAbLoop();
-          } else if (act === "ab-cancel") {
-            this.cancelPendingAbLoop();
-          } else if (act === "stats") {
-            this.toggleStatsForNerds();
-            this.closeSettingsMenu({ restoreFocus: true });
-          }
-        });
-      });
+    // In fullscreen only the player is visible, so the list opens inside it; otherwise app.js's dialog shows it.
+    openShortcuts() {
+      if (this.isPlayerFullscreen() || !this.hooks.openShortcuts) {
+        this.openSettingsMenu("shortcuts");
+        return;
+      }
+      this.closeMenus();
+      this.hooks.openShortcuts();
     }
 
     openContextMenu(clientX, clientY) {
@@ -2619,15 +3988,23 @@
       const menu = this.root?.querySelector("#ytContextMenu");
       if (!frame || !menu || !this.currentVideo) return;
       this.closeSettingsMenu();
+      this.closeChaptersPopover();
       this.contextMenuOpen = true;
+      const shareable = VIDEO_ID.test(this.currentVideo.id) ? "" : "disabled";
+      const item = (action, label, extra = "", attrs = "") => `<button class="yt-menu-item" type="button" role="menuitem" data-ctx-action="${action}" ${attrs}><span>${escapeHtml(label)}</span>${extra}</button>`;
+      const key = (text) => `<kbd class="yt-menu-val">${escapeHtml(text)}</kbd>`;
 
       menu.innerHTML = `
-        <button class="yt-menu-item" type="button" role="menuitemcheckbox" aria-checked="${Boolean(this.loopSingle)}" data-ctx-action="loop"><span>${escapeHtml(tr("yt_loop", "Loop"))}</span><span class="yt-menu-val">${this.loopSingle ? "✓" : ""}</span></button>
-        <button class="yt-menu-item" type="button" role="menuitem" data-ctx-action="copy-url"><span>${escapeHtml(tr("yt_copy_url", "Copy video URL"))}</span></button>
-        <button class="yt-menu-item" type="button" role="menuitem" data-ctx-action="copy-url-time"><span>${escapeHtml(tr("yt_copy_url_time", "Copy video URL at current time"))}</span></button>
-        <button class="yt-menu-item" type="button" role="menuitem" data-ctx-action="pip"><span>${escapeHtml(tr("yt_pip", "Picture-in-Picture"))}</span></button>
-        <button class="yt-menu-item" type="button" role="menuitem" data-ctx-action="handoff"><span>${escapeHtml(tr("yt_handoff_music", "Switch to Music Axis (Shift+M)"))}</span></button>
-        <button class="yt-menu-item" type="button" role="menuitemcheckbox" aria-checked="${Boolean(this.statsOpen)}" data-ctx-action="stats"><span>${escapeHtml(tr("yt_stats_for_nerds", "Stats for nerds"))}</span><span class="yt-menu-val">${this.statsOpen ? "✓" : ""}</span></button>
+        <button class="yt-menu-item" type="button" role="menuitemcheckbox" aria-checked="${this.loopSingle}" data-ctx-action="loop"><span>${escapeHtml(tr("yt_loop", "Loop"))}</span><span class="yt-menu-switch" aria-hidden="true"></span></button>
+        ${item("miniplayer", tr("yt_miniplayer", "Miniplayer"), key("i"))}
+        ${item("copy-url", tr("yt_copy_url", "Copy video URL"), "", shareable)}
+        ${item("copy-url-time", tr("yt_copy_url_time", "Copy video URL at current time"), "", shareable)}
+        ${item("copy-embed", tr("yt_copy_embed", "Copy embed code"), "", shareable)}
+        ${item("copy-debug", tr("yt_copy_debug", "Copy debug info"))}
+        ${item("stats", tr("yt_stats_for_nerds", "Stats for nerds"))}
+        <div class="yt-menu-separator" role="separator"></div>
+        ${item("handoff", tr("yt_play_in_music", "Play in Music"), key("Shift+M"))}
+        ${item("pip", tr("yt_pip", "Picture-in-picture"))}
       `;
 
       menu.style.left = "12px";
@@ -2643,31 +4020,36 @@
       const relY = Math.max(8, Math.min(maxY, clientY - frameRect.top));
       menu.style.left = `${Math.round(relX)}px`;
       menu.style.top = `${Math.round(relY)}px`;
-
-      menu.querySelectorAll("[data-ctx-action]").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          const act = btn.dataset.ctxAction;
-          const vId = this.currentVideo?.id;
-          this.closeContextMenu();
-          if (act === "loop") {
-            this.toggleLoopSingle();
-            this.showBezel(this.loopSingle ? tr("yt_loop_on", "Loop On") : tr("yt_loop_off", "Loop Off"));
-          } else if (act === "copy-url" && vId) {
-            await this.copyShareUrl(`https://youtu.be/${vId}`);
-          } else if (act === "copy-url-time" && vId) {
-            const sec = Math.max(0, Math.floor(this.getCurrentPositionMs() / 1000));
-            await this.copyShareUrl(`https://youtu.be/${vId}?t=${sec}`);
-          } else if (act === "pip") {
-            this.togglePip();
-          } else if (act === "handoff") {
-            this.triggerHandoffToMusic();
-          } else if (act === "stats") {
-            this.toggleStatsForNerds();
-          }
-        });
-      });
-
       requestAnimationFrame(() => menu.querySelector("button")?.focus());
+    }
+
+    async onContextMenuClick(e) {
+      const btn = e.target.closest("[data-ctx-action]");
+      if (!btn || btn.disabled) return;
+      const act = btn.dataset.ctxAction;
+      const id = this.currentVideo?.id;
+      const vId = VIDEO_ID.test(id) ? id : null;
+      this.closeContextMenu();
+      if (act === "loop") {
+        this.toggleLoopSingle();
+      } else if (act === "miniplayer") {
+        this.toggleMiniplayer();
+      } else if (act === "copy-url" && vId) {
+        await this.copyShareUrl(`https://youtu.be/${vId}`);
+      } else if (act === "copy-url-time" && vId) {
+        const sec = Math.max(0, Math.floor(this.getCurrentPositionMs() / 1000));
+        await this.copyShareUrl(`https://youtu.be/${vId}?t=${sec}`);
+      } else if (act === "copy-embed" && vId) {
+        await this.copyShareUrl(`<iframe width="560" height="315" src="https://www.youtube.com/embed/${escapeAttr(vId)}" title="YouTube video player" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen></iframe>`);
+      } else if (act === "copy-debug") {
+        await this.copyShareUrl(JSON.stringify(this.playbackDebugInfo(), null, 2));
+      } else if (act === "stats") {
+        this.toggleStatsForNerds();
+      } else if (act === "handoff") {
+        this.triggerHandoffToMusic();
+      } else if (act === "pip") {
+        this.togglePip();
+      }
     }
 
     async copyShareUrl(url) {
@@ -2685,7 +4067,6 @@
           document.execCommand("copy");
           ta.remove();
         }
-        this.showBezel(tr("yt_copied", "Copied to clipboard"));
         this.hooks.toast?.("info", tr("yt_copied", "Copied to clipboard"));
       } catch (_) {}
     }
@@ -2701,6 +4082,7 @@
     closeMenus({ restoreFocus = false } = {}) {
       this.closeSettingsMenu({ restoreFocus });
       this.closeContextMenu();
+      this.closeChaptersPopover({ restoreFocus });
     }
 
     async cycleAbLoop() {
@@ -2723,13 +4105,14 @@
         this.abLoop = [a, b];
         this.pendingA = null;
         command = { a_ms: a, b_ms: b };
-        label = "A-B: " + fmtTime(a) + "–" + fmtTime(b);
+        label = "A-B: " + fmtTime(a) + "-" + fmtTime(b);
+        this.cancelCountdown();
       }
       const nextRange = this.abLoop;
       this.closeSettingsMenu({ restoreFocus: true });
       this.syncAbLoopUi();
       this.renderScrubMarkers();
-      this.showBezel(label);
+      this.showTextBezel(label);
       if (!command) return;
       this.abLoopInFlight += 1;
       try {
@@ -2752,159 +4135,74 @@
       this.closeSettingsMenu({ restoreFocus: true });
       this.syncAbLoopUi();
       this.renderScrubMarkers();
-      this.showBezel(tr("yt_ab_loop", "A-B Loop") + " " + tr("yt_ab_off", "Off"));
+      this.showTextBezel(tr("yt_ab_loop", "A-B Loop") + " " + tr("yt_ab_off", "Off"));
     }
 
+    pressSpace(e) {
+      if (!e.repeat) this.spacePress.press();
+    }
+
+    keyToggleCaptions() {
+      this.toggleCaptions();
+      if (!this.captions.tracks.length) return;
+      const on = this.captions.enabled;
+      this.feedback.showBezel({
+        icon: svgCaptionsIcon(on),
+        label: on ? tr("yt_captions_on_bezel", "Subtitles/closed captions on") : tr("yt_captions_off_bezel", "Subtitles/closed captions off")
+      });
+    }
+
+    keyNextVideo(e) {
+      if (!e.repeat && this.playNextRelated()) this.feedback.showBezel({ icon: svgNextIcon(), label: tr("yt_bezel_next", "Next") });
+    }
+
+    keyPreviousVideo(e) {
+      if (!e.repeat && this.playPreviousVideo()) this.feedback.showBezel({ icon: svgPreviousIcon(), label: tr("yt_bezel_previous", "Previous") });
+    }
+
+    keyToggleLoop() {
+      this.toggleLoopSingle();
+      this.showTextBezel(this.loopSingle ? tr("yt_loop_on", "Loop On") : tr("yt_loop_off", "Loop Off"));
+    }
+
+    // `?` opens app.js's shortcuts dialog, except in fullscreen where only the player is on screen.
+    keyShortcuts() {
+      if (!this.isPlayerFullscreen()) return false;
+      if (this.settingsOpen && this.settingsPage === "shortcuts") this.closeSettingsMenu({ restoreFocus: true });
+      else this.openSettingsMenu("shortcuts");
+      return true;
+    }
+
+    // Ctrl+arrows on Windows and Linux, Option+arrows on macOS (where Ctrl+arrows switch spaces).
+    keyChapter(e, direction) {
+      if ((IS_MAC ? !e.altKey : !e.ctrlKey) || !this.currentVideo.chapters?.length) return false;
+      return this.jumpChapter(direction);
+    }
+
+    keyTalk(e) {
+      if (!e.repeat) this.toggleTalkTranslate();
+    }
+
+    // `/` goes to the search box, as on YouTube. In fullscreen only the player is on screen, so it does nothing.
+    focusSearch() {
+      const input = this.root?.querySelector("#ytSearchInput");
+      if (!input || this.isPlayerFullscreen()) return false;
+      input.focus();
+      return true;
+    }
+
+    // app.js routes every player key here after its own global shortcuts; Escape and the Space keyup
+    // have document listeners of their own (see bindApiEventsOnce).
     handleMediaKey(e) {
-      if (!e || e.isComposing || e.keyCode === 229) return false;
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && String(e.key || "").toLowerCase() === "l") {
-        if (this.activeTab === "cinema" && this.currentVideo) {
-          e.preventDefault();
-          if (!e.repeat) this.toggleTalkTranslate();
-          return true;
-        }
-      }
-      if (e.ctrlKey || e.metaKey || e.altKey) return false;
-      const activeTag = document.activeElement?.tagName;
-      if (["INPUT", "TEXTAREA", "SELECT"].includes(activeTag)) return false;
-      if (this.activeTab !== "cinema" || !this.currentVideo) return false;
-
-      const key = e.key;
-      const lower = key.toLowerCase();
-
-      if (key === " " || lower === "k") {
-        e.preventDefault();
-        const willPlay = !this.isBackendOrLocalPlaying();
-        this.togglePlayPause();
-        this.showBezel(willPlay ? "▶" : "❚❚");
-        this.wakePlayerControls();
-        return true;
-      }
-      if (lower === "j") {
-        e.preventDefault();
-        this.seekByMs(-10000);
-        this.showBezel("-10s");
-        this.wakePlayerControls();
-        return true;
-      }
-      if (lower === "l" && e.shiftKey) {
-        e.preventDefault();
-        this.toggleLoopSingle();
-        this.showBezel(this.loopSingle ? tr("yt_loop_on", "Loop On") : tr("yt_loop_off", "Loop Off"));
-        return true;
-      }
-      if (lower === "l") {
-        e.preventDefault();
-        this.seekByMs(10000);
-        this.showBezel("+10s");
-        this.wakePlayerControls();
-        return true;
-      }
-      if (key === "ArrowLeft") {
-        e.preventDefault();
-        this.seekByMs(-5000);
-        this.showBezel("-5s");
-        this.wakePlayerControls();
-        return true;
-      }
-      if (key === "ArrowRight") {
-        e.preventDefault();
-        this.seekByMs(5000);
-        this.showBezel("+5s");
-        this.wakePlayerControls();
-        return true;
-      }
-      if (key === "ArrowUp") {
-        e.preventDefault();
-        this.setVolume(this.volumeState.volume + 0.05);
-        this.showBezel(`${Math.round(this.volumeState.volume * 100)}%`);
-        return true;
-      }
-      if (key === "ArrowDown") {
-        e.preventDefault();
-        this.setVolume(this.volumeState.volume - 0.05);
-        this.showBezel(`${Math.round(this.volumeState.volume * 100)}%`);
-        return true;
-      }
-      if (key === ">" || (key === "." && e.shiftKey)) {
-        e.preventDefault();
-        this.stepPlaybackRate(1);
-        return true;
-      }
-      if (key === "<" || (key === "," && e.shiftKey)) {
-        e.preventDefault();
-        this.stepPlaybackRate(-1);
-        return true;
-      }
-      if (key === "." && !e.shiftKey && !this.isBackendOrLocalPlaying()) {
-        e.preventDefault();
-        this.seekByMs(33);
-        this.showBezel("+1 frame");
-        return true;
-      }
-      if (key === "," && !e.shiftKey && !this.isBackendOrLocalPlaying()) {
-        e.preventDefault();
-        this.seekByMs(-33);
-        this.showBezel("-1 frame");
-        return true;
-      }
-      if (lower === "n" && e.shiftKey) {
-        e.preventDefault();
-        this.playNextRelated();
-        return true;
-      }
-      if (lower === "i" && !e.shiftKey) {
-        e.preventDefault();
-        this.togglePip();
-        return true;
-      }
-      if (key === "Home") {
-        e.preventDefault();
-        this.seekToMs(0);
-        this.showBezel("0:00");
-        this.wakePlayerControls();
-        return true;
-      }
-      if (key === "End") {
-        e.preventDefault();
-        const dur = this.getDurationMs();
-        if (dur > 0) this.seekToMs(Math.max(0, dur - 2000));
-        this.wakePlayerControls();
-        return true;
-      }
-      if (lower === "f") {
-        e.preventDefault();
-        this.toggleFullscreen();
-        return true;
-      }
-      if (lower === "t") {
-        e.preventDefault();
-        this.toggleTheater();
-        return true;
-      }
-      if (lower === "c") {
-        e.preventDefault();
-        this.toggleCaptions();
-        this.showBezel(this.captions.enabled ? `${tr("yt_captions", "Captions")}: ${tr("yt_on", "On")}` : `${tr("yt_captions", "Captions")}: ${tr("yt_off", "Off")}`);
-        return true;
-      }
-      if (lower === "m" && !e.shiftKey) {
-        e.preventDefault();
-        this.toggleMute();
-        return true;
-      }
-      if (key >= "0" && key <= "9") {
-        e.preventDefault();
-        const dur = this.getDurationMs();
-        if (dur > 0) {
-          const target = (Number(key) / 10) * dur;
-          this.seekToMs(target);
-          this.showBezel(fmtTime(target));
-          this.wakePlayerControls();
-        }
-        return true;
-      }
-      return false;
+      if (!e?.key || e.isComposing || e.keyCode === 229 || isTextEntry(document.activeElement)) return false;
+      const chord = keyChord(e);
+      const miniplayerKey = chord === "i" && this.cornerMiniActive;
+      if (!miniplayerKey && (this.activeTab !== "cinema" || !this.currentVideo)) return false;
+      const action = PLAYER_KEYS.get(chord) || (/^[0-9]$/.test(chord) ? (player) => player.seekToTenth(Number(chord)) : null);
+      if (!action || action(this, e) === false) return false;
+      e.preventDefault();
+      this.wakePlayerControls();
+      return true;
     }
 
     renderShell() {
@@ -3050,20 +4348,17 @@
       if (container.querySelector("#ytVideoEl")) return;
 
       const handoffLabel = tr("yt_handoff_music", "Switch to Music Axis (Shift+M)");
-      const captionsLabel = `${tr("yt_captions", "Captions")} (C)`;
-      const fullscreenLabel = `${tr("yt_fullscreen", "Fullscreen")} (F)`;
-      const pipLabel = `${tr("yt_pip", "Picture-in-Picture")} (I)`;
-      const theaterLabel = `${this.theater ? tr("yt_theater_exit", "Default view") : tr("yt_theater", "Theater")} (T)`;
       const settingsLabel = tr("yt_settings", "Settings");
-      const nextLabel = tr("yt_next_video", "Next (Shift+N)");
-      const muteLabel = muteButtonLabel(Boolean(this.volumeState.muted));
       const statsTitle = tr("yt_stats_for_nerds", "Stats for nerds");
       const closeLabel = tr("ai_close_title", "Close");
       container.innerHTML = `
         <div class="yt-cinema-grid ${this.drawerOpen ? "" : "drawer-collapsed"} ${this.theater ? "theater" : ""} ${this.talkTranslate.open ? "talk-open" : ""}">
           <div class="yt-stage-card ${this.theater ? "theater" : ""}">
-            <canvas class="yt-glow-canvas" id="ytGlowCanvas" width="320" height="180"></canvas>
-            <div class="yt-player-frame ${this.theater ? "theater" : ""} ${fullscreenElement() ? "is-fullscreen" : ""}" id="ytPlayerFrame">
+            <div class="yt-player-shell">
+            <div class="yt-ambient hidden" id="ytAmbient" aria-hidden="true">
+              <canvas class="yt-glow-canvas" id="ytGlowCanvas" width="32" height="18"></canvas>
+            </div>
+            <div class="yt-player-frame ${this.theater ? "theater" : ""}" id="ytPlayerFrame">
               <video class="yt-video" id="ytVideoEl" playsinline preload="auto"></video>
               <div class="yt-preview-poster hidden" id="ytPreviewPoster">
                 <img id="ytPosterImg" src="" alt="" style="width:160px;border-radius:12px;border:1px solid var(--border-strong)">
@@ -3082,7 +4377,19 @@
                 </button>
               </div>
 
-              <div class="yt-bezel-feedback hidden" id="ytBezel" aria-live="polite"></div>
+              <div class="yt-bezel" id="ytBezel" role="status">
+                <div class="yt-bezel-circle hidden" id="ytBezelCircle" aria-hidden="true"></div>
+                <div class="yt-bezel-text hidden" id="ytBezelText" aria-hidden="true"></div>
+                <span class="sr-only" id="ytBezelLabel"></span>
+              </div>
+              <div class="yt-seek-overlay hidden" id="ytSeekOverlay" data-side="forward" aria-hidden="true">
+                <span class="yt-seek-arrows"><span></span><span></span><span></span></span>
+                <span class="yt-seek-text" id="ytSeekText"></span>
+              </div>
+              <div class="yt-speedmaster hidden" id="ytSpeedmasterPill" role="status">
+                <span class="yt-speedmaster-label">2x</span>
+                <span class="yt-speedmaster-icon">${svgFastForwardIcon()}</span>
+              </div>
 
               <div class="yt-stats-overlay hidden" id="ytStatsOverlay" role="region" aria-label="${escapeAttr(statsTitle)}">
                 <div class="yt-stats-head">
@@ -3104,8 +4411,11 @@
                 <button class="btn btn-accent btn-sm" id="ytRetryBtn" type="button">${escapeHtml(tr("yt_retry", "Retry Video"))}</button>
               </div>
 
+              <div class="yt-autonav-overlay hidden" id="ytAutonavOverlay" role="region" aria-label="${escapeAttr(tr("yt_up_next", "Up next"))}"></div>
+              <div class="yt-more-videos hidden" id="ytMoreVideos" role="region" aria-label="${escapeAttr(tr("yt_more_videos", "More videos"))}"></div>
               <div class="yt-settings-menu hidden" id="ytSettingsMenu" role="menu" aria-label="${escapeAttr(settingsLabel)}"></div>
               <div class="yt-context-menu hidden" id="ytContextMenu" role="menu" aria-label="${escapeAttr(contextMenuLabel())}"></div>
+              <div class="yt-chapters-popover hidden" id="ytChaptersPopover" role="region" aria-label="${escapeAttr(tr("yt_chapters", "Chapters"))}"></div>
 
               <div class="yt-player-controls" id="ytPlayerControls">
                 <div class="yt-scrubber" id="ytScrubber" role="slider" tabindex="0" aria-label="Seek timeline" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
@@ -3119,39 +4429,39 @@
                 </div>
 
                 <div class="yt-player-bar">
-                  <div class="yt-controls-group">
+                  <div class="yt-controls-group yt-controls-left">
                     <button class="yt-ctrl-btn" id="ytPlayPauseBtn" type="button"></button>
-                    <button class="yt-ctrl-btn" id="ytNextBtn" type="button" title="${escapeAttr(nextLabel)}" aria-label="${escapeAttr(nextLabel)}">
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M5 4l10 8-10 8V4zm12 0h2v16h-2V4z"/></svg>
-                    </button>
-                    <div class="yt-vol-group">
-                      <button class="yt-ctrl-btn" id="ytMuteBtn" type="button" title="${escapeAttr(muteLabel)}" aria-label="${escapeAttr(muteLabel)}"></button>
+                    <button class="yt-ctrl-btn" id="ytNextBtn" type="button">${svgNextIcon()}</button>
+                    <div class="yt-vol-group" id="ytVolumeGroup">
+                      <button class="yt-ctrl-btn" id="ytMuteBtn" type="button"></button>
                       <input class="vol-slider yt-vol-slider" id="ytVolumeSlider" type="range" min="0" max="100" value="85" aria-label="Video Volume">
                     </div>
-                    <span class="yt-time-display mono" id="ytTimeDisplay">0:00 / 0:00</span>
-                    <span class="yt-current-chapter truncate hidden" id="ytCurrentChapter"></span>
-                    <button class="yt-status-chip hidden" id="ytRatePill" type="button"></button>
-                    <button class="yt-status-chip hidden" id="ytAbPill" type="button"></button>
+                    <button class="yt-time-display mono" id="ytTimeDisplay" type="button">0:00 / 0:00</button>
+                    <div class="yt-controls-extras" id="ytControlsExtras">
+                      <button class="yt-status-chip hidden" id="ytRatePill" type="button"></button>
+                      <button class="yt-status-chip hidden" id="ytAbPill" type="button"></button>
+                      <button class="yt-current-chapter truncate hidden" id="ytCurrentChapter" type="button" aria-controls="ytChaptersPopover" aria-expanded="false"></button>
+                    </div>
                   </div>
 
-                  <div class="yt-controls-group">
-                    <button class="yt-ctrl-btn yt-cc-btn" id="ytCcBtn" type="button" aria-pressed="false" title="${escapeAttr(captionsLabel)}" aria-label="${escapeAttr(captionsLabel)}">
-                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 10.2a2.2 2.2 0 1 0 0 3.6M16.5 10.2a2.2 2.2 0 1 0 0 3.6" stroke-linecap="round"/></svg>
+                  <div class="yt-controls-group yt-controls-right">
+                    <button class="yt-ctrl-btn" id="ytAutoplayBtn" type="button" aria-pressed="false">
+                      <svg class="yt-autoplay-icon" width="26" height="16" viewBox="0 0 26 16" aria-hidden="true"><rect x="1" y="3" width="24" height="10" rx="5" fill="currentColor" opacity=".45"/><circle class="yt-autoplay-thumb" cx="8" cy="8" r="6.5" fill="currentColor"/><path class="yt-autoplay-mark" d="M6.5 5v6m3-6v6" stroke="var(--yt-autoplay-ink, #101218)" stroke-width="1.3" stroke-linecap="round"/><path class="yt-autoplay-play-mark" d="m17 5 4 3-4 3z" fill="var(--yt-autoplay-ink, #101218)"/></svg>
                     </button>
-                    <button class="yt-ctrl-btn yt-settings-btn" id="ytSettingsBtn" type="button" title="${escapeAttr(settingsLabel)}" aria-label="${escapeAttr(settingsLabel)}" aria-haspopup="menu" aria-expanded="false">
+                    <button class="yt-ctrl-btn yt-cc-btn" id="ytCcBtn" type="button" aria-pressed="false">${svgCaptionsIcon(true)}</button>
+                    <button class="yt-ctrl-btn yt-settings-btn" id="ytSettingsBtn" type="button" aria-haspopup="menu" aria-expanded="false">
                       <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
                       <span class="yt-settings-badge hidden" id="ytSettingsBadge"></span>
                     </button>
-                    <button class="yt-ctrl-btn" id="ytPipBtn" type="button" title="${escapeAttr(pipLabel)}" aria-label="${escapeAttr(pipLabel)}">
-                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="currentColor" stroke="none"/></svg>
-                    </button>
-                    <button class="yt-ctrl-btn" id="ytTheaterBtn" type="button" aria-pressed="${this.theater}" title="${escapeAttr(theaterLabel)}" aria-label="${escapeAttr(theaterLabel)}">
+                    <button class="yt-ctrl-btn" id="ytMiniplayerBtn" type="button">${svgMiniplayerIcon()}</button>
+                    <button class="yt-ctrl-btn" id="ytTheaterBtn" type="button" aria-pressed="${this.theater}">
                       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="1.5"/></svg>
                     </button>
-                    <button class="yt-ctrl-btn" id="ytFullscreenBtn" type="button" title="${escapeAttr(fullscreenLabel)}" aria-label="${escapeAttr(fullscreenLabel)}"></button>
+                    <button class="yt-ctrl-btn" id="ytFullscreenBtn" type="button"></button>
                   </div>
                 </div>
               </div>
+            </div>
             </div>
 
             <div class="yt-watch-meta">
@@ -3195,11 +4505,29 @@
 
       this.videoElRef = container.querySelector("#ytVideoEl");
       this.bindCinemaEvents();
+      this.syncControlLabels();
       this.syncPlayPauseUi();
       this.syncVolumeUi();
       this.syncTheaterUi();
       this.syncFullscreenUi();
       this.syncRateUi();
+      this.syncCaptionSize();
+      this.syncAutoplayUi();
+      this.syncAmbientMode();
+    }
+
+    // Tooltips name the control and its key, as YouTube's do (Full screen (F)).
+    syncControlLabels() {
+      const label = (id, text) => {
+        const button = this.root?.querySelector(`#${id}`);
+        if (!button) return;
+        button.title = text;
+        button.setAttribute("aria-label", text);
+      };
+      label("ytNextBtn", tr("yt_next_video", "Next (Shift+N)"));
+      label("ytCcBtn", tr("yt_subtitles_key", "Subtitles/closed captions (C)"));
+      label("ytSettingsBtn", tr("yt_settings", "Settings"));
+      label("ytMiniplayerBtn", tr("yt_miniplayer_key", "Miniplayer (I)"));
     }
 
     syncCinemaMetaDom() {
@@ -3273,31 +4601,7 @@
 
       const drawerBtn = this.root.querySelector("#ytDrawerToggleBtn");
       if (drawerBtn) drawerBtn.textContent = tr("yt_toggle_drawer", "Drawer");
-      const nextBtn = this.root.querySelector("#ytNextBtn");
-      if (nextBtn) {
-        const hasNext = Boolean(this.nextVideoHint()?.id);
-        nextBtn.disabled = !hasNext;
-        const nl = tr("yt_next_video", "Next (Shift+N)");
-        nextBtn.title = nl;
-        nextBtn.setAttribute("aria-label", nl);
-      }
-      const pipBtn = this.root.querySelector("#ytPipBtn");
-      if (pipBtn) {
-        const pl = `${tr("yt_pip", "Picture-in-Picture")} (I)`;
-        pipBtn.title = pl;
-        pipBtn.setAttribute("aria-label", pl);
-      }
-      const ccBtn = this.root.querySelector("#ytCcBtn");
-      if (ccBtn) {
-        ccBtn.title = `${tr("yt_captions", "Captions")} (C)`;
-        ccBtn.setAttribute("aria-label", ccBtn.title);
-      }
-      const settingsBtn = this.root.querySelector("#ytSettingsBtn");
-      if (settingsBtn) {
-        const sl = tr("yt_settings", "Settings");
-        settingsBtn.title = sl;
-        settingsBtn.setAttribute("aria-label", sl);
-      }
+      this.syncControlLabels();
       const statsTitle = this.root.querySelector("#ytStatsTitle");
       if (statsTitle) statsTitle.textContent = tr("yt_stats_for_nerds", "Stats for nerds");
       const retryBtn = this.root.querySelector("#ytRetryBtn");
@@ -3305,6 +4609,10 @@
       const loadLbl = this.root.querySelector("#ytLoadingLabel");
       if (loadLbl) loadLbl.textContent = this.recovery.label || tr("yt_buffering", "Buffering stream...");
       this.root.querySelector("#ytContextMenu")?.setAttribute("aria-label", contextMenuLabel());
+      this.root.querySelector("#ytChaptersPopover")?.setAttribute("aria-label", tr("yt_chapters", "Chapters"));
+      this.root.querySelector("#ytAutonavOverlay")?.setAttribute("aria-label", tr("yt_up_next", "Up next"));
+      this.root.querySelector("#ytMoreVideos")?.setAttribute("aria-label", tr("yt_more_videos", "More videos"));
+      this.syncNextPick();
 
       const drawerRel = this.root.querySelector('[data-drawer="related"]');
       const drawerCmt = this.root.querySelector('[data-drawer="comments"]');
@@ -3322,8 +4630,8 @@
         } else {
           rail.classList.remove("hidden");
           rail.innerHTML = chapters.map((ch, idx) => `
-            <button class="chapter-pill" data-ch-idx="${idx}" data-ch-ms="${ch.start_ms}" type="button">
-              <span class="mono" style="color:var(--accent-luminous)">${fmtTime(ch.start_ms)}</span>
+            <button class="chapter-pill" data-ch-idx="${escapeAttr(idx)}" data-ch-ms="${escapeAttr(ch.start_ms)}" type="button">
+              <span class="mono" style="color:var(--accent-luminous)">${escapeHtml(fmtTime(ch.start_ms))}</span>
               <span>${escapeHtml(ch.title)}</span>
             </button>
           `).join("");
@@ -3342,6 +4650,7 @@
       this.syncFullscreenUi();
       this.syncModeBadgeUi();
       this.syncCaptionControls();
+      this.syncAutoplayUi();
       this.syncStatsHud();
       this.renderTalkTranslatePanel();
     }
@@ -3360,14 +4669,16 @@
     syncPlayPauseUi() {
       const btn = this.root?.querySelector("#ytPlayPauseBtn");
       const playing = this.isBackendOrLocalPlaying();
+      if (playing) this.hasPlayed = true;
       if (btn) {
-        const ja = RYTM.i18n?.getLocale?.() === "ja";
-        btn.innerHTML = playing ? svgPauseIcon() : svgPlayIcon();
-        btn.title = playing ? (ja ? "一時停止 (Space / K)" : "Pause (Space / K)") : (ja ? "再生 (Space / K)" : "Play (Space / K)");
-        btn.setAttribute("aria-label", btn.title);
+        const ended = Boolean(this.endScreen);
+        const label = ended ? tr("yt_replay", "Replay")
+          : (playing ? tr("yt_pause_key", "Pause (K)") : tr("yt_play_key", "Play (K)"));
+        btn.innerHTML = ended ? svgReplayIcon() : (playing ? svgPauseIcon() : svgPlayIcon());
+        btn.title = label;
+        btn.setAttribute("aria-label", label);
       }
-      if (!playing) this.setControlsIdle(false);
-      else this.wakePlayerControls();
+      this.syncControlsAutoHide();
       this.syncLoopUi();
     }
 
@@ -3397,17 +4708,17 @@
       if (!btn) return;
       btn.classList.toggle("active", this.theater);
       btn.setAttribute("aria-pressed", String(this.theater));
-      const lbl = `${this.theater ? tr("yt_theater_exit", "Default view") : tr("yt_theater", "Theater")} (T)`;
+      const lbl = this.theater ? tr("yt_default_view_key", "Default view (T)") : tr("yt_theater_key", "Theater mode (T)");
       btn.title = lbl;
       btn.setAttribute("aria-label", lbl);
     }
 
-    syncFullscreenUi(active = Boolean(fullscreenElement())) {
+    syncFullscreenUi(active = this.isPlayerFullscreen()) {
       const btn = this.root?.querySelector("#ytFullscreenBtn");
       if (!btn) return;
       btn.classList.toggle("active", active);
       btn.innerHTML = svgFullscreenIcon(active);
-      const lbl = `${active ? tr("yt_exit_fullscreen", "Exit Fullscreen") : tr("yt_fullscreen", "Fullscreen")} (F)`;
+      const lbl = active ? tr("yt_exit_fullscreen_key", "Exit full screen (F)") : tr("yt_fullscreen_key", "Full screen (F)");
       btn.title = lbl;
       btn.setAttribute("aria-label", lbl);
     }
@@ -3418,7 +4729,7 @@
         const isNormal = Math.abs(this.playbackRate - 1.0) <= 0.001;
         pill.classList.toggle("hidden", isNormal);
         if (!isNormal) {
-          const text = `${Number(this.playbackRate.toFixed(2))}×`;
+          const text = `${rateText(this.playbackRate)}x`;
           pill.textContent = text;
           const lbl = `${tr("yt_playback_speed", "Playback speed")} ${text}`;
           pill.title = lbl;
@@ -3428,11 +4739,11 @@
       this.renderSettingsMenuIfOpen();
     }
 
-    syncVolumeUi() {
+    syncVolumeUi({ force = false } = {}) {
       const slider = this.root?.querySelector("#ytVolumeSlider");
       const muteBtn = this.root?.querySelector("#ytMuteBtn");
       const effVol = this.volumeState.muted ? 0 : Math.round((this.volumeState.volume ?? 0.85) * 100);
-      if (slider && document.activeElement !== slider) {
+      if (slider && (force || document.activeElement !== slider)) {
         slider.value = String(effVol);
       }
       if (muteBtn) {
@@ -3459,7 +4770,7 @@
           badge.textContent = "HD";
           badge.classList.remove("hidden");
         } else if (Math.abs(this.playbackRate - 1.0) > 0.001) {
-          badge.textContent = `${Number(this.playbackRate.toFixed(2))}×`;
+          badge.textContent = `${rateText(this.playbackRate)}x`;
           badge.classList.remove("hidden");
         } else {
           badge.classList.add("hidden");
@@ -3501,6 +4812,16 @@
 
       this.bindVideoElementEvents(videoEl);
 
+      // A chip or the chapter title that does not fit the bar drops to its clipped second row. There it leaves the
+      // tab order and the accessibility tree, until the row has room for it again.
+      const extras = this.root.querySelector("#ytControlsExtras");
+      if (extras && typeof IntersectionObserver === "function") {
+        const fit = new IntersectionObserver((entries) => {
+          for (const entry of entries) entry.target.inert = entry.intersectionRatio < 0.99;
+        }, { root: extras, threshold: [0, 0.99] });
+        for (const item of extras.children) fit.observe(item);
+      }
+
       if (controls) {
         controls.addEventListener("pointerenter", () => {
           this.pointerInControls = true;
@@ -3514,65 +4835,32 @@
 
       if (frame) {
         frame.addEventListener("pointermove", () => this.wakePlayerControls());
-        frame.addEventListener("pointerdown", () => this.wakePlayerControls());
+        frame.addEventListener("pointerdown", (e) => this.onFramePointerDown(e));
         frame.addEventListener("focusin", () => this.wakePlayerControls());
+        // Leaving the player hides its controls at once.
         frame.addEventListener("mouseleave", () => {
           this.pointerInControls = false;
-          if (this.isBackendOrLocalPlaying() && !this.settingsOpen && !this.contextMenuOpen && !this.scrubbing) {
-            clearTimeout(this.idleTimer);
-            this.idleTimer = setTimeout(() => this.setControlsIdle(true), 500);
-          }
+          clearTimeout(this.idleTimer);
+          this.idleTimer = null;
+          if (this.controlsMayHide()) this.setControlsHidden(true);
         });
-
-        frame.addEventListener("click", (e) => {
-          if (e.button !== 0) return;
-          if (this.suppressNextCanvasClick) {
-            this.suppressNextCanvasClick = false;
-            return;
-          }
-          if (e.target.closest(CANVAS_CLICK_EXCLUSIONS)) {
-            return;
-          }
-          if (this.settingsOpen || this.contextMenuOpen) {
-            this.closeMenus();
-            return;
-          }
-          clearTimeout(this.clickPlayTimer);
-          this.clickPlayTimer = setTimeout(() => {
-            this.clickPlayTimer = null;
-            const willPlay = !this.isBackendOrLocalPlaying();
-            this.togglePlayPause();
-            this.showBezel(willPlay ? "▶" : "❚❚");
-            this.wakePlayerControls();
-          }, 250);
-        });
-
-        frame.addEventListener("dblclick", (e) => {
-          if (e.target.closest(CANVAS_CLICK_EXCLUSIONS)) {
-            return;
-          }
-          clearTimeout(this.clickPlayTimer);
-          this.clickPlayTimer = null;
-          const rect = frame.getBoundingClientRect();
-          const relX = rect.width ? (e.clientX - rect.left) / rect.width : 0.5;
-          if (relX < 0.3) {
-            this.seekByMs(-10000);
-            this.showBezel("-10s");
-          } else if (relX > 0.7) {
-            this.seekByMs(10000);
-            this.showBezel("+10s");
-          } else {
-            this.toggleFullscreen();
-          }
-          this.wakePlayerControls();
-        });
-
-        frame.addEventListener("contextmenu", (e) => {
-          if (e.target.closest("input, textarea, select")) return;
-          e.preventDefault();
-          this.openContextMenu(e.clientX, e.clientY);
-        });
+        frame.addEventListener("click", (e) => this.onFrameClick(e));
+        frame.addEventListener("dblclick", (e) => this.onFrameDoubleClick(e));
+        frame.addEventListener("contextmenu", (e) => this.onFrameContextMenu(e));
+        frame.addEventListener("wheel", (e) => this.onFrameWheel(e), { passive: false });
       }
+      this.root.querySelector("#ytMoreVideos")?.addEventListener("click", (e) => {
+        const tile = e.target.closest("[data-more-video]");
+        if (!tile) return;
+        const id = tile.dataset.moreVideo;
+        this.loadVideoById(id, null, { videoHint: this.related.find((video) => video.id === id) || null });
+      });
+
+      this.root.querySelector("#ytSettingsMenu")?.addEventListener("click", (e) => this.onSettingsMenuClick(e));
+      this.root.querySelector("#ytSettingsMenu")?.addEventListener("input", (e) => {
+        if (e.target.id === "ytSpeedSlider") this.setPlaybackRate(e.target.value);
+      });
+      this.root.querySelector("#ytContextMenu")?.addEventListener("click", (e) => this.onContextMenuClick(e));
 
       this.root.querySelector("#ytRetryBtn")?.addEventListener("click", () => {
         if (!this.currentVideo) return;
@@ -3582,15 +4870,27 @@
       });
 
       this.root.querySelector("#ytPlayPauseBtn")?.addEventListener("click", () => {
-        const willPlay = !this.isBackendOrLocalPlaying();
         this.togglePlayPause();
-        this.showBezel(willPlay ? "▶" : "❚❚");
         this.wakePlayerControls();
       });
       this.root.querySelector("#ytNextBtn")?.addEventListener("click", () => this.playNextRelated());
+      this.root.querySelector("#ytAutoplayBtn")?.addEventListener("click", () => this.setAutoplay(!this.prefs.autoplay));
+      this.root.querySelector("#ytTimeDisplay")?.addEventListener("click", () => {
+        if (this.isLive()) return;
+        this.timeRemaining = !this.timeRemaining;
+        this.updateTimelineHud();
+      });
+      this.root.querySelector("#ytCurrentChapter")?.addEventListener("click", () => {
+        if (this.chaptersOpen) this.closeChaptersPopover({ restoreFocus: true });
+        else this.openChaptersPopover();
+      });
       this.root.querySelector("#ytMuteBtn")?.addEventListener("click", () => this.toggleMute());
       this.root.querySelector("#ytVolumeSlider")?.addEventListener("input", (e) => {
         this.setVolume(Number(e.target.value) / 100);
+      });
+      this.root.querySelector("#ytVolumeGroup")?.addEventListener("wheel", (e) => this.onVolumeWheel(e), { passive: false });
+      this.root.querySelector("#ytPlayerControls")?.addEventListener("pointerdown", () => {
+        this.controlsPointerDown = true;
       });
 
       if (scrubber) {
@@ -3648,16 +4948,12 @@
           if (e.isComposing || e.keyCode === 229) return;
           const key = e.key;
           if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return;
+          if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
           e.preventDefault();
           e.stopPropagation();
-          if (key === "ArrowLeft" || key === "ArrowRight") {
-            const delta = key === "ArrowLeft" ? -5000 : 5000;
-            this.seekByMs(delta);
-            this.showBezel(delta < 0 ? "-5s" : "+5s");
-          } else {
-            this.seekToMs(key === "Home" ? 0 : Math.max(0, this.getDurationMs() - 2000));
-            this.showBezel(fmtTime(this.getCurrentPositionMs()));
-          }
+          if (key === "ArrowLeft" || key === "ArrowRight") this.keySeek(key === "ArrowLeft" ? -5 : 5);
+          else if (key === "Home") this.seekToMs(0);
+          else this.seekToEnd();
           this.wakePlayerControls();
         });
       }
@@ -3679,7 +4975,7 @@
         this.openSettingsMenu("home");
       });
       this.root.querySelector("#ytStatsCloseBtn")?.addEventListener("click", () => this.toggleStatsForNerds(false));
-      this.root.querySelector("#ytPipBtn")?.addEventListener("click", () => this.togglePip());
+      this.root.querySelector("#ytMiniplayerBtn")?.addEventListener("click", () => this.toggleMiniplayer());
       this.root.querySelector("#ytTheaterBtn")?.addEventListener("click", () => this.toggleTheater());
       this.root.querySelector("#ytFullscreenBtn")?.addEventListener("click", () => this.toggleFullscreen());
       this.root.querySelector("#ytFsHandoffBtn")?.addEventListener("click", () => this.triggerHandoffToMusic());
@@ -3792,6 +5088,7 @@
         this.updateTimelineHud();
       });
       on("play", () => {
+        this.clearEndScreen();
         this.stream.pendingAutoplay = true;
         this.syncPlayPauseUi();
         this.ensureAudioTap();
@@ -3805,30 +5102,14 @@
         this.syncBufferingOverlay(videoEl);
         this.saveCurrentProgress(true);
       });
-      on("ended", () => {
-        if (this.abLoop || this.loopSingle) {
-          if (!this.stream.pendingAutoplay) return;
-          this.seekToMs(this.abLoop?.[0] ?? 0);
-          const seq = this.loadSeq;
-          this.maybeAutoplayVideo(videoEl);
-          if (!this.isBackendOrLocalPlaying()) {
-            RYTM.api.resume().then((snap) => { if (seq === this.loadSeq && snap) this.onBackendState(snap); }).catch(() => {});
-          }
-          return;
-        }
-        this.saveCurrentProgress(true);
-        if (this.sync.endedReportedEpoch !== this.sync.syncEpoch) {
-          this.sync.endedReportedEpoch = this.sync.syncEpoch;
-          RYTM.api.videoEnded(this.currentVideo.id, this.sync.syncEpoch).catch(() => {});
-        }
-      });
+      on("ended", () => this.onPlaybackComplete("element"));
       on("error", () => this.handleVideoLoadError(videoEl));
     }
 
     maybeAutoplayVideo(videoEl) {
       if (!this.isCurrentMedia(videoEl) || this.stream.audioOnly || this.recovery.retryTimer !== null ||
           !this.stream.pendingAutoplay || !videoEl.paused || videoEl.readyState < 2) return;
-      if (this.isSyncedNative() && !this.isBackendOrLocalPlaying()) return;
+      if (this.isSyncedNative() && !this.nativeElementShouldRun()) return;
       if (this.shouldUseCompanionAudio() && !(this.companionAudioEl?.readyState >= 2)) return;
       videoEl.play().catch(() => {});
     }
@@ -3929,8 +5210,11 @@
       });
     }
 
+    // Autoplay's pick: the first related video that is neither this one nor already watched (this session's
+    // history or saved progress). With everything watched there is no pick, so nothing watched plays again.
     nextVideoHint() {
-      return this.filterShorts(this.related)[0] || null;
+      const watched = new Set([...this.watchHistoryStack.map((video) => video.id), ...this.progressMap.keys()]);
+      return this.filterShorts(this.related).find((video) => video?.id && video.id !== this.currentVideo?.id && !watched.has(video.id)) || null;
     }
 
     bindVideoCardEvents(mount, itemMap) {
@@ -4132,9 +5416,7 @@
         items: [],
         loading: true
       };
-      this.activeTab = "channel";
-      this.syncTabButtons();
-      this.renderActiveTab();
+      this.setTab("channel");
 
       try {
         const res = await RYTM.api.getYoutubeChannelVideos(channelId);
@@ -4206,11 +5488,11 @@
           if (item && item.video_id) this.progressMap.set(item.video_id, item);
         }
         this.progressLoaded = true;
-        if (this.activeTab === "cinema" && this.currentVideo) {
+        if (this.currentVideo) {
           this.renderDrawerBody();
-        } else if (this.activeTab !== "cinema") {
-          this.renderActiveTab();
+          this.syncNextPick();
         }
+        if (this.activeTab !== "cinema") this.renderActiveTab();
       } catch (_) {}
     }
 
@@ -4261,8 +5543,7 @@
         this.searchResults = [];
         this.hooks.toast?.("error", err?.message || String(err));
       }
-      this.activeTab = "search";
-      this.renderActiveTab();
+      this.setTab("search");
     }
 
     async loadHomeFeed(force = false) {
@@ -4405,67 +5686,72 @@
           scrubber.setAttribute("aria-valuenow", String(Math.round(pct)));
           scrubber.setAttribute("aria-valuetext", `${fmtTime(posMs)} / ${fmtTime(dur)}`);
         }
-        if (timeEl) timeEl.textContent = `${fmtTime(posMs)} / ${fmtTime(dur)}`;
+        // Clicking the time toggles elapsed and remaining ("-49:43 / 1:00:06"), as on YouTube.
+        const shown = this.timeRemaining && !this.isLive() ? `-${fmtTime(Math.max(0, dur - posMs))}` : fmtTime(posMs);
+        if (timeEl) timeEl.textContent = `${shown} / ${fmtTime(dur)}`;
       }
 
       const stampEl = this.root?.querySelector("#ytHandoffStamp");
       if (stampEl) stampEl.textContent = fmtTime(posMs);
 
       const chapters = v.chapters || [];
-      let activeIdx = -1;
-      for (let i = 0; i < chapters.length; i++) {
-        if (posMs >= chapters[i].start_ms) activeIdx = i;
-      }
+      const activeIdx = this.activeChapterIndex(posMs);
       const chBadge = this.root?.querySelector("#ytCurrentChapter");
       if (chBadge) {
-        if (activeIdx >= 0 && chapters[activeIdx]?.title) {
-          chBadge.textContent = `· ${chapters[activeIdx].title}`;
-          chBadge.classList.remove("hidden");
-        } else {
-          chBadge.textContent = "";
-          chBadge.classList.add("hidden");
-        }
+        const label = tr("yt_chapters", "Chapters");
+        const title = chapters[activeIdx]?.title || label;
+        if (chBadge.textContent !== title) chBadge.textContent = title;
+        chBadge.setAttribute("aria-label", `${label} · ${title}`);
+        chBadge.title = title;
+        chBadge.classList.toggle("hidden", !chapters.length);
       }
       this.root?.querySelectorAll("#ytChapterRail .chapter-pill").forEach((pill, i) => {
         pill.classList.toggle("active", i === activeIdx);
+      });
+      if (this.chaptersOpen) this.root?.querySelectorAll("#ytChaptersPopover [data-yt-chapter]").forEach((button, index) => {
+        button.setAttribute("aria-current", String(index === activeIdx));
       });
 
       this.renderCaptionCue(posMs);
       this.saveCurrentProgress(false);
     }
 
-    startGlowLoop() {
-      if (this.glowRaf) return;
+    isDarkTheme() {
+      const meta = RYTM.themes?.getMeta?.(document.documentElement?.getAttribute?.("data-theme"));
+      return meta ? meta.isDark !== false : true;
+    }
+
+    // A soft glow sampled from the video, drawn only in the band around the player (never behind the
+    // title or buttons), on dark themes, and not at all under reduced motion.
+    syncAmbientMode() {
+      const ambient = this.root?.querySelector("#ytAmbient");
+      const canvas = ambient?.querySelector("#ytGlowCanvas");
+      const active = Boolean(canvas && this.axisActive && this.activeTab === "cinema" && this.prefs.ambient &&
+        !this.cornerMiniActive && !this.reducedMotion?.matches && this.isDarkTheme());
+      ambient?.classList.toggle("hidden", !active);
+      if (active && this.glowRaf === null) this.startGlowLoop(canvas);
+      if (!active && this.glowRaf !== null) {
+        cancelAnimationFrame(this.glowRaf);
+        this.glowRaf = null;
+      }
+    }
+
+    startGlowLoop(canvas) {
+      const ctx = canvas.getContext("2d");
       const step = (ts) => {
         this.glowRaf = requestAnimationFrame(step);
-        if (document.hidden || ts - this.lastGlowAt < 60) return;
+        if (!ctx || document.hidden || ts - this.lastGlowAt < 120) return;
         this.lastGlowAt = ts;
-
-        const glowCanvas = this.root?.querySelector("#ytGlowCanvas");
         const videoEl = this.getVideoEl();
-        if (!glowCanvas) return;
-        const style = getComputedStyle(glowCanvas);
-        if (style.display === "none") return;
-        const gctx = glowCanvas.getContext("2d");
-        if (!gctx) return;
-
-        if (videoEl && !videoEl.paused && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
-          try {
-            const sctx = this.sampleCanvas.getContext("2d");
-            sctx.drawImage(videoEl, 0, 0, 24, 14);
-            gctx.globalAlpha = 0.25;
-            gctx.drawImage(this.sampleCanvas, 0, 0, glowCanvas.width, glowCanvas.height);
-            gctx.globalAlpha = 1;
-            return;
-          } catch (_) {}
-        }
-
-        const grad = gctx.createLinearGradient(0, 0, 0, glowCanvas.height);
-        grad.addColorStop(0, style.getPropertyValue("--bg-panel").trim() || "#202129");
-        grad.addColorStop(1, style.getPropertyValue("--bg-canvas").trim() || "#0e0f12");
-        gctx.clearRect(0, 0, glowCanvas.width, glowCanvas.height);
-        gctx.fillStyle = grad;
-        gctx.fillRect(0, 0, glowCanvas.width, glowCanvas.height);
+        if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth) return;
+        if (videoEl.paused && videoEl.currentTime === this.lastGlowFrame) return;
+        this.lastGlowFrame = videoEl.currentTime;
+        try {
+          // Blending each sample into the last keeps the glow drifting instead of flickering.
+          ctx.globalAlpha = 0.35;
+          ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+          ctx.globalAlpha = 1;
+        } catch (_) {}
       };
       this.glowRaf = requestAnimationFrame(step);
     }
@@ -4759,6 +6045,11 @@
         <div class="media-sub truncate">${escapeHtml(v.channel)}${v.view_count_text ? ` · ${escapeHtml(v.view_count_text)}` : ""}</div>
       </div>
     `;
+  }
+
+  // Thumbnails from the server land in src attributes; only web and inline image URLs get through.
+  function safeImageUrl(url) {
+    return /^(https?:\/\/|data:image\/(?:png|jpeg|webp|gif|svg\+xml)[;,])/i.test(url || "") ? url : "";
   }
 
   function fmtTime(ms) {

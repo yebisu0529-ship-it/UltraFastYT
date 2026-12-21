@@ -401,6 +401,19 @@
     </div>
   </div>
 
+  <div class="modal-overlay" id="setupModal" role="dialog" aria-modal="true" aria-labelledby="setupModalTitle">
+    <div class="modal-card setup-modal-card" tabindex="-1">
+      <div class="modal-header">
+        <strong id="setupModalTitle" data-i18n="setup_title">Hardware &amp; sound setup</strong>
+        <button class="tb-icon-btn" id="setupModalClose" type="button" aria-label="Close" data-i18n-aria-label="titlebar_close">
+          <svg width="15" height="15" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body" id="setupModalBody"></div>
+      <div class="modal-footer setup-modal-footer"></div>
+    </div>
+  </div>
+
   <!-- Keyboard Shortcuts Modal -->
   <div class="modal-overlay" id="shortcutsModal" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts" data-i18n-aria-label="shortcuts_title">
     <div class="modal-card" style="width:min(560px,100%)">

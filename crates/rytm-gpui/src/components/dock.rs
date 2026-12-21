@@ -172,7 +172,11 @@ fn state_dot(color: Rgba) -> Div {
         .bg(color)
 }
 
-fn sleep_option_selected(status: &SleepTimerStatus, mode: &str, minutes: Option<u32>) -> bool {
+pub(crate) fn sleep_option_selected(
+    status: &SleepTimerStatus,
+    mode: &str,
+    minutes: Option<u32>,
+) -> bool {
     if !status.active {
         return mode == "off";
     }
@@ -2216,7 +2220,13 @@ pub fn render(
                 .child(icon(vol_icon).size(px(15.0))),
         )
         .when(volume_rail, |zone| {
-            zone.child(render_volume_canvas(app, &palette, cx))
+            zone.child(render_volume_canvas(
+                app,
+                &palette,
+                volume::WheelStep::Fine,
+                volume::RailSize::Regular,
+                cx,
+            ))
         });
 
     let (root_bg, root_edge) = if glass_mode == GlassMode::Off {

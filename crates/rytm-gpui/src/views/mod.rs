@@ -3,6 +3,7 @@ pub mod copilot;
 pub mod discover;
 pub mod eq;
 pub mod explore;
+pub mod hardware_setup;
 pub mod home;
 pub(super) mod kinetic_pv;
 pub mod library;
@@ -65,8 +66,43 @@ pub fn shortcuts(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoEle
                 store.t("Back / forward 10 seconds", "10秒戻る・進む"),
                 "J  /  L",
             ),
-            (store.t("Jump to 0–90%", "0〜90％の位置へ移動"), "0 – 9"),
+            (store.t("Jump to 0-90%", "0〜90％の位置へ移動"), "0 - 9"),
+            (store.t("Start / near end", "先頭・終了2秒前"), "Home / End"),
+            (
+                store.t("Previous / next chapter", "前・次のチャプター"),
+                if cfg!(target_os = "macos") {
+                    "Option + ← / →"
+                } else {
+                    "Ctrl + ← / →"
+                },
+            ),
+            (
+                store.t("Previous / next video", "前・次の動画"),
+                "Shift+P / Shift+N",
+            ),
+            (
+                store.t("Step frame while paused", "一時停止中にコマ送り・戻し"),
+                ",  /  .",
+            ),
+            (
+                store.t("Slower / faster", "再生速度を下げる・上げる"),
+                "<  /  >",
+            ),
+            (
+                store.t("Play at 2x while held", "押している間は2倍速"),
+                store.t("Hold Space or left click", "Space か左クリックを長押し"),
+            ),
+            (
+                store.t("Toggle fullscreen", "全画面切替"),
+                store.t("Double-click", "ダブルクリック"),
+            ),
+            (
+                store.t("Player menu", "プレーヤーメニュー"),
+                store.t("Right-click", "右クリック"),
+            ),
             (store.t("Captions", "字幕"), "C"),
+            (store.t("Caption size", "字幕サイズ"), "+ / = / -"),
+            (store.t("Miniplayer", "ミニプレーヤー"), "I"),
             (store.t("Talk translation", "トーク翻訳"), "Ctrl+Shift+L"),
             (store.t("Theater mode", "シアターモード"), "T"),
             (store.t("Loop this video", "この動画をリピート"), "Shift+L"),

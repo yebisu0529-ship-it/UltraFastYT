@@ -675,7 +675,14 @@ impl LibraryDb {
             return Ok(None);
         };
         let bundle: LyricsBundle = serde_json::from_str(&json)?;
-        let ttl = TimeDelta::days(if bundle.synced { 30 } else { 7 });
+        if bundle.source == "user:instrumental" {
+            return Ok(Some(bundle));
+        }
+        let ttl = TimeDelta::days(if bundle.synced || bundle.instrumental {
+            30
+        } else {
+            7
+        });
         let timestamp = DateTime::parse_from_rfc3339(&cached_at)
             .map(|time| time.with_timezone(&Utc))
             .or_else(|_| {
@@ -690,6 +697,67 @@ impl LibraryDb {
             params![track_id, cached_at, json],
         )?;
         Ok(None)
+    }
+
+    pub fn delete_cached_lyrics_variants(&self, raw_id: &str) -> Result<usize> {
+        Ok(self.conn.lock().execute(
+            "DELETE FROM lyrics_cache WHERE track_id IN (?1, 'v4:' || ?1, 'v5:' || ?1, 'v6:' || ?1)",
+            params![raw_id],
+        )?)
+    }
+
+    pub fn purge_legacy_lyrics_cache(&self) -> Result<usize> {
+        Ok(self.conn.lock().execute(
+            r#"DELETE FROM lyrics_cache WHERE track_id NOT LIKE 'v6:%'
+               AND bundle_json NOT LIKE '%"user:instrumental"%'"#,
+            [],
+        )?)
+    }
+
+    pub fn get_chord_chart(&self, track_id: &str) -> Result<Option<(u8, String)>> {
+        let conn = self.conn.lock();
+        let chart = conn
+            .query_row(
+                "SELECT version, chart_json FROM chord_chart_cache WHERE track_id = ?1",
+                params![track_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if chart.is_some() {
+            conn.execute(
+                "UPDATE chord_chart_cache SET updated_at = ?2 WHERE track_id = ?1",
+                params![track_id, now_iso()],
+            )?;
+        }
+        Ok(chart)
+    }
+
+    pub fn upsert_chord_chart(&self, track_id: &str, version: u8, chart_json: &str) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO chord_chart_cache (track_id, version, chart_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (track_id) DO UPDATE SET version = excluded.version,
+                 chart_json = excluded.chart_json, updated_at = excluded.updated_at",
+            params![track_id, version, chart_json, now_iso()],
+        )?;
+        tx.execute(
+            "DELETE FROM chord_chart_cache WHERE rowid IN (
+                SELECT rowid FROM chord_chart_cache ORDER BY updated_at DESC, rowid DESC
+                LIMIT -1 OFFSET ?1
+             )",
+            params![WAVEFORM_CACHE_MAX_ROWS as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_chord_chart(&self, track_id: &str) -> Result<bool> {
+        Ok(self.conn.lock().execute(
+            "DELETE FROM chord_chart_cache WHERE track_id = ?1",
+            params![track_id],
+        )? != 0)
     }
 
     /// Stores (or replaces) the lyrics bundle of one track.
@@ -1948,6 +2016,7 @@ mod tests {
         let bundle = LyricsBundle {
             track_id: "t1".to_string(),
             synced: true,
+            instrumental: false,
             source: "lrclib".to_string(),
             lines: vec![LyricLine {
                 time_ms: 0,
@@ -2006,6 +2075,7 @@ mod tests {
             let bundle = LyricsBundle {
                 track_id: id.into(),
                 synced,
+                instrumental: false,
                 source: "lrclib".into(),
                 lines: Vec::new(),
                 plain: Some("lyrics".into()),
@@ -2228,6 +2298,7 @@ mod tests {
             db.put_cached_lyrics(&LyricsBundle {
                 track_id: "t1".to_string(),
                 synced: false,
+                instrumental: false,
                 source: "plain".to_string(),
                 lines: Vec::new(),
                 plain: Some("text".to_string()),
@@ -2528,6 +2599,78 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let file_db = LibraryDb::open(&dir.path().join("file_backed.db"))?;
         assert!(file_db.readers.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn chord_chart_cache_touches_prunes_and_deletes() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        assert_eq!(db.get_chord_chart("missing")?, None);
+        {
+            let conn = db.conn.lock();
+            for index in 0..WAVEFORM_CACHE_MAX_ROWS {
+                conn.execute(
+                    "INSERT INTO chord_chart_cache VALUES (?1, 1, '{}', '2000-01-01T00:00:00Z')",
+                    params![format!("track-{index}")],
+                )?;
+            }
+        }
+        assert_eq!(db.get_chord_chart("track-0")?, Some((1, "{}".into())));
+        db.upsert_chord_chart("new", 2, r#"{"bpm":75}"#)?;
+        assert_eq!(db.get_chord_chart("track-1")?, None);
+        assert!(db.get_chord_chart("track-0")?.is_some());
+        assert_eq!(
+            db.get_chord_chart("new")?,
+            Some((2, r#"{"bpm":75}"#.into()))
+        );
+        db.upsert_chord_chart("new", 3, "{}")?;
+        assert_eq!(db.get_chord_chart("new")?, Some((3, "{}".into())));
+        assert!(db.delete_chord_chart("new")?);
+        assert!(!db.delete_chord_chart("new")?);
+        Ok(())
+    }
+
+    #[test]
+    fn lyrics_cache_deletes_all_supported_variants() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        for id in ["song", "v4:song", "v5:song", "v6:song", "v6:other"] {
+            db.put_cached_lyrics(&LyricsBundle::empty(id, "test"))?;
+        }
+        assert_eq!(db.delete_cached_lyrics_variants("song")?, 4);
+        assert_eq!(db.delete_cached_lyrics_variants("song")?, 0);
+        assert!(db.get_cached_lyrics("v6:other")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_lyrics_purge_preserves_overrides_and_current_rows() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        db.put_cached_lyrics(&LyricsBundle::empty("legacy", "lrclib"))?;
+        db.put_cached_lyrics(&LyricsBundle::empty("v6:current", "lrclib"))?;
+        db.put_cached_lyrics(&LyricsBundle::instrumental(
+            "v5:manual",
+            "user:instrumental",
+        ))?;
+        assert_eq!(db.purge_legacy_lyrics_cache()?, 1);
+        assert!(db.get_cached_lyrics("v6:current")?.is_some());
+        assert!(db.get_cached_lyrics("v5:manual")?.unwrap().instrumental);
+        Ok(())
+    }
+
+    #[test]
+    fn user_instrumental_lyrics_do_not_expire() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        db.put_cached_lyrics(&LyricsBundle::instrumental(
+            "v6:manual",
+            "user:instrumental",
+        ))?;
+        db.put_cached_lyrics(&LyricsBundle::instrumental("v6:automatic", "lrclib:get"))?;
+        db.conn.lock().execute(
+            "UPDATE lyrics_cache SET cached_at = '2000-01-01T00:00:00Z'",
+            [],
+        )?;
+        assert!(db.get_cached_lyrics("v6:automatic")?.is_none());
+        assert!(db.get_cached_lyrics("v6:manual")?.unwrap().instrumental);
         Ok(())
     }
 

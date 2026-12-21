@@ -1329,6 +1329,12 @@ async fn proxy_itag_quality_206_content_length_hls_and_403_healing() {
         fn rustyoutube_compiled(&self) -> crate::BoxedFut<'_, crate::BackendResult<bool>> {
             self.inner.rustyoutube_compiled()
         }
+        fn hardware_diagnosis(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::HardwareDiagnosis>> {
+            self.inner.hardware_diagnosis()
+        }
+        fn apply_hardware_setup(&self, req: rytm_core::ApplyHardwareSetupRequest) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::AppConfig>> {
+            self.inner.apply_hardware_setup(req)
+        }
         fn get_config(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::AppConfig>> {
             self.inner.get_config()
         }
@@ -1406,6 +1412,9 @@ async fn proxy_itag_quality_206_content_length_hls_and_403_healing() {
         }
         fn pause(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::PlaybackSnapshot>> {
             self.inner.pause()
+        }
+        fn pause_video(&self, id: String) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::PlaybackSnapshot>> {
+            self.inner.pause_video(id)
         }
         fn resume(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::PlaybackSnapshot>> {
             self.inner.resume()
@@ -2562,4 +2571,157 @@ async fn hidden_recommendations_reject_unauthenticated_requests_and_bad_ids() {
     assert!(status.is_client_error());
     let (_, list) = call(&app, get_auth(path)).await;
     assert_eq!(json_body(&list), json!([]));
+}
+
+#[tokio::test]
+async fn lyrics_instrumental_override_and_refresh_round_trip() {
+    let app = app();
+    let (status, bytes) = call(
+        &app,
+        put_json(
+            "/api/lyrics/t1/instrumental",
+            &json!({"instrumental": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["source"], "user:instrumental");
+    let (_, bytes) = call(&app, get_auth("/api/lyrics/t1")).await;
+    assert_eq!(json_body(&bytes)["instrumental"], true);
+    let (status, bytes) = call(
+        &app,
+        get_auth("/api/lyrics/t1?refresh=true&title=Refreshed"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["instrumental"], false);
+    assert!(
+        json_body(&bytes)["plain"]
+            .as_str()
+            .unwrap()
+            .contains("Refreshed")
+    );
+    let (status, bytes) = call(
+        &app,
+        put_json(
+            "/api/lyrics/t1/instrumental",
+            &json!({"instrumental": false}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["instrumental"], false);
+}
+
+#[tokio::test]
+async fn chord_chart_route_returns_chart_and_disables_http_caching() {
+    let app = app();
+    let response = call_full(&app, get_auth("/api/tracks/t1/chord-chart?transcribe=true")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let chart = json_body(&bytes);
+    assert_eq!(chart["track_id"], "t1");
+    assert_eq!(chart["stage"], "ready");
+    assert_eq!(chart["chart"]["chords"][0]["label"], "Am7");
+    let (status, _) = call(&app, get_auth("/api/tracks/a..b/chord-chart")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn sheetsage_routes_start_and_stop_with_youtube_disabled() {
+    let app = app();
+    let (_, bytes) = call(&app, get_auth("/api/settings")).await;
+    let mut config = json_body(&bytes);
+    config["youtube_axis_enabled"] = json!(false);
+    assert_eq!(
+        call(&app, put_json("/api/settings", &config)).await.0,
+        StatusCode::OK
+    );
+    let (status, bytes) = call(&app, get_auth("/api/sheetsage/status")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["installed"], true);
+    assert_eq!(json_body(&bytes)["running"], false);
+    let (status, bytes) = call(&app, post_json("/api/sheetsage/start", &json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["running"], true);
+    let (status, bytes) = call(&app, post_json("/api/sheetsage/stop", &json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["running"], false);
+}
+
+#[tokio::test]
+async fn hardware_diagnosis_route_returns_devices_and_recommendations() {
+    let app = app();
+    let (status, bytes) = call(&app, get_auth("/api/system/hardware")).await;
+    assert_eq!(status, StatusCode::OK);
+    let report = json_body(&bytes);
+    assert_eq!(report["active_audio_device"]["id"], "wasapi-dac");
+    assert_eq!(report["recommended_audio_profile"], "bit_perfect");
+    assert_eq!(report["recommended_sheetsage_tier"], "cpu");
+    assert_eq!(report["recommended_sheetsage_threads"], 4);
+    assert_eq!(report["sheetsage_status"]["install_hint"], report["sheetsage_install_commands"]["cpu"]);
+    let request = Request::builder().uri("/api/system/hardware").body(Body::empty()).unwrap();
+    assert_eq!(call(&app, request).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn hardware_setup_route_dismisses_and_applies_profiles_and_sheetsage_options() {
+    let app = app();
+    let (_, bytes) = call(&app, get_auth("/api/settings")).await;
+    let mut original = json_body(&bytes);
+    assert_eq!(original["hardware_setup_completed"], true);
+    original["hardware_setup_completed"] = json!(false);
+    assert_eq!(call(&app, put_json("/api/settings", &original)).await.0, StatusCode::OK);
+
+    let path = "/api/system/hardware/apply";
+    for invalid in [
+        json!({"audio_profile": "invalid"}),
+        json!({"sheetsage_tier": "invalid"}),
+    ] {
+        assert!(call(&app, post_json(path, &invalid)).await.0.is_client_error());
+    }
+    let (status, bytes) = call(&app, post_json(path, &json!({
+        "dismiss_only": true, "audio_profile": "bit_perfect", "enable_sheetsage": true
+    }))).await;
+    assert_eq!(status, StatusCode::OK);
+    original["hardware_setup_completed"] = json!(true);
+    assert_eq!(json_body(&bytes), original);
+
+    let (status, bytes) = call(&app, post_json(path, &json!({
+        "audio_profile": "bit_perfect", "set_audio_output_device": true,
+        "audio_output_device": "wasapi-dac", "enable_sheetsage": true,
+        "sheetsage_tier": "cuda128", "sheetsage_idle_unload_secs": 5
+    }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let config = json_body(&bytes);
+    assert_eq!(config["audio_profile"], "bit_perfect");
+    assert_eq!(config["audio_output_device"], "wasapi-dac");
+    assert_eq!(config["wasapi_exclusive"], true);
+    assert_eq!(config["eq"]["pure_direct"], true);
+    assert_eq!(config["sheetsage"]["enabled"], true);
+    assert_eq!(config["sheetsage"]["preferred_tier"], "cuda128");
+    assert_eq!(config["sheetsage"]["idle_unload_secs"], 60);
+
+    let (_, bytes) = call(&app, get_auth("/api/system/hardware")).await;
+    assert_eq!(json_body(&bytes)["recommended_audio_profile"], "bit_perfect");
+
+    let (status, bytes) = call(&app, post_json(path, &json!({
+        "audio_profile": "wireless_safe", "set_audio_output_device": true,
+        "audio_output_device": null, "enable_sheetsage": true,
+        "sheetsage_tier": "skip_lightweight", "sheetsage_idle_unload_secs": 0
+    }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let config = json_body(&bytes);
+    assert_eq!(config["audio_profile"], "wireless_safe");
+    assert_eq!(config["audio_output_device"], Value::Null);
+    assert_eq!(config["wasapi_exclusive"], false);
+    assert_eq!(config["bluetooth_music_mode"], true);
+    assert_eq!(config["eq"]["pure_direct"], false);
+    assert_eq!(config["eq"]["loudness_norm"], true);
+    assert_eq!(config["sheetsage"]["enabled"], false);
+    assert_eq!(config["sheetsage"]["preferred_tier"], "skip_lightweight");
+    assert_eq!(config["sheetsage"]["idle_unload_secs"], 0);
 }

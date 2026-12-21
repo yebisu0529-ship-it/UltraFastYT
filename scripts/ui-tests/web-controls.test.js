@@ -28,7 +28,10 @@ function createPage() {
       clipboard: { async writeText(link) { records.copies.push(link); } }
     },
     performance,
-    console
+    console,
+    // The player arms one-shot timers (control auto-hide, the 2x hold); these tests only check routing.
+    setTimeout: () => 0,
+    clearTimeout() {}
   });
   sandbox.window = sandbox;
   sandbox.addEventListener = (event, listener) => handlers.set(event, listener);

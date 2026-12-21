@@ -222,4 +222,8 @@ pub struct SleepTimerStatus {
     pub minutes: Option<u32>,
     pub remaining_ms: u64,
     pub fading: bool,
+    /// True on the one report that follows the timer going off by itself. A timer that someone
+    /// switched off or replaced reports without it, and so does every later status.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fired: bool,
 }

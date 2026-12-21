@@ -194,7 +194,7 @@ impl LiveBackend {
 
     pub(super) fn pause_for_output_loss(&self) -> bool {
         if self.playback_needs_output() {
-            self.pause_playback();
+            self.pause_playback(None);
             return true;
         }
         false

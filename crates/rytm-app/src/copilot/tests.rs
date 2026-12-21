@@ -1216,6 +1216,7 @@ async fn every_guided_sample_reaches_the_configured_provider_via_cli_in_both_lan
         .put_cached_lyrics(&rytm_core::LyricsBundle {
             track_id: crate::backend::lyrics_cache_key("a"),
             synced: false,
+            instrumental: false,
             source: "fixture".into(),
             plain: Some("Local fixture line".into()),
             lines: vec![],

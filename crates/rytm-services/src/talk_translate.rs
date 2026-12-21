@@ -331,13 +331,17 @@ impl PlamoServerManager {
         Ok(self.status(Some(&endpoint)).await)
     }
 
-    pub async fn stop(&self, configured_endpoint: Option<&str>) -> TalkTranslateStatus {
+    pub fn stop_if_managed(&self) {
         if let Ok(mut guard) = self.managed_child.lock()
             && let Some(mut child) = guard.take()
         {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    pub async fn stop(&self, configured_endpoint: Option<&str>) -> TalkTranslateStatus {
+        self.stop_if_managed();
         self.status(configured_endpoint).await
     }
 

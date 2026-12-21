@@ -34,3 +34,8 @@ pub use talk_translate::{
     CaptionParagraph, PLAMO_CREDIT_FOOTER, PLAMO_CREDIT_LINE, PlamoServerManager,
     format_talk_export, group_vtt_into_paragraphs, split_chat_bubbles, validate_loopback_endpoint,
 };
+
+pub mod sheetsage;
+pub use sheetsage::{
+    SheetSageInstallInfo, SheetSageServerManager, discover_sheetsage_installation,
+};

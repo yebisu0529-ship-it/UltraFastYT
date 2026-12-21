@@ -693,6 +693,13 @@ pub struct AppStore {
     pub settings_open: bool,
     pub shortcuts_open: bool,
     pub queue_open: bool,
+    pub hardware_setup_open: bool,
+    /// Counts openings of the setup form. A reply from an earlier opening never closes this one.
+    pub hardware_setup_session: u64,
+    /// One Apply runs at a time. The button stays off until the backend answers.
+    pub hardware_setup_applying: bool,
+    /// The first-run setup waits for the full window when the app starts as the mini player.
+    pub pending_hardware_setup: bool,
     pub talk_translate_open: bool,
     pub(crate) talk_translate_generation: u64,
     pub mini_mode: bool,
@@ -701,6 +708,7 @@ pub struct AppStore {
     pub locale: Locale,
     pub visualizer_mode: VisualizerMode,
     saving_stage: Option<rytm_core::StagePreferences>,
+    saving_cinema: Option<rytm_core::CinemaPreferences>,
     pub playback: PlaybackSnapshot,
     pub config: AppConfig,
     pub account: AccountStatus,
@@ -717,6 +725,21 @@ pub struct AppStore {
     pub lyrics_font_scale: f32,
     pub lyrics_display_mode: LyricsDisplayMode,
     pub focus_lyrics_display_mode: LyricsDisplayMode,
+    /// Track id, focus scope (`focus_mode || fullscreen`), and hand-picked display mode.
+    pub manual_lyrics_mode_override: Option<(String, bool, LyricsDisplayMode)>,
+    /// Only ever the current track's chart. `Ready` without a chart means none is stored.
+    pub chord_chart: Option<ChordChartUpdate>,
+    pub chord_chart_loading_for: Option<String>,
+    chord_chart_transcribe_for: Option<String>,
+    chord_chart_generation: u64,
+    pub sheetsage_status: Option<SheetSageStatus>,
+    pub(crate) sheetsage_probed: bool,
+    pub hardware_diagnosis: Option<HardwareDiagnosis>,
+    pub hardware_diagnosis_loading: bool,
+    pub hardware_diagnosis_error: Option<String>,
+    /// Counts loaded diagnoses. The setup form seeds once for each opening, not for each diagnosis.
+    pub hardware_diagnosis_revision: u64,
+    hardware_diagnosis_generation: u64,
     pub stage_queue_open: bool,
     pub spectrum_peaks: [f32; 64],
     pub spectrum_smooth: [f32; 64],
@@ -776,6 +799,7 @@ pub struct AppStore {
     pub cinema_audio_only: bool,
     pub(crate) cinema_caption_generation: u64,
     pub cinema_caption_lang: Option<String>,
+    pub cinema_prefs: rytm_core::CinemaPreferences,
     pub cinema_caption_vtt: Option<String>,
     pub cinema_quality: String,
     pub cinema_search_query: String,
@@ -812,6 +836,7 @@ pub struct AppStore {
     pub yt_home_loading: bool,
     pub yt_watch_loading: bool,
     pub lyrics_loading_for: Option<String>,
+    pub lyrics_generation: u64,
     pub last_watch_video_id: Option<String>,
     pub palette_query: String,
     pub(crate) palette_search: PaletteSearch,
@@ -846,6 +871,10 @@ impl AppStore {
             settings_open: false,
             shortcuts_open: false,
             queue_open: false,
+            hardware_setup_open: false,
+            hardware_setup_session: 0,
+            hardware_setup_applying: false,
+            pending_hardware_setup: false,
             talk_translate_open: false,
             talk_translate_generation: 0,
             mini_mode: cfg.initial_mini,
@@ -854,6 +883,7 @@ impl AppStore {
             locale: Locale::resolve(&config.locale),
             visualizer_mode: config.stage.visualizer,
             saving_stage: None,
+            saving_cinema: None,
             playback: PlaybackSnapshot {
                 axis: cfg.initial_axis,
                 ..Default::default()
@@ -880,6 +910,18 @@ impl AppStore {
             lyrics_font_scale: config.stage.font_scale,
             lyrics_display_mode: config.stage.lyrics,
             focus_lyrics_display_mode: config.stage.focus_lyrics,
+            manual_lyrics_mode_override: None,
+            chord_chart: None,
+            chord_chart_loading_for: None,
+            chord_chart_transcribe_for: None,
+            chord_chart_generation: 0,
+            sheetsage_status: None,
+            sheetsage_probed: false,
+            hardware_diagnosis: None,
+            hardware_diagnosis_loading: false,
+            hardware_diagnosis_error: None,
+            hardware_diagnosis_revision: 0,
+            hardware_diagnosis_generation: 0,
             stage_queue_open: true,
             spectrum_peaks: [0.0; 64],
             spectrum_smooth: [0.0; 64],
@@ -939,6 +981,7 @@ impl AppStore {
             cinema_audio_only: false,
             cinema_caption_generation: 0,
             cinema_caption_lang: None,
+            cinema_prefs: config.cinema,
             cinema_caption_vtt: None,
             cinema_quality: config.video_preferred_quality.clone(),
             cinema_search_query: String::new(),
@@ -975,6 +1018,7 @@ impl AppStore {
             yt_home_loading: false,
             yt_watch_loading: false,
             lyrics_loading_for: None,
+            lyrics_generation: 0,
             last_watch_video_id: None,
             palette_query: String::new(),
             palette_search: PaletteSearch::default(),
@@ -1054,7 +1098,9 @@ impl AppStore {
     }
 
     pub(crate) fn loading_indicator_visible(&self) -> bool {
-        if matches!(self.playback.status, PlaybackStatus::Loading) {
+        if matches!(self.playback.status, PlaybackStatus::Loading)
+            || (self.hardware_setup_open && self.hardware_diagnosis_loading)
+        {
             return true;
         }
         if self.mini_mode {
@@ -1541,6 +1587,9 @@ impl AppStore {
         if self.saving_stage.is_none() {
             self.restore_stage();
         }
+        if self.saving_cinema.is_none() {
+            self.cinema_prefs = self.config.cinema;
+        }
     }
 
     pub(crate) fn apply_auth_change(&mut self, account: AccountStatus) {
@@ -1595,7 +1644,15 @@ impl AppStore {
             self.cinema_caption_generation = self.cinema_caption_generation.wrapping_add(1);
             self.last_watch_video_id = None;
             self.lyrics = None;
+            self.lyrics_generation = self.lyrics_generation.wrapping_add(1);
+            self.lyrics_loading_for = None;
             self.lyrics_offset.reset_for_track();
+            if track_changed {
+                self.manual_lyrics_mode_override = None;
+                self.chord_chart = None;
+                self.chord_chart_loading_for = None;
+                self.chord_chart_transcribe_for = None;
+            }
             if video_changed
                 && snapshot.axis == AppAxis::YouTube
                 && snapshot.current_video.is_some()
@@ -1710,6 +1767,28 @@ impl AppStore {
         }
     }
 
+    /// The Cinema preferences to save, when they differ from the saved ones and no save is out.
+    pub(crate) fn begin_cinema_write(&mut self) -> Option<rytm_core::CinemaPreferences> {
+        let desired = self.cinema_prefs;
+        if self.saving_cinema.is_some() || desired == self.config.cinema {
+            return None;
+        }
+        self.saving_cinema = Some(desired);
+        Some(desired)
+    }
+
+    /// `saved` is what the backend stored, or `None` when the save failed. A choice made while
+    /// the save was out is kept for the next save.
+    pub(crate) fn finish_cinema_write(&mut self, saved: Option<rytm_core::CinemaPreferences>) {
+        let submitted = self.saving_cinema.take();
+        if let Some(saved) = saved {
+            self.config.cinema = saved;
+        }
+        if submitted == Some(self.cinema_prefs) {
+            self.cinema_prefs = self.config.cinema;
+        }
+    }
+
     pub fn active_lyrics_display_mode(&self) -> LyricsDisplayMode {
         if self.focus_mode || self.fullscreen {
             self.focus_lyrics_display_mode
@@ -1724,6 +1803,170 @@ impl AppStore {
         } else {
             self.lyrics_display_mode = mode;
         }
+    }
+
+    pub fn effective_lyrics_display_mode(
+        &self,
+        has_timed_lyrics: bool,
+        lyrics_missing_or_inst: bool,
+    ) -> LyricsDisplayMode {
+        let kinetic_or_calm = |mode| match mode {
+            LyricsDisplayMode::Kinetic if !has_timed_lyrics => LyricsDisplayMode::Calm,
+            mode => mode,
+        };
+        let in_focus = self.focus_mode || self.fullscreen;
+        if let Some((id, override_focus, mode)) = &self.manual_lyrics_mode_override
+            && *override_focus == in_focus
+            && self
+                .playback
+                .current_track
+                .as_ref()
+                .is_some_and(|track| &track.id == id)
+        {
+            return kinetic_or_calm(*mode);
+        }
+        let chart_stands_in = (self.config.sheetsage.enabled
+            && self.config.sheetsage.auto_switch_no_lyrics)
+            || self
+                .chord_chart
+                .as_ref()
+                .is_some_and(|update| update.chart.is_some());
+        if lyrics_missing_or_inst && chart_stands_in {
+            return LyricsDisplayMode::ChordChart;
+        }
+        kinetic_or_calm(self.active_lyrics_display_mode())
+    }
+
+    /// Whether to ask the backend for the current track's chart. An answer of "none stored" is
+    /// asked about once more when a transcription becomes wanted.
+    pub(crate) fn chord_chart_request_needed(&self, track_id: &str, transcribe: bool) -> bool {
+        if self.chord_chart_loading_for.as_deref() == Some(track_id) {
+            return false;
+        }
+        match self
+            .chord_chart
+            .as_ref()
+            .filter(|update| update.track_id == track_id)
+        {
+            None => true,
+            Some(update) => {
+                transcribe
+                    && update.stage == ChordChartJobStage::Ready
+                    && update.chart.is_none()
+                    && self.chord_chart_transcribe_for.as_deref() != Some(track_id)
+            }
+        }
+    }
+
+    pub(crate) fn begin_chord_chart_request(&mut self, track_id: &str, transcribe: bool) -> u64 {
+        self.chord_chart_generation = self.chord_chart_generation.wrapping_add(1);
+        self.chord_chart_loading_for = Some(track_id.to_owned());
+        if transcribe && self.config.sheetsage.enabled {
+            self.chord_chart_transcribe_for = Some(track_id.to_owned());
+        }
+        self.chord_chart_generation
+    }
+
+    /// Stores the answer to `begin_chord_chart_request`. An answer that a newer request or a
+    /// `ChordChartUpdated` event has overtaken is kept only when it carries a finished chart,
+    /// and no answer replaces a finished chart with less.
+    pub(crate) fn finish_chord_chart_request(
+        &mut self,
+        track_id: &str,
+        generation: u64,
+        answer: Result<Option<ChordChartUpdate>, String>,
+    ) {
+        let latest = generation == self.chord_chart_generation;
+        if latest {
+            self.chord_chart_loading_for = None;
+        }
+        if self
+            .playback
+            .current_track
+            .as_ref()
+            .is_none_or(|track| track.id != track_id)
+        {
+            return;
+        }
+        let stored = self
+            .chord_chart
+            .as_ref()
+            .filter(|update| update.track_id == track_id);
+        let has_chart = stored.is_some_and(|update| update.chart.is_some());
+        let without_chart = |stage, message| ChordChartUpdate {
+            track_id: track_id.to_owned(),
+            stage,
+            message,
+            chart: None,
+        };
+        let next = match answer {
+            Ok(Some(update)) if update.track_id == track_id => {
+                if update.chart.is_none() && (!latest || has_chart) {
+                    return;
+                }
+                update
+            }
+            Ok(_) if latest && stored.is_none() => without_chart(ChordChartJobStage::Ready, None),
+            Err(error) if latest && !has_chart => {
+                without_chart(ChordChartJobStage::Failed, Some(error))
+            }
+            _ => return,
+        };
+        self.chord_chart = Some(next);
+    }
+
+    pub(crate) fn begin_hardware_diagnosis(&mut self) -> u64 {
+        self.hardware_diagnosis_generation = self.hardware_diagnosis_generation.wrapping_add(1);
+        self.hardware_diagnosis_loading = true;
+        self.hardware_diagnosis_error = None;
+        self.hardware_diagnosis_generation
+    }
+
+    /// Stores the answer to `begin_hardware_diagnosis`. A newer request overtakes an older
+    /// answer, which is dropped. A failure keeps the last good diagnosis on screen.
+    pub(crate) fn finish_hardware_diagnosis(
+        &mut self,
+        generation: u64,
+        answer: Result<HardwareDiagnosis, String>,
+    ) -> bool {
+        if generation != self.hardware_diagnosis_generation {
+            return false;
+        }
+        self.hardware_diagnosis_loading = false;
+        match answer {
+            Ok(diagnosis) => {
+                self.hardware_diagnosis = Some(diagnosis);
+                self.hardware_diagnosis_error = None;
+                self.hardware_diagnosis_revision = self.hardware_diagnosis_revision.wrapping_add(1);
+            }
+            Err(error) => self.hardware_diagnosis_error = Some(error),
+        }
+        true
+    }
+
+    /// Starts an Apply and names the opening of the form it belongs to. It is `None` while
+    /// another Apply is still running.
+    pub(crate) fn begin_hardware_setup_apply(&mut self) -> Option<u64> {
+        if self.hardware_setup_applying {
+            return None;
+        }
+        self.hardware_setup_applying = true;
+        Some(self.hardware_setup_session)
+    }
+
+    /// Ends an Apply. It returns whether the form is still the opening the Apply began in, so
+    /// an earlier Apply never closes a form that was opened again.
+    pub(crate) fn finish_hardware_setup_apply(&mut self, session: u64) -> bool {
+        self.hardware_setup_applying = false;
+        self.hardware_setup_session == session
+    }
+
+    /// Whether the first-run setup opens now. The mini player holds it back until the window
+    /// grows, and a finished setup drops the wait.
+    pub(crate) fn first_run_hardware_setup_due(&mut self) -> bool {
+        let first_run = !self.config.hardware_setup_completed;
+        self.pending_hardware_setup = first_run && self.mini_mode;
+        first_run && !self.mini_mode
     }
 
     pub fn toast(&mut self, level: impl Into<String>, message: impl Into<String>) {
@@ -1887,11 +2130,25 @@ impl AppStore {
                     .as_ref()
                     .is_some_and(|t| t.id == bundle.track_id)
                 {
+                    self.lyrics_generation = self.lyrics_generation.wrapping_add(1);
+                    self.lyrics_loading_for = None;
                     self.lyrics = Some(bundle);
                 }
             }
             WsEvent::WaveformUpdated(update) => {
                 self.apply_waveform_update(update);
+            }
+            WsEvent::ChordChartUpdated(update) => {
+                if self
+                    .playback
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|track| track.id == update.track_id)
+                {
+                    self.chord_chart_generation = self.chord_chart_generation.wrapping_add(1);
+                    self.chord_chart_loading_for = None;
+                    self.chord_chart = Some(update);
+                }
             }
             WsEvent::UiCommand { request_id, action } => return Some((request_id, action)),
             WsEvent::AiStep(step) => {
@@ -2015,7 +2272,7 @@ impl PlaybackCommand {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{AiUiMessage, AppStore, MusicView, YtSearchStatus, YtView};
     use crate::GpuiDesktopConfig;
     use rytm_core::{AppAxis, AppConfig, PlaybackSnapshot, PlaybackStatus, WsEvent};
@@ -2180,7 +2437,7 @@ mod tests {
         assert_eq!(store.playback.current_track.as_ref(), Some(&t));
     }
 
-    fn test_store() -> (tokio::runtime::Runtime, AppStore) {
+    pub(crate) fn test_store() -> (tokio::runtime::Runtime, AppStore) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let backend = std::sync::Arc::new(rytm_server::MockBackend::new(std::env::temp_dir()));
         let state = std::sync::Arc::new(rytm_server::ServerState::new(backend, "tok"));
@@ -2200,6 +2457,124 @@ mod tests {
         };
         let store = AppStore::new(&cfg);
         (rt, store)
+    }
+
+    pub(crate) fn sample_diagnosis(
+        os: &str,
+        arch: &str,
+        gpus: Vec<rytm_core::DetectedGpu>,
+        devices: Vec<rytm_core::AudioDeviceInfo>,
+    ) -> rytm_core::HardwareDiagnosis {
+        rytm_core::build_hardware_diagnosis(
+            os.into(),
+            arch.into(),
+            None,
+            16,
+            32_768,
+            Some(204_800),
+            gpus,
+            devices,
+            None,
+            rytm_core::SheetSageStatus {
+                installed: false,
+                running: false,
+                busy: false,
+                managed_by_app: false,
+                endpoint: rytm_core::DEFAULT_SHEETSAGE_ENDPOINT.into(),
+                device: None,
+                model_name: None,
+                engine_label: String::new(),
+                license: String::new(),
+                install_hint: String::new(),
+                error: None,
+            },
+        )
+    }
+
+    #[test]
+    fn hardware_diagnosis_drops_stale_replies_and_keeps_the_last_good_one_on_failure() {
+        let (_rt, mut store) = test_store();
+        let first = store.begin_hardware_diagnosis();
+        let second = store.begin_hardware_diagnosis();
+        let linux = sample_diagnosis("linux", "x86_64", Vec::new(), Vec::new());
+        assert!(!store.finish_hardware_diagnosis(first, Ok(linux)));
+        assert!(store.hardware_diagnosis_loading && store.hardware_diagnosis.is_none());
+        assert_eq!(store.hardware_diagnosis_revision, 0);
+
+        let windows = sample_diagnosis("windows", "x86_64", Vec::new(), Vec::new());
+        assert!(store.finish_hardware_diagnosis(second, Ok(windows)));
+        assert!(!store.hardware_diagnosis_loading);
+        assert_eq!(store.hardware_diagnosis_revision, 1);
+        assert_eq!(
+            store.hardware_diagnosis.as_ref().map(|d| d.os.as_str()),
+            Some("windows")
+        );
+
+        let retry = store.begin_hardware_diagnosis();
+        assert_eq!(store.hardware_diagnosis_error, None);
+        assert!(store.finish_hardware_diagnosis(retry, Err("probe failed".into())));
+        assert_eq!(
+            store.hardware_diagnosis_error.as_deref(),
+            Some("probe failed")
+        );
+        assert!(store.hardware_diagnosis.is_some());
+        assert_eq!(store.hardware_diagnosis_revision, 1);
+
+        let again = store.begin_hardware_diagnosis();
+        let mac = sample_diagnosis("macos", "aarch64", Vec::new(), Vec::new());
+        assert!(store.finish_hardware_diagnosis(again, Ok(mac)));
+        assert_eq!(store.hardware_diagnosis_error, None);
+        assert_eq!(store.hardware_diagnosis_revision, 2);
+    }
+
+    #[test]
+    fn one_apply_runs_at_a_time_and_a_late_one_never_closes_a_reopened_setup() {
+        let (_rt, mut store) = test_store();
+        store.hardware_setup_session = 1;
+        let first = store.begin_hardware_setup_apply();
+        assert_eq!(first, Some(1));
+        assert!(store.hardware_setup_applying);
+        assert_eq!(store.begin_hardware_setup_apply(), None);
+
+        store.hardware_setup_session = 2;
+        assert!(!store.finish_hardware_setup_apply(1));
+        assert!(!store.hardware_setup_applying);
+
+        assert_eq!(store.begin_hardware_setup_apply(), Some(2));
+        assert!(store.finish_hardware_setup_apply(2));
+        assert!(!store.hardware_setup_applying);
+    }
+
+    #[test]
+    fn the_first_run_setup_waits_for_the_full_window_and_a_finished_setup_never_waits() {
+        let (_rt, mut store) = test_store();
+        assert!(!store.config.hardware_setup_completed);
+        store.mini_mode = true;
+        assert!(!store.first_run_hardware_setup_due());
+        assert!(store.pending_hardware_setup);
+
+        store.mini_mode = false;
+        assert!(store.first_run_hardware_setup_due());
+        assert!(!store.pending_hardware_setup);
+
+        store.mini_mode = true;
+        store.first_run_hardware_setup_due();
+        store.config.hardware_setup_completed = true;
+        assert!(!store.first_run_hardware_setup_due());
+        assert!(!store.pending_hardware_setup);
+        store.mini_mode = false;
+        assert!(!store.first_run_hardware_setup_due());
+    }
+
+    #[test]
+    fn the_loading_animation_runs_while_the_open_setup_probes_the_pc() {
+        let (_rt, mut store) = test_store();
+        store.begin_hardware_diagnosis();
+        assert!(!store.loading_indicator_visible());
+        store.hardware_setup_open = true;
+        assert!(store.loading_indicator_visible());
+        store.hardware_diagnosis_loading = false;
+        assert!(!store.loading_indicator_visible());
     }
 
     #[test]
@@ -2694,6 +3069,56 @@ mod tests {
     }
 
     #[test]
+    fn cinema_preferences_default_on_coalesce_and_come_back_after_a_restart() {
+        use rytm_core::CinemaPreferences;
+
+        let (_rt, mut store) = test_store();
+        assert_eq!(
+            store.cinema_prefs,
+            CinemaPreferences {
+                autoplay: true,
+                caption_size_percent: 100,
+                ambient_mode: true,
+            }
+        );
+        assert!(store.begin_cinema_write().is_none());
+
+        store.cinema_prefs.autoplay = false;
+        let first = store.begin_cinema_write().unwrap();
+        assert!(!first.autoplay);
+        store.cinema_prefs.caption_size_percent = 200;
+        store.cinema_prefs.ambient_mode = false;
+        assert!(store.begin_cinema_write().is_none());
+        let mut unrelated = store.config.clone();
+        unrelated.theme = "crimson-studio".into();
+        store.set_config(unrelated);
+        assert_eq!(store.cinema_prefs.caption_size_percent, 200);
+
+        store.finish_cinema_write(Some(first));
+        let last = store.begin_cinema_write().unwrap();
+        assert_eq!(
+            last,
+            CinemaPreferences {
+                autoplay: false,
+                caption_size_percent: 200,
+                ambient_mode: false,
+            }
+        );
+        store.finish_cinema_write(Some(last));
+        assert!(store.begin_cinema_write().is_none());
+        assert_eq!(store.config.theme, "crimson-studio");
+
+        let (_rt2, mut restarted) = test_store();
+        restarted.set_config(store.config.clone());
+        assert_eq!(restarted.cinema_prefs, last);
+        restarted.cinema_prefs.autoplay = true;
+        assert!(restarted.begin_cinema_write().is_some());
+        restarted.finish_cinema_write(None);
+        assert_eq!(restarted.cinema_prefs, last);
+        assert!(restarted.begin_cinema_write().is_none());
+    }
+
+    #[test]
     fn lyrics_display_mode_defaults_calm_normally_and_kinetic_in_focus() {
         use super::LyricsDisplayMode;
         let (_rt, mut store) = test_store();
@@ -2718,6 +3143,205 @@ mod tests {
 
         store.fullscreen = true;
         assert_eq!(store.active_lyrics_display_mode(), LyricsDisplayMode::Calm);
+    }
+
+    pub(crate) fn play(store: &mut AppStore, id: &str) {
+        store.set_playback(rytm_core::PlaybackSnapshot {
+            current_track: Some(mk_test_track(id, 180_000)),
+            ..Default::default()
+        });
+    }
+
+    fn chart_update(
+        track_id: &str,
+        stage: rytm_core::ChordChartJobStage,
+        chart: Option<rytm_core::TrackChordChart>,
+    ) -> rytm_core::ChordChartUpdate {
+        rytm_core::ChordChartUpdate {
+            track_id: track_id.into(),
+            stage,
+            message: None,
+            chart,
+        }
+    }
+
+    #[test]
+    fn effective_mode_prefers_the_hand_pick_then_the_chart_for_tracks_without_lyrics() {
+        use super::LyricsDisplayMode::{Calm, ChordChart, Kinetic};
+        let (_rt, mut store) = test_store();
+        play(&mut store, "a");
+
+        assert_eq!(store.effective_lyrics_display_mode(true, false), Calm);
+        store.set_active_lyrics_display_mode(Kinetic);
+        assert_eq!(store.effective_lyrics_display_mode(true, false), Kinetic);
+        assert_eq!(store.effective_lyrics_display_mode(false, false), Calm);
+        assert_eq!(
+            store.effective_lyrics_display_mode(false, true),
+            Calm,
+            "SheetSage2 is off and nothing is cached"
+        );
+
+        store.config.sheetsage.enabled = true;
+        assert_eq!(store.effective_lyrics_display_mode(false, true), ChordChart);
+        assert_eq!(store.effective_lyrics_display_mode(true, false), Kinetic);
+        store.config.sheetsage.auto_switch_no_lyrics = false;
+        assert_eq!(store.effective_lyrics_display_mode(false, true), Calm);
+
+        store.config.sheetsage.enabled = false;
+        store.chord_chart = Some(chart_update(
+            "a",
+            rytm_core::ChordChartJobStage::Ready,
+            Some(rytm_core::TrackChordChart::default()),
+        ));
+        assert_eq!(store.effective_lyrics_display_mode(false, true), ChordChart);
+        assert_eq!(store.effective_lyrics_display_mode(true, false), Kinetic);
+
+        store.manual_lyrics_mode_override = Some(("a".into(), false, Calm));
+        assert_eq!(store.effective_lyrics_display_mode(false, true), Calm);
+        store.focus_mode = true;
+        store.focus_lyrics_display_mode = Kinetic;
+        assert_eq!(
+            store.effective_lyrics_display_mode(true, false),
+            Kinetic,
+            "normal Stage override must not suppress Focus default"
+        );
+        store.manual_lyrics_mode_override = Some(("a".into(), true, Calm));
+        assert_eq!(store.effective_lyrics_display_mode(true, false), Calm);
+        store.focus_mode = false;
+        store.manual_lyrics_mode_override = Some(("a".into(), false, Kinetic));
+        assert_eq!(store.effective_lyrics_display_mode(false, true), Calm);
+        assert_eq!(store.effective_lyrics_display_mode(true, false), Kinetic);
+        store.manual_lyrics_mode_override = Some(("a".into(), false, ChordChart));
+        assert_eq!(store.effective_lyrics_display_mode(true, false), ChordChart);
+
+        store.manual_lyrics_mode_override = Some(("other".into(), false, Calm));
+        store.set_active_lyrics_display_mode(ChordChart);
+        assert_eq!(store.effective_lyrics_display_mode(true, false), ChordChart);
+    }
+
+    #[test]
+    fn a_track_change_drops_the_chart_and_the_hand_picked_mode() {
+        let (_rt, mut store) = test_store();
+        play(&mut store, "a");
+        store.manual_lyrics_mode_override =
+            Some(("a".into(), false, super::LyricsDisplayMode::Calm));
+        store.apply_ws_event(rytm_core::WsEvent::ChordChartUpdated(chart_update(
+            "other",
+            rytm_core::ChordChartJobStage::Queued,
+            None,
+        )));
+        assert_eq!(store.chord_chart, None, "another track's event is ignored");
+        store.begin_chord_chart_request("a", false);
+        store.apply_ws_event(rytm_core::WsEvent::ChordChartUpdated(chart_update(
+            "a",
+            rytm_core::ChordChartJobStage::Queued,
+            None,
+        )));
+        assert!(store.chord_chart.is_some());
+
+        play(&mut store, "a");
+        assert!(store.chord_chart.is_some() && store.manual_lyrics_mode_override.is_some());
+        play(&mut store, "b");
+        assert_eq!(store.chord_chart, None);
+        assert_eq!(store.chord_chart_loading_for, None);
+        assert_eq!(store.manual_lyrics_mode_override, None);
+    }
+
+    #[test]
+    fn a_late_chart_answer_never_hides_a_newer_event_or_a_finished_chart() {
+        use rytm_core::ChordChartJobStage::{Failed, Queued, Ready, Transcribing};
+        let (_rt, mut store) = test_store();
+        play(&mut store, "a");
+        let stage = |store: &AppStore| store.chord_chart.as_ref().map(|update| update.stage);
+
+        let request = store.begin_chord_chart_request("a", true);
+        store.apply_ws_event(rytm_core::WsEvent::ChordChartUpdated(chart_update(
+            "a",
+            Transcribing,
+            None,
+        )));
+        store.finish_chord_chart_request("a", request, Ok(Some(chart_update("a", Queued, None))));
+        assert_eq!(stage(&store), Some(Transcribing));
+        store.finish_chord_chart_request("a", request, Err("late".into()));
+        assert_eq!(stage(&store), Some(Transcribing));
+
+        let chart = rytm_core::TrackChordChart::default();
+        store.finish_chord_chart_request(
+            "a",
+            request,
+            Ok(Some(chart_update("a", Ready, Some(chart.clone())))),
+        );
+        assert_eq!(stage(&store), Some(Ready));
+
+        let retry = store.begin_chord_chart_request("a", true);
+        store.finish_chord_chart_request("a", retry, Ok(Some(chart_update("a", Queued, None))));
+        assert_eq!(
+            store.chord_chart.as_ref().and_then(|u| u.chart.as_ref()),
+            Some(&chart)
+        );
+        assert_eq!(store.chord_chart_loading_for, None);
+
+        play(&mut store, "b");
+        let request = store.begin_chord_chart_request("b", false);
+        store.finish_chord_chart_request("b", request, Err("boom".into()));
+        assert_eq!(stage(&store), Some(Failed));
+        assert_eq!(
+            store
+                .chord_chart
+                .as_ref()
+                .and_then(|u| u.message.as_deref()),
+            Some("boom")
+        );
+        store.finish_chord_chart_request("a", request, Ok(Some(chart_update("a", Ready, None))));
+        assert_eq!(
+            stage(&store),
+            Some(Failed),
+            "answers for another track are dropped"
+        );
+    }
+
+    #[test]
+    fn an_empty_chart_answer_is_asked_about_again_only_once_a_transcription_is_wanted() {
+        let (_rt, mut store) = test_store();
+        play(&mut store, "a");
+        assert!(store.chord_chart_request_needed("a", false));
+        let request = store.begin_chord_chart_request("a", false);
+        assert!(!store.chord_chart_request_needed("a", false), "in flight");
+        store.finish_chord_chart_request("a", request, Ok(None));
+        assert_eq!(
+            store
+                .chord_chart
+                .as_ref()
+                .map(|u| (u.stage, u.chart.is_none())),
+            Some((rytm_core::ChordChartJobStage::Ready, true))
+        );
+        assert!(!store.chord_chart_request_needed("a", false));
+        assert!(store.chord_chart_request_needed("a", true));
+
+        let request = store.begin_chord_chart_request("a", true);
+        store.finish_chord_chart_request("a", request, Ok(None));
+        assert!(
+            store.chord_chart_request_needed("a", true),
+            "a request made while SheetSage2 was off does not count as asked"
+        );
+        store.config.sheetsage.enabled = true;
+        let request = store.begin_chord_chart_request("a", true);
+        store.finish_chord_chart_request("a", request, Ok(None));
+        assert!(
+            !store.chord_chart_request_needed("a", true),
+            "no retry loop"
+        );
+
+        store.chord_chart = Some(chart_update(
+            "a",
+            rytm_core::ChordChartJobStage::Failed,
+            None,
+        ));
+        play(&mut store, "a");
+        assert!(
+            !store.chord_chart_request_needed("a", true),
+            "failures wait for Retry"
+        );
     }
 
     fn mk_test_track(id: &str, duration_ms: u64) -> rytm_core::Track {

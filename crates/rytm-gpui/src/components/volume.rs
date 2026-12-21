@@ -118,6 +118,14 @@ impl Shown {
     pub(crate) fn silent(self) -> bool {
         self.muted || self.level == Percent::MIN
     }
+
+    pub(crate) fn percent(self) -> u8 {
+        self.level.0
+    }
+
+    pub(crate) fn is_muted(self) -> bool {
+        self.muted
+    }
 }
 
 pub(crate) fn icon_for(shown: Shown) -> IconName {
@@ -229,8 +237,49 @@ impl Relay {
     }
 }
 
-/// Turns scroll events into whole 1% steps. A wheel notch is one step however many lines the
-/// system setting makes of it. Anything finer adds up until it is a whole notch.
+/// How far one wheel notch moves the level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WheelStep {
+    /// 1%, for the Music dock and the mini player.
+    Fine,
+    /// 10%, as on the YouTube volume control.
+    Coarse,
+}
+
+impl WheelStep {
+    fn percent(self) -> i32 {
+        match self {
+            Self::Fine => 1,
+            Self::Coarse => 10,
+        }
+    }
+
+    /// YouTube's control keeps moving the stored level while muted. The Music rail stands still,
+    /// so scrolling past it cannot change what the next unmute brings back.
+    fn moves_while_muted(self) -> bool {
+        self == Self::Coarse
+    }
+}
+
+/// How large the rail is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RailSize {
+    Regular,
+    /// One and a half times, beside the large controls of a fullscreen video.
+    Big,
+}
+
+impl RailSize {
+    fn scale(self) -> f32 {
+        match self {
+            Self::Regular => 1.0,
+            Self::Big => 1.5,
+        }
+    }
+}
+
+/// Turns scroll events into whole 1% steps. A wheel notch is `step` however many lines the
+/// system setting makes of it. Anything finer adds up until it is a whole percent.
 #[derive(Default)]
 struct Wheel {
     carry: f32,
@@ -239,14 +288,21 @@ struct Wheel {
 
 impl Wheel {
     /// Whole steps this event completes, positive for up.
-    fn feed(&mut self, event: &ScrollEvent, lines_per_notch: f32, now: Instant) -> i32 {
+    fn feed(
+        &mut self,
+        event: &ScrollEvent,
+        lines_per_notch: f32,
+        step: WheelStep,
+        now: Instant,
+    ) -> i32 {
         if event.source != ScrollSource::Pointer {
             return 0;
         }
+        let per_notch = step.percent();
         let notches = match event.delta {
             ScrollDelta::Lines(lines) => lines.y / lines_per_notch,
             ScrollDelta::Pixels(distance) => f32::from(distance.y) / PIXELS_PER_NOTCH,
-        };
+        } * per_notch as f32;
         let paused = self
             .last
             .is_some_and(|last| now.saturating_duration_since(last) > WHEEL_IDLE);
@@ -263,7 +319,9 @@ impl Wheel {
         if matches!(event.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled) {
             self.carry = 0.0;
         }
-        (whole as i32).clamp(-MAX_STEPS_PER_EVENT, MAX_STEPS_PER_EVENT)
+        // One coarse notch is more steps than the cap and still has to go through whole.
+        let most = MAX_STEPS_PER_EVENT.max(per_notch);
+        (whole as i32).clamp(-most, most)
     }
 }
 
@@ -299,10 +357,9 @@ fn lines_per_notch() -> f32 {
     1.0
 }
 
-/// The wheel moves the level and nothing else. A muted rail ignores it, so scrolling past the
-/// rail can neither unmute nor change what the next unmute brings back.
-fn wheel_intent(shown: Shown, steps: i32) -> Option<Intent> {
-    if shown.muted {
+/// The wheel moves the level and never lifts a mute.
+fn wheel_intent(shown: Shown, steps: i32, wheel: WheelStep) -> Option<Intent> {
+    if shown.muted && !wheel.moves_while_muted() {
         return None;
     }
     let level = shown.level.stepped(steps);
@@ -310,6 +367,25 @@ fn wheel_intent(shown: Shown, steps: i32) -> Option<Intent> {
         level,
         unmute: false,
     })
+}
+
+/// Moves the level by `steps` percent from a key. It leaves the mute alone and also works
+/// while muted, so the next unmute comes back at the new level. Returns what the rail shows
+/// afterwards.
+pub(crate) fn nudge(app: &mut UltraFastApp, steps: i32, cx: &mut Context<UltraFastApp>) -> Shown {
+    let shown = shown_for(cx, &app.store.playback);
+    let level = shown.level.stepped(steps);
+    if level != shown.level {
+        send(
+            app,
+            Intent {
+                level,
+                unmute: false,
+            },
+            cx,
+        );
+    }
+    Shown { level, ..shown }
 }
 
 fn drag_intent(shown: Shown, level: Percent) -> Option<Intent> {
@@ -444,43 +520,49 @@ fn land(
     cx.notify();
 }
 
-struct Colors {
+/// The colours of the rail and how many times its regular size it is drawn.
+struct Look {
     track: Rgba,
     accent: Rgba,
     fg: Rgba,
     muted: Rgba,
     danger: Rgba,
+    scale: f32,
 }
 
 pub(crate) fn render_volume_canvas(
     app: &UltraFastApp,
     palette: &RytmThemePalette,
+    wheel: WheelStep,
+    rail_size: RailSize,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement {
     let shown = shown_for(cx, &app.store.playback);
     let held = is_held(cx);
-    let colors = Colors {
+    let scale = rail_size.scale();
+    let look = Look {
         track: rgb(palette.border),
         accent: rgb(palette.accent),
         fg: rgb(palette.foreground),
         muted: rgb(palette.muted_text),
         danger: rgb(palette.danger),
+        scale,
     };
     let entity = cx.entity().downgrade();
 
     canvas(
         move |bounds, window, _cx| {
-            let rail = Bounds::new(bounds.origin, size(px(RAIL_W), bounds.size.height));
+            let rail = Bounds::new(bounds.origin, size(px(RAIL_W * scale), bounds.size.height));
             window.insert_hitbox(rail, HitboxBehavior::Normal)
         },
         move |bounds, hitbox, window, cx| {
-            paint(bounds, &hitbox, shown, held, &colors, window, cx);
+            paint(bounds, &hitbox, shown, held, &look, window, cx);
             window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
-            listen(window, bounds.origin.x, hitbox, entity);
+            listen(window, (bounds.origin.x, scale), hitbox, wheel, entity);
         },
     )
-    .w(px(CANVAS_WIDTH))
-    .h(px(RAIL_H))
+    .w(px(CANVAS_WIDTH * scale))
+    .h(px(RAIL_H * scale))
     .flex_none()
 }
 
@@ -489,54 +571,51 @@ fn paint(
     hitbox: &Hitbox,
     shown: Shown,
     held: bool,
-    colors: &Colors,
+    look: &Look,
     window: &mut Window,
     cx: &mut App,
 ) {
     // A held rail stays lit when the drag strays off it, so the knob and the readout stay put.
     let hot = held || hitbox.is_hovered(window);
+    let scaled = |length: f32| px(length * look.scale);
     let left = bounds.origin.x;
     let mid = bounds.origin.y + bounds.size.height * 0.5;
-    let level_color = if shown.muted {
-        colors.muted
-    } else {
-        colors.accent
-    };
+    let level_color = if shown.muted { look.muted } else { look.accent };
 
     let track = Bounds::new(
-        point(left, mid - px(TRACK_H * 0.5)),
-        size(px(RAIL_W), px(TRACK_H)),
+        point(left, mid - scaled(TRACK_H * 0.5)),
+        size(scaled(RAIL_W), scaled(TRACK_H)),
     );
-    window.paint_quad(rounded_quad(track, px(TRACK_H * 0.5), colors.track));
-    let knob_x = left + px(knob_offset(shown.level));
+    window.paint_quad(rounded_quad(track, scaled(TRACK_H * 0.5), look.track));
+    let knob_x = left + scaled(knob_offset(shown.level));
     if shown.level > Percent::MIN {
-        let filled = Bounds::new(track.origin, size(knob_x - left, px(TRACK_H)));
-        window.paint_quad(rounded_quad(filled, px(TRACK_H * 0.5), level_color));
+        let filled = Bounds::new(track.origin, size(knob_x - left, scaled(TRACK_H)));
+        window.paint_quad(rounded_quad(filled, scaled(TRACK_H * 0.5), level_color));
     }
     let d = if hot { KNOB_HOT } else { KNOB_REST };
     let knob = Bounds::new(
-        point(knob_x - px(d * 0.5), mid - px(d * 0.5)),
-        size(px(d), px(d)),
+        point(knob_x - scaled(d * 0.5), mid - scaled(d * 0.5)),
+        size(scaled(d), scaled(d)),
     );
     window.paint_quad(rounded_quad(
         knob,
-        px(d * 0.5),
-        if hot { colors.fg } else { level_color },
+        scaled(d * 0.5),
+        if hot { look.fg } else { level_color },
     ));
 
     if hot {
         let color = if shown.muted {
-            colors.danger
+            look.danger
         } else if held {
-            colors.accent
+            look.accent
         } else {
-            colors.fg
+            look.fg
         };
         let origin = point(
-            left + px(RAIL_W + LABEL_GAP),
-            bounds.origin.y + (bounds.size.height - px(LABEL_LINE)) * 0.5,
+            left + scaled(RAIL_W + LABEL_GAP),
+            bounds.origin.y + (bounds.size.height - scaled(LABEL_LINE)) * 0.5,
         );
-        paint_label(shown, color, origin, window, cx);
+        paint_label(shown, color, origin, look.scale, window, cx);
     }
 }
 
@@ -544,6 +623,7 @@ fn paint_label(
     shown: Shown,
     color: Rgba,
     origin: gpui::Point<Pixels>,
+    scale: f32,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -562,13 +642,29 @@ fn paint_label(
     };
     let line = window
         .text_system()
-        .shape_line(text, px(LABEL_SIZE), &[run], None);
-    let _ = line.paint(origin, px(LABEL_LINE), TextAlign::Left, None, window, cx);
+        .shape_line(text, px(LABEL_SIZE * scale), &[run], None);
+    let _ = line.paint(
+        origin,
+        px(LABEL_LINE * scale),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
 }
 
 /// Pointer handling for one painted frame. A drag belongs to the rail only if the press began on
-/// it, so a seek dragged across the rail leaves the volume alone.
-fn listen(window: &mut Window, left: Pixels, hitbox: Hitbox, entity: WeakEntity<UltraFastApp>) {
+/// it, so a seek dragged across the rail leaves the volume alone. `rail` is the left edge of the
+/// rail and the scale it is drawn at.
+fn listen(
+    window: &mut Window,
+    rail: (Pixels, f32),
+    hitbox: Hitbox,
+    wheel: WheelStep,
+    entity: WeakEntity<UltraFastApp>,
+) {
+    let (left, scale) = rail;
+    let level_at = move |x: Pixels| percent_at(f32::from(x - left) / scale);
     window.on_mouse_event({
         let (hitbox, entity) = (hitbox.clone(), entity.clone());
         move |event: &MouseDownEvent, phase, window, cx| {
@@ -583,7 +679,7 @@ fn listen(window: &mut Window, left: Pixels, hitbox: Hitbox, entity: WeakEntity<
                 return;
             }
             set_held(cx, true);
-            let level = percent_at((event.position.x - left).into());
+            let level = level_at(event.position.x);
             let _ = entity.update(cx, |app, cx| {
                 let press = Intent {
                     level,
@@ -610,7 +706,7 @@ fn listen(window: &mut Window, left: Pixels, hitbox: Hitbox, entity: WeakEntity<
                     let _ = entity.update(cx, |_, cx| cx.notify());
                 }
                 Sweep::Drag => {
-                    let level = percent_at((event.position.x - left).into());
+                    let level = level_at(event.position.x);
                     let _ = entity.update(cx, |app, cx| {
                         let shown = shown_for(cx, &app.store.playback);
                         if let Some(intent) = drag_intent(shown, level) {
@@ -643,6 +739,7 @@ fn listen(window: &mut Window, left: Pixels, hitbox: Hitbox, entity: WeakEntity<
         let steps = cx.default_global::<VolumeControl>().wheel.feed(
             event,
             lines_per_notch(),
+            wheel,
             Instant::now(),
         );
         if steps == 0 {
@@ -650,7 +747,7 @@ fn listen(window: &mut Window, left: Pixels, hitbox: Hitbox, entity: WeakEntity<
         }
         let _ = entity.update(cx, |app, cx| {
             let shown = shown_for(cx, &app.store.playback);
-            if let Some(intent) = wheel_intent(shown, steps) {
+            if let Some(intent) = wheel_intent(shown, steps, wheel) {
                 send(app, intent, cx);
             }
         });
@@ -665,8 +762,8 @@ mod tests {
 
     use super::{
         Dispatch, Intent, KNOB_PAD, Landed, MAX_STEPS_PER_EVENT, PIXELS_PER_NOTCH, Percent, RAIL_W,
-        Relay, STALL, Shown, Sweep, WHEEL_IDLE, Wheel, drag_intent, icon_for, knob_offset,
-        percent_at, sweep, wheel_intent,
+        Relay, STALL, Shown, Sweep, WHEEL_IDLE, Wheel, WheelStep, drag_intent, icon_for,
+        knob_offset, percent_at, sweep, wheel_intent,
     };
     use crate::icons::IconName;
 
@@ -737,9 +834,46 @@ mod tests {
     fn a_windows_notch_is_one_percent_whatever_the_line_setting() {
         for setting in [1.0, 3.0, 5.0, 10.0, u32::MAX as f32] {
             let now = Instant::now();
-            assert_eq!(Wheel::default().feed(&lines(setting), setting, now), 1);
-            assert_eq!(Wheel::default().feed(&lines(-setting), setting, now), -1);
+            assert_eq!(
+                Wheel::default().feed(&lines(setting), setting, WheelStep::Fine, now),
+                1
+            );
+            assert_eq!(
+                Wheel::default().feed(&lines(-setting), setting, WheelStep::Fine, now),
+                -1
+            );
         }
+    }
+
+    #[test]
+    fn a_coarse_notch_is_ten_percent_and_finer_scrolling_moves_in_single_percents() {
+        let now = Instant::now();
+        let coarse =
+            |event: &ScrollEvent| Wheel::default().feed(event, 3.0, WheelStep::Coarse, now);
+        assert_eq!(coarse(&lines(3.0)), 10);
+        assert_eq!(coarse(&lines(-3.0)), -10);
+        assert_eq!(coarse(&pixels(PIXELS_PER_NOTCH / 2.0)), 5);
+        assert_eq!(
+            coarse(&lines(90.0)),
+            10,
+            "one event moves one notch at most"
+        );
+
+        let mut wheel = Wheel::default();
+        let quarter = pixels(PIXELS_PER_NOTCH / 4.0);
+        let steps = [0, 8].map(|ms| {
+            wheel.feed(
+                &quarter,
+                3.0,
+                WheelStep::Coarse,
+                now + Duration::from_millis(ms),
+            )
+        });
+        assert_eq!(
+            steps,
+            [2, 3],
+            "the half percent left over is paid out with the next swipe"
+        );
     }
 
     #[test]
@@ -747,7 +881,14 @@ mod tests {
         let mut wheel = Wheel::default();
         let start = Instant::now();
         let steps: Vec<i32> = (0..8)
-            .map(|i| wheel.feed(&lines(0.75), 3.0, start + Duration::from_millis(i * 10)))
+            .map(|i| {
+                wheel.feed(
+                    &lines(0.75),
+                    3.0,
+                    WheelStep::Fine,
+                    start + Duration::from_millis(i * 10),
+                )
+            })
             .collect();
         assert_eq!(steps, [0, 0, 0, 1, 0, 0, 0, 1]);
     }
@@ -758,14 +899,25 @@ mod tests {
         let start = Instant::now();
         let mut total = 0;
         for i in 0..4 {
-            total += wheel.feed(&pixels(10.0), 3.0, start + Duration::from_millis(i * 8));
+            total += wheel.feed(
+                &pixels(10.0),
+                3.0,
+                WheelStep::Fine,
+                start + Duration::from_millis(i * 8),
+            );
         }
         assert_eq!(total, 0, "40px is less than a notch");
-        let step = wheel.feed(&pixels(10.0), 3.0, start + Duration::from_millis(40));
+        let step = wheel.feed(
+            &pixels(10.0),
+            3.0,
+            WheelStep::Fine,
+            start + Duration::from_millis(40),
+        );
         assert_eq!(step, 1);
         let up = wheel.feed(
             &pixels(PIXELS_PER_NOTCH),
             3.0,
+            WheelStep::Fine,
             start + Duration::from_millis(48),
         );
         assert_eq!(up, 1);
@@ -775,31 +927,44 @@ mod tests {
     fn reversing_or_pausing_drops_the_leftover() {
         let start = Instant::now();
         let mut wheel = Wheel::default();
-        assert_eq!(wheel.feed(&lines(2.7), 3.0, start), 0);
+        assert_eq!(wheel.feed(&lines(2.7), 3.0, WheelStep::Fine, start), 0);
         assert_eq!(
-            wheel.feed(&lines(-3.0), 3.0, start + Duration::from_millis(20)),
+            wheel.feed(
+                &lines(-3.0),
+                3.0,
+                WheelStep::Fine,
+                start + Duration::from_millis(20)
+            ),
             -1,
             "the 0.9 notch up must not eat into the notch down"
         );
 
         let mut wheel = Wheel::default();
-        assert_eq!(wheel.feed(&lines(2.7), 3.0, start), 0);
+        assert_eq!(wheel.feed(&lines(2.7), 3.0, WheelStep::Fine, start), 0);
         let later = start + WHEEL_IDLE + Duration::from_millis(1);
-        assert_eq!(wheel.feed(&lines(0.6), 3.0, later), 0);
+        assert_eq!(wheel.feed(&lines(0.6), 3.0, WheelStep::Fine, later), 0);
     }
 
     #[test]
     fn a_finished_touch_gesture_leaves_nothing_behind() {
         let start = Instant::now();
         let mut wheel = Wheel::default();
-        assert_eq!(wheel.feed(&lines(1.5), 3.0, start), 0);
+        assert_eq!(wheel.feed(&lines(1.5), 3.0, WheelStep::Fine, start), 0);
         let end = ScrollEvent {
             touch_phase: TouchPhase::Ended,
             ..lines(0.0)
         };
-        assert_eq!(wheel.feed(&end, 3.0, start + Duration::from_millis(5)), 0);
         assert_eq!(
-            wheel.feed(&lines(1.8), 3.0, start + Duration::from_millis(10)),
+            wheel.feed(&end, 3.0, WheelStep::Fine, start + Duration::from_millis(5)),
+            0
+        );
+        assert_eq!(
+            wheel.feed(
+                &lines(1.8),
+                3.0,
+                WheelStep::Fine,
+                start + Duration::from_millis(10)
+            ),
             0
         );
     }
@@ -811,23 +976,40 @@ mod tests {
             source: ScrollSource::Touch,
             ..lines(30.0)
         };
-        assert_eq!(Wheel::default().feed(&touch, 3.0, now), 0);
+        assert_eq!(Wheel::default().feed(&touch, 3.0, WheelStep::Fine, now), 0);
         let sideways = ScrollEvent {
             delta: ScrollDelta::Lines(point(30.0, 0.0)),
             ..Default::default()
         };
-        assert_eq!(Wheel::default().feed(&sideways, 3.0, now), 0);
-        assert_eq!(Wheel::default().feed(&lines(f32::NAN), 3.0, now), 0);
-        assert_eq!(Wheel::default().feed(&lines(3.0), 0.0, now), 0);
+        assert_eq!(
+            Wheel::default().feed(&sideways, 3.0, WheelStep::Fine, now),
+            0
+        );
+        assert_eq!(
+            Wheel::default().feed(&lines(f32::NAN), 3.0, WheelStep::Fine, now),
+            0
+        );
+        assert_eq!(
+            Wheel::default().feed(&lines(3.0), 0.0, WheelStep::Fine, now),
+            0
+        );
     }
 
     #[test]
     fn a_burst_in_one_event_is_capped() {
         let mut wheel = Wheel::default();
         let now = Instant::now();
-        assert_eq!(wheel.feed(&lines(90.0), 3.0, now), MAX_STEPS_PER_EVENT);
         assert_eq!(
-            wheel.feed(&lines(0.0), 3.0, now + Duration::from_millis(5)),
+            wheel.feed(&lines(90.0), 3.0, WheelStep::Fine, now),
+            MAX_STEPS_PER_EVENT
+        );
+        assert_eq!(
+            wheel.feed(
+                &lines(0.0),
+                3.0,
+                WheelStep::Fine,
+                now + Duration::from_millis(5)
+            ),
             0,
             "the excess is dropped, not paid out later"
         );
@@ -918,13 +1100,46 @@ mod tests {
 
     #[test]
     fn the_wheel_only_moves_the_level_and_stands_still_while_muted() {
-        assert_eq!(wheel_intent(shown(50, false), 1), Some(wish(51, false)));
-        assert_eq!(wheel_intent(shown(50, false), -3), Some(wish(47, false)));
-        assert_eq!(wheel_intent(shown(50, true), 1), None);
-        assert_eq!(wheel_intent(shown(50, true), -1), None);
-        assert_eq!(wheel_intent(shown(100, false), 1), None);
-        assert_eq!(wheel_intent(shown(0, false), -1), None);
-        assert_eq!(wheel_intent(shown(0, false), 1), Some(wish(1, false)));
+        let fine = |shown, steps| wheel_intent(shown, steps, WheelStep::Fine);
+        assert_eq!(fine(shown(50, false), 1), Some(wish(51, false)));
+        assert_eq!(fine(shown(50, false), -3), Some(wish(47, false)));
+        assert_eq!(fine(shown(50, true), 1), None);
+        assert_eq!(fine(shown(50, true), -1), None);
+        assert_eq!(fine(shown(100, false), 1), None);
+        assert_eq!(fine(shown(0, false), -1), None);
+        assert_eq!(fine(shown(0, false), 1), Some(wish(1, false)));
+    }
+
+    #[test]
+    fn the_youtube_wheel_moves_the_level_under_a_mute_and_leaves_the_mute_on() {
+        use rytm_server::{MockBackend, RytmBackend as _};
+
+        let coarse = |shown, steps| wheel_intent(shown, steps, WheelStep::Coarse);
+        assert_eq!(coarse(shown(50, true), -10), Some(wish(40, false)));
+        assert_eq!(coarse(shown(95, true), 10), Some(wish(100, false)));
+        assert_eq!(coarse(shown(100, true), 10), None);
+        assert_eq!(coarse(shown(50, false), 10), Some(wish(60, false)));
+
+        // Muted at 50%, one notch down, then unmuted: the level that comes back is 40%.
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let backend = MockBackend::new(std::env::temp_dir());
+        let set = |volume, muted| {
+            runtime
+                .block_on(backend.set_volume(volume, muted, None))
+                .expect("the mock backend accepts any volume")
+        };
+        set(Some(0.5), Some(true));
+        let mut relay = Relay::default();
+        let now = Instant::now();
+        let notch = coarse(relay.shown(0.5, true), -10).expect("room to fall");
+        let call = dispatched(relay.submit(notch, now));
+        assert_eq!(relay.shown(0.5, true), shown(40, true));
+        let (volume, muted, _) = call.intent.arguments();
+        let wheeled = set(volume, muted);
+        assert!(wheeled.muted, "the wheel must not lift a mute");
+        let unmuted = set(None, Some(false));
+        assert!((unmuted.volume - 0.4).abs() < 1e-6);
+        assert!(!unmuted.muted);
     }
 
     #[test]
@@ -974,7 +1189,8 @@ mod tests {
         let now = Instant::now();
         let mut calls = Vec::new();
         for _ in 0..25 {
-            let intent = wheel_intent(relay.shown(0.4, false), 1).expect("room to rise");
+            let intent =
+                wheel_intent(relay.shown(0.4, false), 1, WheelStep::Fine).expect("room to rise");
             calls.extend(relay.submit(intent, now));
         }
         assert_eq!(

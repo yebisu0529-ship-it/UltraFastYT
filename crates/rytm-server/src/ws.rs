@@ -91,6 +91,14 @@ impl LaggedEvents {
                 ) => {}
                 Ok(WsEvent::SleepTimer(timer)) => pending.timer = Some(timer),
                 Ok(WsEvent::Handoff(handoff)) => pending.handoff = Some(handoff),
+                Ok(WsEvent::ChordChartUpdated(update)) => {
+                    pending.retained.retain(|event| {
+                        !matches!(event, WsEvent::ChordChartUpdated(previous) if previous.track_id == update.track_id)
+                    });
+                    pending
+                        .retained
+                        .push_back(WsEvent::ChordChartUpdated(update));
+                }
                 Ok(other) => pending.retained.push_back(other),
                 Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
                 Err(_) => break,

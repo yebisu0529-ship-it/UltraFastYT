@@ -38,6 +38,30 @@
     bridge: "ブリッジ",
     outro: "アウトロ"
   };
+  const CHORD_BARS_PER_LINE = 4;
+  const LARGE_CHORD_SCALE = 1.25;
+  const CHORD_SECTION_NAMES = {
+    intro: ["Intro", "イントロ"],
+    verse: ["Verse", "Aメロ"],
+    prechorus: ["Pre-Chorus", "Bメロ"],
+    chorus: ["Chorus", "サビ"],
+    bridge: ["Bridge", "ブリッジ"],
+    interlude: ["Interlude", "間奏"],
+    solo: ["Solo", "ソロ"],
+    outro: ["Outro", "アウトロ"],
+    end: ["End", "エンド"]
+  };
+  const CHORD_SECTION_ALIASES = { "pre-chorus": "prechorus", inst: "interlude", instrumental: "interlude" };
+  const CHORD_STAGE_MESSAGES = {
+    queued: ["chord_chart_stage_queued", "Waiting to transcribe…", "採譜の順番を待っています…"],
+    caching_audio: ["chord_chart_stage_caching_audio", "Saving the audio for transcription…", "採譜に使う音声を保存しています…"],
+    starting_engine: ["chord_chart_stage_starting_engine", "Starting SheetSage2…", "SheetSage2 を起動しています…"],
+    transcribing: ["chord_chart_stage_transcribing", "Transcribing chords and melody…", "コードとメロディを採譜しています…"]
+  };
+  const MOUNT_CALLBACKS = [
+    "onSeek", "onToggleFocus", "toast", "onModeChange", "onRefreshLyrics", "onToggleInstrumental",
+    "onEnableSheetSage", "onRetryChordChart", "onRecheckSheetSage"
+  ];
 
   function getSharedWaveformCache() {
     if (!(RYTM._waveformMapCache instanceof Map)) {
@@ -352,6 +376,79 @@
     return 1;
   }
 
+  function createEl(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function chordSectionLabel(raw) {
+    const text = String(raw || "").trim();
+    const key = text.toLowerCase();
+    const name = CHORD_SECTION_ALIASES[key] || key;
+    if (!Object.hasOwn(CHORD_SECTION_NAMES, name)) return text;
+    const [en, ja] = CHORD_SECTION_NAMES[name];
+    return localized(`chord_sec_${name}`, en, ja);
+  }
+
+  function layoutChordChart(chart) {
+    const downbeats = [...new Set((chart.downbeats_ms || []).map(Number))].sort((a, b) => a - b);
+    const duration = Number(chart.duration_ms) || 0;
+    const sections = chart.sections || [];
+    const chords = (chart.chords || []).map((chord, index) => ({ ...chord, index }));
+    const melody = (chart.melody || []).map((note, index) => ({ ...note, index }));
+    const lines = [];
+    downbeats.forEach((start, index) => {
+      let end = downbeats[index + 1];
+      if (end === undefined) {
+        const previous = index > 0 ? start - downbeats[index - 1] : 0;
+        const guess = start + (previous || 2000);
+        end = duration > start ? Math.min(duration, guess) : guess;
+      }
+      const section = sections.findIndex((sec) => sec.start_ms <= start + 50 && start + 50 < sec.end_ms);
+      let line = lines.at(-1);
+      const entersSection = section >= 0 && section !== line?.section;
+      if (!line || entersSection || line.bars.length >= CHORD_BARS_PER_LINE) {
+        line = { section, label: entersSection ? chordSectionLabel(sections[section].label) : "", bars: [] };
+        lines.push(line);
+      }
+      line.bars.push({ index, start, end });
+    });
+
+    return lines.map(({ label, bars }) => {
+      const start = bars[0].start;
+      const end = bars.at(-1).end;
+      const lineNotes = melody.filter((note) => note.end_ms > start && note.start_ms < end);
+      const pitches = lineNotes.map((note) => note.pitch);
+      const pitchMin = pitches.length ? Math.max(0, Math.min(...pitches) - 1) : 60;
+      const pitchMax = pitches.length ? Math.min(127, Math.max(...pitches) + 1) : 72;
+      return {
+        label,
+        start,
+        end,
+        pitchMin,
+        pitchMax,
+        bars: bars.map((bar) => {
+          const length = Math.max(1, bar.end - bar.start);
+          const lead = Math.floor(length * 0.08);
+          const shown = chords
+            .filter((chord) => chord.end_ms > bar.start + 20 && chord.start_ms < bar.end - 20)
+            .map((chord, position) => ({ ...chord, position, startsInBar: chord.start_ms + lead >= bar.start }))
+            .filter((chord) => chord.startsInBar || chord.position === 0);
+          const notes = lineNotes
+            .filter((note) => note.end_ms > bar.start && note.start_ms < bar.end)
+            .map((note) => {
+              const x0 = clamp((note.start_ms - bar.start) / length, 0, 1);
+              return { ...note, x0, x1: clamp((note.end_ms - bar.start) / length, x0, 1) };
+            });
+          const characters = shown.reduce((sum, chord) => sum + [...chord.label].length, 0);
+          return { ...bar, chords: shown, notes, dense: shown.length >= 3 || characters > 14 };
+        })
+      };
+    });
+  }
+
   let stageStyleEl = null;
   function ensureStageStyle() {
     if (stageStyleEl && stageStyleEl.isConnected) return;
@@ -405,6 +502,18 @@
       this.tabStopEl = null;
       this.returnBtn = null;
       this.resizeObserver = null;
+      this.displayMode = "calm";
+      this.manualModeOverride = null;
+      this.shownMode = "calm";
+      this.viewKey = "";
+      this.chartState = null;
+      this.sheetsage = null;
+      this.sheetsageStatus = null;
+      this.sheetsageKey = "";
+      this.chordBars = [];
+      this.chordBar = null;
+      this.chordLit = [];
+      this.barEls = [];
     }
 
     applyWaveformMap(trackId, rawMap, playbackEpoch = null) {
@@ -509,22 +618,70 @@
       this.syncWaveformUi(this.lastPositionMs, this.waveformContextOverride);
     }
 
-    mount(container, { onSeek, onToggleFocus, focusMode, toast } = {}) {
+    mount(container, options = {}) {
       this.container = container;
       this.ensureWaveformListeners();
-      if (typeof onSeek === "function") this.onSeek = onSeek;
-      if (typeof onToggleFocus === "function") this.onToggleFocus = onToggleFocus;
-      if (typeof toast === "function") this.toast = toast;
-      if (focusMode !== undefined) {
-        this.focusMode = Boolean(focusMode);
+      for (const name of MOUNT_CALLBACKS) {
+        if (typeof options[name] === "function") this[name] = options[name];
+      }
+      if (options.focusMode !== undefined) {
+        this.focusMode = Boolean(options.focusMode);
         storeFocus(this.focusMode);
       }
       this.render();
     }
 
+    chartUpdate() {
+      return this.chartState && this.chartState.track_id === this.currentTrackId ? this.chartState : null;
+    }
+
+    effectiveMode() {
+      const override = this.manualModeOverride;
+      if (override && override.trackId === this.currentTrackId && override.focus === this.focusMode) return override.mode;
+      if (this.displayMode === "chord_chart") return "chord_chart";
+      const b = this.bundle;
+      if (!b) return "calm";
+      const hasLyrics = Boolean((b.synced && b.lines?.length) || b.plain?.trim());
+      if (hasLyrics && !b.instrumental) return "calm";
+      const autoSwitch = Boolean(this.sheetsage?.enabled) && this.sheetsage.auto_switch_no_lyrics !== false;
+      return autoSwitch || this.chartUpdate()?.chart ? "chord_chart" : "calm";
+    }
+
+    chooseMode(mode) {
+      const next = mode === "chord_chart" ? "chord_chart" : "calm";
+      this.manualModeOverride = { trackId: this.currentTrackId, focus: this.focusMode, mode: next };
+      this.displayMode = next;
+      this.render();
+      this.onModeChange?.(next);
+    }
+
+    setDisplayMode(mode) {
+      this.displayMode = mode === "chord_chart" ? "chord_chart" : "calm";
+      if (this.container && this.effectiveMode() !== this.shownMode) this.render();
+    }
+
+    setChordChart(update) {
+      if (update && update.track_id !== this.currentTrackId) return;
+      if (JSON.stringify(update ?? null) === JSON.stringify(this.chartState)) return;
+      this.chartState = update ?? null;
+      if (this.container && (this.shownMode === "chord_chart" || this.effectiveMode() === "chord_chart")) this.render();
+    }
+
+    setSheetSageState(config, status) {
+      const key = JSON.stringify([config ?? null, status ?? null]);
+      if (key === this.sheetsageKey) return;
+      this.sheetsageKey = key;
+      this.sheetsage = config ?? null;
+      this.sheetsageStatus = status ?? null;
+      if (!this.container) return;
+      const mode = this.effectiveMode();
+      if (mode !== this.shownMode || (mode === "chord_chart" && !this.chordBars.length)) this.render();
+    }
+
     async loadForTrack(track) {
       if (!track || !track.id) {
         this.currentTrackId = null;
+        this.manualModeOverride = null;
         this.bundle = null;
         this.loading = false;
         this.activeIndex = -1;
@@ -540,7 +697,7 @@
       this.lastPositionMs = 0;
       this.setLoading(track);
       try {
-        const bundle = await RYTM.api.getLyrics(track.id, track.title, track.artist, track.duration_ms);
+        const bundle = await RYTM.api.getLyrics(track.id, track);
         if (this.currentTrackId !== track.id) return;
         this.bundle = bundle;
       } catch (_) {
@@ -560,7 +717,9 @@
       this.activeIndex = -1;
       this.lastPositionMs = 0;
       if (trackChanged) {
+        this.manualModeOverride = null;
         this.offsetMs = 0;
+        this.chartState = null;
         this.waveformContextOverride = null;
         this.lastSectionRenderKey = "";
         this.lastEnergyTier = "none";
@@ -576,8 +735,13 @@
       this.fontScale = clampScale(value);
       storeScale(this.fontScale);
       const scroller = this.container && this.container.querySelector(".lyrics-scroller");
-      if (scroller) scroller.style.setProperty("--lyric-scale", String(this.fontScale));
+      if (scroller) this.applyFontScale(scroller);
       if (this.follow === "live") this.followActiveLine({ instant: true });
+    }
+
+    applyFontScale(scroller) {
+      scroller.style.setProperty("--lyric-scale", String(this.fontScale));
+      scroller.classList.toggle("lyrics-large", this.fontScale >= LARGE_CHORD_SCALE);
     }
 
     async loadOffset(id) {
@@ -634,7 +798,8 @@
       const changed = this.offsetMs !== offset;
       this.offsetMs = offset;
       this.refreshHeader();
-      if (!changed || !this.container || !this.bundle || !this.bundle.synced || !this.bundle.lines.length) return;
+      if (!changed || !this.container || this.shownMode === "chord_chart") return;
+      if (!this.bundle || !this.bundle.synced || !this.bundle.lines.length) return;
       const idx = this.recomputeActiveIndex(this.lastPositionMs);
       if (idx !== this.activeIndex) this.activeIndex = idx;
       this.syncActive(true);
@@ -645,7 +810,8 @@
       storeFocus(this.focusMode);
       const scroller = this.container && this.container.querySelector(".lyrics-scroller");
       if (scroller) scroller.classList.toggle("lyrics-focus-on", this.focusMode);
-      this.refreshHeader();
+      if (this.container && this.effectiveMode() !== this.shownMode) this.render();
+      else this.refreshHeader();
     }
 
     formatSourceLabel(rawSource) {
@@ -670,12 +836,22 @@
       return `${sign}${(Math.abs(ms) / 1000).toFixed(ms % OFFSET_STEP_MS === 0 ? 1 : 3)}s`;
     }
 
-    renderHeaderHtml({ headerLabel, isSynced, sourceLabel, isLoading }) {
+    renderHeaderHtml() {
       const t = (key, fallback) => {
         const translated = RYTM.i18n?.t?.(key);
         return translated && translated !== key ? translated : (fallback ?? key);
       };
       const ja = RYTM.i18n?.getLocale?.() === "ja";
+      const b = this.bundle;
+      const isLoading = this.loading && !b;
+      const isSynced = Boolean(b && b.synced && Array.isArray(b.lines) && b.lines.length > 0);
+      const chords = this.effectiveMode() === "chord_chart";
+      const sourceLabel = this.formatSourceLabel(b && b.source);
+      let headerLabel;
+      if (chords) headerLabel = localized("chord_chart_title", "Chord chart", "コード譜");
+      else if (isLoading) headerLabel = RYTM.i18n.t("lyrics_loading");
+      else if (b?.instrumental) headerLabel = localized("lyrics_mode_calm", "Lyrics", "歌詞");
+      else headerLabel = isSynced ? RYTM.i18n.t("lyrics_title") : RYTM.i18n.t("lyrics_unsynced");
       const offsetStep = OFFSET_STEP_MS / 1000;
       const smallerLabel = t("lyrics_font_decrease", ja ? "歌詞の文字を小さく" : "Decrease lyrics font size");
       const largerLabel = t("lyrics_font_increase", ja ? "歌詞の文字を大きく" : "Increase lyrics font size");
@@ -690,47 +866,64 @@
       const offsetBadge = offsetEnabled && this.offsetMs !== 0
         ? `<button class="chip lyric-ctl mono active" data-lyric-ctl="offset-reset" type="button" title="${escapeHtml(resetLabel)}" aria-label="${escapeHtml(resetLabel)}">${escapeHtml(offset)}</button>`
         : "";
-      const pills = isLoading
+      const pills = isLoading || chords
         ? ""
         : `<span class="tag-pill ${isSynced ? "accent" : ""}">${escapeHtml(isSynced ? syncedLabel : textLabel)}</span>
           ${sourceLabel ? `<span class="tag-pill">${escapeHtml(sourceLabel)}</span>` : ""}`;
+      const offsets = chords ? "" : `
+            <button class="chip lyric-ctl mono" data-lyric-ctl="offset-down" type="button" title="${escapeHtml(delayLabel)}" aria-label="${escapeHtml(delayLabel)}" ${offsetEnabled ? "" : "disabled"}>-${offsetStep}s</button>
+            <button class="chip lyric-ctl mono" data-lyric-ctl="offset-up" type="button" title="${escapeHtml(advanceLabel)}" aria-label="${escapeHtml(advanceLabel)}" ${offsetEnabled ? "" : "disabled"}>+${offsetStep}s</button>
+            ${offsetBadge}`;
+      const instrumental = Boolean(b?.instrumental);
+      const repair = this.currentTrackId ? `
+            <button class="chip lyric-ctl" data-lyric-ctl="refresh" type="button" ${isLoading ? 'aria-disabled="true"' : ""}>${escapeHtml(localized("lyrics_search_again", "Search again", "もう一度探す"))}</button>
+            <button class="chip lyric-ctl ${instrumental ? "active" : ""}" data-lyric-ctl="instrumental" type="button" aria-pressed="${instrumental}" ${isLoading ? "disabled" : ""}>${escapeHtml(localized("lyrics_instrumental", "Instrumental", "この曲はインスト"))}</button>` : "";
+      const modeButton = (mode, label) => `<button type="button" class="lyrics-mode-btn" data-lyric-ctl="mode" data-lyric-mode="${mode}" aria-pressed="${chords === (mode === "chord_chart")}">${escapeHtml(label)}</button>`;
       return `
         <div class="lyrics-header">
           <strong class="lyrics-header-title" id="lyricsHeaderTitle">${escapeHtml(headerLabel)}</strong>
+          <div class="lyrics-mode-switch" role="group" aria-label="${escapeHtml(localized("lyrics_mode_label", "Display", "表示"))}">
+            ${modeButton("calm", localized("lyrics_mode_calm", "Lyrics", "歌詞"))}
+            ${modeButton("chord_chart", localized("lyrics_mode_chords", "Chords", "コード譜"))}
+          </div>
           <div class="lyrics-header-actions">
             <button class="chip lyric-ctl" data-lyric-ctl="scale-down" type="button" aria-label="${escapeHtml(smallerLabel)}">A-</button>
             <button class="chip lyric-ctl" data-lyric-ctl="scale-up" type="button" aria-label="${escapeHtml(largerLabel)}">A+</button>
-            <button class="chip lyric-ctl mono" data-lyric-ctl="offset-down" type="button" title="${escapeHtml(delayLabel)}" aria-label="${escapeHtml(delayLabel)}" ${offsetEnabled ? "" : "disabled"}>-${offsetStep}s</button>
-            <button class="chip lyric-ctl mono" data-lyric-ctl="offset-up" type="button" title="${escapeHtml(advanceLabel)}" aria-label="${escapeHtml(advanceLabel)}" ${offsetEnabled ? "" : "disabled"}>+${offsetStep}s</button>
-            ${offsetBadge}
+            ${offsets}
             <button class="chip lyric-ctl ${this.focusMode ? "active" : ""}" data-lyric-ctl="focus" type="button" aria-pressed="${this.focusMode ? "true" : "false"}">${escapeHtml(focusLabel)}</button>
+            ${repair}
             ${pills}
           </div>
         </div>
       `;
     }
 
+    focusedHeaderControl() {
+      const header = this.container?.querySelector(".lyrics-header");
+      const active = document.activeElement;
+      if (!header?.contains?.(active)) return null;
+      const { lyricCtl, lyricMode } = active.dataset;
+      return lyricMode ? `[data-lyric-mode="${lyricMode}"]` : (lyricCtl ? `[data-lyric-ctl="${lyricCtl}"]` : null);
+    }
+
+    refocusHeaderControl(selector) {
+      if (!selector) return;
+      const header = this.container.querySelector(".lyrics-header");
+      (header?.querySelector(selector) || header?.querySelector('[data-lyric-ctl="offset-up"]'))?.focus();
+    }
+
     refreshHeader() {
       if (!this.container) return;
       const header = this.container.querySelector(".lyrics-header");
       if (!header) return;
-      const b = this.bundle;
-      const isLoading = this.loading && !b;
-      const isSynced = Boolean(b && b.synced && Array.isArray(b.lines) && b.lines.length > 0);
-      const sourceLabel = this.formatSourceLabel(b && b.source);
-      const headerLabel = isLoading
-        ? RYTM.i18n.t("lyrics_loading")
-        : (isSynced ? RYTM.i18n.t("lyrics_title") : RYTM.i18n.t("lyrics_unsynced"));
       const holder = document.createElement("div");
-      holder.innerHTML = this.renderHeaderHtml({ headerLabel, isSynced, sourceLabel, isLoading }).trim();
+      holder.innerHTML = this.renderHeaderHtml().trim();
       const fresh = holder.firstElementChild;
       if (fresh) {
-        const active = header.contains(document.activeElement) ? document.activeElement.dataset.lyricCtl : null;
+        const focused = this.focusedHeaderControl();
         header.replaceWith(fresh);
         this.bindHeaderEvents();
-        if (active) {
-          (fresh.querySelector(`[data-lyric-ctl="${active}"]`) || fresh.querySelector('[data-lyric-ctl="offset-up"]'))?.focus();
-        }
+        this.refocusHeaderControl(focused);
         this.lastSectionRenderKey = "";
         this.syncWaveformUi(this.lastPositionMs);
       }
@@ -751,6 +944,14 @@
           else if (action === "focus") {
             this.setFocusMode(!this.focusMode);
             if (typeof this.onToggleFocus === "function") this.onToggleFocus(this.focusMode);
+          } else if (action === "mode") {
+            const focused = this.focusedHeaderControl();
+            this.chooseMode(btn.dataset.lyricMode);
+            this.refocusHeaderControl(focused);
+          } else if (action === "refresh") {
+            if (btn.getAttribute("aria-disabled") !== "true") this.onRefreshLyrics?.();
+          } else if (action === "instrumental") {
+            this.onToggleInstrumental?.(!this.bundle?.instrumental);
           }
         });
       });
@@ -777,15 +978,21 @@
       const isLoading = this.loading && !b;
       const isSynced = Boolean(b && b.synced && Array.isArray(b.lines) && b.lines.length > 0);
       const hasPlain = Boolean(b && b.plain && b.plain.trim().length > 0);
-
-      const headerLabel = isLoading ? t("lyrics_loading") : (isSynced ? t("lyrics_title") : t("lyrics_unsynced"));
-      const sourceLabel = this.formatSourceLabel(b && b.source);
+      const mode = this.effectiveMode();
+      const showLyrics = mode === "calm";
+      const viewKey = `${this.currentTrackId}|${mode}`;
+      const resumeAt = this.follow === "reading" && viewKey === this.viewKey && this.lineEls.length
+        ? (this.listEl?.scrollTop ?? null)
+        : null;
+      this.viewKey = viewKey;
+      this.shownMode = mode;
+      const focused = this.focusedHeaderControl();
 
       this.resizeObserver?.disconnect();
       this.resizeObserver = null;
       this.container.classList?.add("lyrics-host");
       this.container.innerHTML = `
-        ${this.renderHeaderHtml({ headerLabel, isSynced, sourceLabel, isLoading })}
+        ${this.renderHeaderHtml()}
         <div class="lyrics-scroller" id="lyricsScrollerEl"></div>
         <button class="lyrics-return" data-lyric-return type="button" aria-keyshortcuts="Escape" hidden></button>
       `;
@@ -794,16 +1001,23 @@
       this.returnBtn = this.container.querySelector("[data-lyric-return]");
       this.lineSegments = [];
       this.lineEls = [];
+      this.barEls = [];
+      this.chordBars = [];
+      this.chordBar = null;
+      this.chordLit = [];
       this.tabStopEl = null;
       this.follow = "live";
       this.alignPending = false;
       this.userScrollUntil = 0;
       this.ownScrollUntil = 0;
-      scroller.style.setProperty("--lyric-scale", String(this.fontScale));
+      this.applyFontScale(scroller);
       if (this.focusMode) scroller.classList.add("lyrics-focus-on");
       this.bindListEvents(scroller);
 
-      if (isLoading) {
+      if (!showLyrics) {
+        this.activeIndex = -1;
+        this.renderChordChart(scroller);
+      } else if (isLoading) {
         const loading = document.createElement("div");
         loading.className = "section-sub lyrics-loading";
         loading.style.padding = "28px 6px";
@@ -861,21 +1075,184 @@
         const empty = document.createElement("div");
         empty.className = "section-sub";
         empty.style.padding = "28px 6px";
-        empty.textContent = this.currentTrackId ? t("lyrics_empty") : t("lyrics_idle");
+        if (!this.currentTrackId) empty.textContent = t("lyrics_idle");
+        else if (b?.instrumental) empty.textContent = localized("lyrics_instrumental_empty", "Marked as instrumental, so there are no lyrics.", "インスト曲として扱っているため、歌詞はありません。");
+        else empty.textContent = t("lyrics_empty");
         scroller.appendChild(empty);
       }
 
       this.bindHeaderEvents();
       this.labelReturnControl();
+      this.refocusHeaderControl(focused);
 
-      if (isSynced) {
+      if (showLyrics && isSynced) {
         const idx = this.recomputeActiveIndex(this.lastPositionMs);
         if (idx !== this.activeIndex) this.activeIndex = idx;
       }
+      if (resumeAt !== null) {
+        scroller.scrollTop = resumeAt;
+        this.follow = "reading";
+      }
       this.lastSectionRenderKey = "";
       this.energizedLineEl = null;
-      this.syncActive(true);
+      if (showLyrics) this.syncActive(true);
+      else this.syncChord(true);
+      if (resumeAt !== null) this.syncReturnControl();
       this.syncWaveformUi(this.lastPositionMs);
+    }
+
+    renderChordChart(scroller) {
+      scroller.classList.add("lyrics-chords");
+      scroller.setAttribute("role", "group");
+      scroller.setAttribute("aria-labelledby", "lyricsHeaderTitle");
+      const update = this.chartUpdate();
+      const lines = update?.chart ? layoutChordChart(update.chart) : [];
+      if (!lines.length) {
+        this.renderChordState(scroller, update);
+        return;
+      }
+      const sheet = createEl("div", "chord-chart");
+      const { key_label: key, meter_label: meter, bpm } = update.chart;
+      const meta = [key, meter, bpm ? `${Math.round(bpm)} BPM` : ""].filter(Boolean).join(" · ");
+      if (meta) sheet.appendChild(createEl("span", "tag-pill chord-meta", meta));
+      lines.forEach((line, lineIndex) => {
+        const row = createEl("div", "chord-line");
+        row.dataset.chordLine = String(lineIndex);
+        row.dataset.startMs = String(line.start);
+        row.dataset.endMs = String(line.end);
+        if (line.label) row.appendChild(createEl("div", "chord-sec", line.label));
+        const bars = createEl("div", "chord-bars");
+        for (const bar of line.bars) bars.appendChild(this.buildChordBar(bar, line, lineIndex));
+        row.appendChild(bars);
+        sheet.appendChild(row);
+        this.lineEls.push(row);
+      });
+      scroller.appendChild(sheet);
+      this.setTabStop(this.barEls[0]);
+      this.watchListSize(scroller);
+    }
+
+    buildChordBar(bar, line, lineIndex) {
+      const button = createEl("button", bar.dense ? "chord-bar is-dense" : "chord-bar");
+      button.type = "button";
+      button.tabIndex = -1;
+      button.dataset.chordBar = String(bar.index);
+      button.dataset.startMs = String(bar.start);
+      button.dataset.endMs = String(bar.end);
+      button.setAttribute("aria-label", localized("chord_chart_bar", "Bar {bar} {chords}", "{bar}小節目 {chords}")
+        .replace("{bar}", String(bar.index + 1))
+        .replace("{chords}", bar.chords.map((chord) => chord.label).join(" ")));
+      const timed = [];
+      const chords = createEl("div", "chord-bar-chords");
+      for (const chord of bar.chords) {
+        const label = createEl("span", chord.startsInBar ? "chord-label" : "chord-label is-cont", chord.label);
+        label.dataset.chordSeg = String(chord.index);
+        label.dataset.startMs = String(chord.start_ms);
+        label.dataset.endMs = String(chord.end_ms);
+        chords.appendChild(label);
+        timed.push({ el: label, start: chord.start_ms, end: chord.end_ms });
+      }
+      const contour = createEl("div", "chord-contour");
+      const range = Math.max(1, line.pitchMax - line.pitchMin);
+      for (const note of bar.notes) {
+        const mark = createEl("span", "chord-note");
+        mark.dataset.chordNote = String(note.index);
+        mark.dataset.startMs = String(note.start_ms);
+        mark.dataset.endMs = String(note.end_ms);
+        mark.style.left = `${(note.x0 * 100).toFixed(2)}%`;
+        mark.style.width = `${((note.x1 - note.x0) * 100).toFixed(2)}%`;
+        mark.style.bottom = `${(((note.pitch - line.pitchMin) / range) * 100).toFixed(2)}%`;
+        contour.appendChild(mark);
+        timed.push({ el: mark, start: note.start_ms, end: note.end_ms });
+      }
+      const progress = createEl("span", "chord-bar-prog");
+      progress.dataset.chordProg = String(bar.index);
+      button.appendChild(chords);
+      button.appendChild(contour);
+      button.appendChild(progress);
+      button.addEventListener("click", () => {
+        if (typeof this.onSeek === "function") this.onSeek(Number(button.getAttribute("data-start-ms")));
+        this.setFollow("live");
+        this.userScrollUntil = Date.now() + SEEK_SETTLE_MS;
+        this.alignPending = true;
+      });
+      this.barEls.push(button);
+      this.chordBars.push({ el: button, progress, timed, line: lineIndex, start: bar.start, end: bar.end });
+      return button;
+    }
+
+    renderChordState(scroller, update) {
+      const card = createEl("div", "chord-state-card");
+      const say = (text, className) => {
+        if (text) card.appendChild(createEl("p", className, text));
+      };
+      const offer = (control, label, run) => {
+        const button = createEl("button", "btn btn-sm", label);
+        button.type = "button";
+        button.dataset.lyricCtl = control;
+        button.addEventListener("click", run);
+        card.appendChild(button);
+      };
+      const stage = update?.stage;
+      const status = this.sheetsageStatus;
+      if (!this.currentTrackId) {
+        say(localized("chord_chart_idle", "Play a track to see its chord chart.", "曲を再生するとコード譜が表示されます。"));
+      } else if (stage === "ready" && update.chart && !(update.chart.downbeats_ms || []).length) {
+        say(localized("chord_chart_no_bars", "No bars were detected for this track.", "小節を検出できませんでした。"));
+      } else if (Object.hasOwn(CHORD_STAGE_MESSAGES, stage ?? "")) {
+        say(localized(...CHORD_STAGE_MESSAGES[stage]), "lyrics-loading");
+        say(update.message);
+      } else if (!this.sheetsage?.enabled) {
+        say(localized("chord_chart_enable_hint", "SheetSage2 writes a chord chart and melody line on this computer.", "SheetSage2 はこのコンピューター上でコード譜とメロディを作ります。"));
+        say(localized("chord_chart_license", "The model is licensed CC BY-NC 4.0, for non-commercial use only.", "モデルのライセンスは CC BY-NC 4.0 (非営利利用のみ) です。"));
+        offer("enable-sheetsage", localized("chord_chart_enable", "Turn on SheetSage2", "SheetSage2 を有効にする"), () => this.onEnableSheetSage?.());
+      } else if (status && status.installed === false) {
+        say(localized("chord_chart_not_installed", "SheetSage2 is not installed yet.", "SheetSage2 はまだインストールされていません。"));
+        say(status.install_hint, "mono selectable");
+        offer("recheck-sheetsage", localized("chord_chart_recheck", "Check again", "もう一度確認"), () => this.onRecheckSheetSage?.());
+      } else if (stage === "failed") {
+        say(localized("chord_chart_failed", "The chord chart could not be made.", "コード譜を作れませんでした。"));
+        say(update.message);
+        offer("retry-chord-chart", localized("chord_chart_retry", "Try again", "もう一度試す"), () => this.onRetryChordChart?.());
+      } else {
+        say(localized("chord_chart_pending", "This track has no chord chart yet.", "この曲のコード譜はまだありません。"));
+        offer("retry-chord-chart", localized("chord_chart_make", "Make chord chart", "コード譜を作る"), () => this.onRetryChordChart?.());
+      }
+      scroller.appendChild(card);
+    }
+
+    syncChord(instant) {
+      const bars = this.chordBars;
+      if (!bars.length) return;
+      const pos = Math.max(0, this.lastPositionMs);
+      let index = -1;
+      while (index + 1 < bars.length && bars[index + 1].start <= pos) index++;
+      const bar = index >= 0 && pos < bars[index].end ? bars[index] : null;
+      if (bar !== this.chordBar) {
+        if (this.chordBar) {
+          this.chordBar.el.classList.remove("is-active");
+          this.chordBar.progress.style.width = "0%";
+        }
+        bar?.el.classList.add("is-active");
+        this.chordBar = bar;
+        if (bar && !this.listEl?.contains?.(document.activeElement)) this.setTabStop(bar.el);
+      }
+      if (bar) bar.progress.style.width = `${(clamp((pos - bar.start) / (bar.end - bar.start), 0, 1) * 100).toFixed(1)}%`;
+      const lit = bar ? bar.timed.filter((item) => pos >= item.start && pos < item.end).map((item) => item.el) : [];
+      for (const el of this.chordLit) if (!lit.includes(el)) el.classList.remove("is-active");
+      for (const el of lit) el.classList.add("is-active");
+      this.chordLit = lit;
+      const line = index >= 0 ? bars[index].line : -1;
+      if (line !== this.activeIndex || instant) {
+        this.activeIndex = line;
+        this.lineEls.forEach((row, i) => {
+          row.classList.toggle("is-active", i === line);
+          row.classList.toggle("is-past", i < line);
+        });
+        this.followActiveLine({ instant });
+      } else if (this.alignPending) {
+        this.followActiveLine();
+      }
     }
 
     ensureSectionPill() {
@@ -1038,12 +1415,13 @@
         ctx = { sectionKind: "", sectionLabel: "", energyTier: "none", isClimax: false };
       }
 
-      const sectionKey = `${ctx.sectionKind}|${ctx.sectionLabel}`;
+      const pillLabel = this.shownMode === "chord_chart" ? "" : ctx.sectionLabel;
+      const sectionKey = `${ctx.sectionKind}|${pillLabel}`;
       if (sectionKey !== this.lastSectionRenderKey) {
         const pill = this.ensureSectionPill();
         if (pill) {
-          if (ctx.sectionLabel) {
-            pill.textContent = ctx.sectionLabel;
+          if (pillLabel) {
+            pill.textContent = pillLabel;
             pill.dataset.sectionKind = ctx.sectionKind || "section";
             pill.hidden = false;
             pill.classList.remove("hidden");
@@ -1084,7 +1462,7 @@
       scroller.addEventListener("scroll", () => this.onListScroll(scroller), passive);
       scroller.addEventListener("scrollend", () => this.onListScrollEnd(), passive);
       scroller.addEventListener("keydown", (e) => this.onListKeydown(e));
-      scroller.addEventListener("focusin", (e) => this.setTabStop(e.target?.closest?.(".lyric-item")));
+      scroller.addEventListener("focusin", (e) => this.setTabStop(e.target?.closest?.(this.walkable.selector)));
       this.returnBtn?.addEventListener("click", () => this.returnToCurrent());
     }
 
@@ -1137,18 +1515,24 @@
         e.stopPropagation();
         this.returnToCurrent();
       } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-        const from = this.lineEls.indexOf(e.target?.closest?.(".lyric-item"));
+        const { rows, selector } = this.walkable;
+        const from = rows.indexOf(e.target?.closest?.(selector));
         if (from < 0) return;
         e.preventDefault();
-        this.focusLine(clamp(from + (e.key === "ArrowDown" ? 1 : -1), 0, this.lineEls.length - 1));
+        this.focusRow(rows[clamp(from + (e.key === "ArrowDown" ? 1 : -1), 0, rows.length - 1)]);
       } else if (e.key === "PageDown" || e.key === "PageUp") {
         this.noteGesture();
       }
     }
 
-    focusLine(index) {
+    get walkable() {
+      return this.shownMode === "chord_chart"
+        ? { rows: this.barEls, selector: "[data-chord-bar]" }
+        : { rows: this.lineEls, selector: ".lyric-item" };
+    }
+
+    focusRow(row) {
       const scroller = this.listEl;
-      const row = this.lineEls[index];
       if (!scroller || !row) return;
       this.noteGesture();
       this.setTabStop(row);
@@ -1171,7 +1555,9 @@
     }
 
     focusCurrentLine() {
-      const row = this.lineEls[Math.max(0, this.activeIndex)];
+      const row = this.shownMode === "chord_chart"
+        ? (this.chordBar?.el ?? this.barEls[0])
+        : this.lineEls[Math.max(0, this.activeIndex)];
       this.setTabStop(row);
       row?.focus?.({ preventScroll: true });
     }
@@ -1306,7 +1692,9 @@
         this.waveformContextOverride = wfContext;
       }
       if (!this.container) return;
-      if (this.bundle && this.bundle.synced && Array.isArray(this.bundle.lines) && this.bundle.lines.length) {
+      if (this.shownMode === "chord_chart") {
+        this.syncChord(false);
+      } else if (this.bundle && this.bundle.synced && Array.isArray(this.bundle.lines) && this.bundle.lines.length) {
         const idx = this.recomputeActiveIndex(this.lastPositionMs);
         if (idx !== this.activeIndex) {
           this.activeIndex = idx;

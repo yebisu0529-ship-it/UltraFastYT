@@ -1,7 +1,7 @@
 use super::*;
 use crate::icons::{IconName, icon};
 use crate::state::AppStore;
-use rytm_core::{AudioDeviceInfo, OutputFormat};
+use rytm_core::{AudioDeviceInfo, AudioOptimizationProfile, OutputFormat};
 
 fn pcm_label(rate: u32, channels: u16, ja: bool) -> String {
     if rate == 0 || channels == 0 {
@@ -103,7 +103,60 @@ fn output_panel(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
         .when_some(hint, |v, text| v.child(div().text_xs().child(text)))
 }
 
-fn device_detail(device: &AudioDeviceInfo, ja: bool) -> String {
+fn profile_card(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+    let store = &app.store;
+    let output = &store.audio_output;
+    let active = output
+        .devices
+        .iter()
+        .find(|device| device.id == output.active_device);
+    let labels = crate::views::hardware_setup::profile_labels(
+        AudioOptimizationProfile::detect_active(&store.config, active),
+    );
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .rounded_lg()
+        .bg(cx.theme().muted)
+        .p_4()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(store.t("Sound profile", "音質プロファイル")),
+                )
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(store.t(labels.title.0, labels.title.1)),
+                ),
+        )
+        .child(
+            Button::new("audio-hardware-setup")
+                .small()
+                .icon(icon(IconName::SlidersHorizontal))
+                .label(store.t("Hardware & sound setup", "環境診断と音質プロファイル"))
+                .on_click(cx.listener(|app, _, window, cx| {
+                    app.dispatch(
+                        ControlAction::Toggle(crate::app::Overlay::HardwareSetup),
+                        window,
+                        cx,
+                    )
+                })),
+        )
+}
+
+pub(in crate::views) fn device_detail(device: &AudioDeviceInfo, ja: bool) -> String {
     let mut labels = vec![];
     if device.interface_kind == "bluetooth" {
         labels.push("Bluetooth".to_owned());
@@ -298,6 +351,7 @@ pub(super) fn render(app: &UltraFastApp, ui: &gpui::Entity<SettingsUi>, cx: &App
             })),
     );
     div().flex().flex_col().gap_3()
+        .child(profile_card(app, cx))
         .child(output_panel(app, cx))
         .child(group(store.t("Playback", "再生"), div().flex().flex_col().gap_3()
             .child(music)

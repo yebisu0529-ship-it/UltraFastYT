@@ -7,11 +7,12 @@ use std::{
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Background, Bounds, BoxShadow, ClickEvent, Context, DispatchPhase, FontFeatures,
-    FontWeight, HighlightStyle, HitboxBehavior, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ObjectFit, ParentElement, Pixels, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, StyledText, UnderlineStyle, Window, canvas,
-    div, fill, img, linear_color_stop, linear_gradient, point, px, rgb, size, svg, uniform_list,
+    AnyElement, Background, Bounds, BoxShadow, ClickEvent, Context, DispatchPhase, Div,
+    FontFeatures, FontWeight, HighlightStyle, HitboxBehavior, Hsla, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Pixels, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, StyledText,
+    UnderlineStyle, Window, canvas, div, fill, img, linear_color_stop, linear_gradient, point, px,
+    rgb, size, svg, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable, StyledExt,
@@ -38,6 +39,7 @@ use crate::{
     theme::RytmThemePalette,
 };
 
+mod chord_chart;
 mod layout;
 mod lyric_rows;
 pub(crate) mod queue_filter;
@@ -81,6 +83,7 @@ pub fn render(
 ) -> impl IntoElement + use<> {
     let track = app.store.playback.current_track.clone();
     load_lyrics(app, track.as_ref(), cx);
+    load_chord_chart(app, cx);
     let p = active_palette(app);
     let glass = glass_mode(app);
     let scale_factor = window.scale_factor();
@@ -93,12 +96,9 @@ pub fn render(
     let luminous = art_color(&art_palette.accent_luminous, p.accent);
     let inline_queue =
         !app.store.queue_open && app.store.stage_queue_open && can_dock_queue(&app.store, window);
-    let has_timed_lyrics = track.as_ref().is_some_and(|t| {
-        app.store
-            .lyrics
-            .as_ref()
-            .is_some_and(|b| b.track_id == t.id && b.synced && !b.lines.is_empty())
-    });
+    let content = current_lyrics_content(&app.store);
+    let kinetic_timed =
+        content.timed().is_some() && stage_mode(&app.store, content) == LyricsDisplayMode::Kinetic;
     let track_scroll = window
         .use_state(cx, |_, _| ScrollHandle::default())
         .read(cx)
@@ -109,8 +109,7 @@ pub fn render(
         viewport_h: f32::from(window.viewport_size().height),
         chrome_hidden: dock_hidden,
         inline_queue,
-        kinetic_timed: app.store.active_lyrics_display_mode() == LyricsDisplayMode::Kinetic
-            && has_timed_lyrics,
+        kinetic_timed,
         measured_pane_h: f32::from(track_scroll.bounds().size.height),
         full_hero_requested: layout::full_hero_requested(cx),
     });
@@ -288,7 +287,7 @@ fn load_lyrics(app: &mut UltraFastApp, track: Option<&Track>, cx: &mut Context<U
     {
         return;
     }
-    app.store.lyrics_loading_for = Some(track.id.clone());
+    let generation = begin_lyrics_request(&mut app.store, &track.id);
     let Track {
         id,
         title,
@@ -304,28 +303,182 @@ fn load_lyrics(app: &mut UltraFastApp, track: Option<&Track>, cx: &mut Context<U
                 .await)
         },
         move |app, result, _| {
-            let store = &mut app.store;
-            if store.lyrics_loading_for.as_ref() != Some(&request_id) {
-                return;
-            }
-            store.lyrics_loading_for = None;
-            if store
-                .playback
-                .current_track
-                .as_ref()
-                .is_some_and(|track| track.id == request_id)
-            {
-                store.lyrics = Some(result.unwrap_or_else(|_| LyricsBundle {
-                    track_id: request_id,
-                    synced: false,
-                    source: String::new(),
-                    lines: Vec::new(),
-                    plain: None,
-                }));
-            }
+            let bundle = result.unwrap_or_else(|_| LyricsBundle::empty(request_id.clone(), ""));
+            finish_lyrics_request(&mut app.store, &request_id, generation, Some(bundle));
         },
         cx,
     );
+}
+
+fn begin_lyrics_request(store: &mut AppStore, track_id: &str) -> u64 {
+    store.lyrics_generation = store.lyrics_generation.wrapping_add(1);
+    store.lyrics_loading_for = Some(track_id.to_owned());
+    store.lyrics_generation
+}
+
+/// Drops an answer that a newer request, new media or a `LyricsUpdated` event has overtaken.
+fn finish_lyrics_request(
+    store: &mut AppStore,
+    track_id: &str,
+    generation: u64,
+    bundle: Option<LyricsBundle>,
+) {
+    if store.lyrics_generation != generation {
+        return;
+    }
+    store.lyrics_loading_for = None;
+    if let Some(bundle) = bundle
+        && store
+            .playback
+            .current_track
+            .as_ref()
+            .is_some_and(|track| track.id == track_id)
+    {
+        store.lyrics = Some(bundle);
+    }
+}
+
+/// Searches again past the cache. The lyrics on screen stay until the answer arrives.
+fn refresh_current_lyrics(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    let Some(track) = app.store.playback.current_track.clone() else {
+        return;
+    };
+    if app.store.lyrics_loading_for.as_ref() == Some(&track.id) {
+        return;
+    }
+    let Track {
+        id,
+        title,
+        artist,
+        duration_ms,
+        ..
+    } = track;
+    let generation = begin_lyrics_request(&mut app.store, &id);
+    let done_id = id.clone();
+    let failed_id = id.clone();
+    app.run_backend_with_err(
+        move |backend| async move {
+            backend
+                .refresh_lyrics(id, Some(title), Some(artist), Some(duration_ms))
+                .await
+        },
+        move |app, bundle, _| {
+            finish_lyrics_request(&mut app.store, &done_id, generation, Some(bundle))
+        },
+        move |app, _| finish_lyrics_request(&mut app.store, &failed_id, generation, None),
+        cx,
+    );
+    cx.notify();
+}
+
+fn set_current_track_instrumental(
+    app: &mut UltraFastApp,
+    instrumental: bool,
+    cx: &mut Context<UltraFastApp>,
+) {
+    let Some(track_id) = app
+        .store
+        .playback
+        .current_track
+        .as_ref()
+        .map(|track| track.id.clone())
+    else {
+        return;
+    };
+    let generation = begin_lyrics_request(&mut app.store, &track_id);
+    let request_id = track_id.clone();
+    let failed_id = track_id.clone();
+    app.run_backend_with_err(
+        move |backend| async move {
+            backend
+                .set_lyrics_instrumental(track_id, instrumental)
+                .await
+        },
+        move |app, bundle, cx| {
+            let still_current = app
+                .store
+                .playback
+                .current_track
+                .as_ref()
+                .is_some_and(|track| track.id == request_id);
+            finish_lyrics_request(&mut app.store, &request_id, generation, Some(bundle));
+            // The backend usually publishes the change before it answers, which makes this
+            // answer stale. The chart still has to be asked for.
+            if instrumental && still_current {
+                app.sync_chord_chart_for_current_track(cx, true);
+            }
+        },
+        move |app, _| finish_lyrics_request(&mut app.store, &failed_id, generation, None),
+        cx,
+    );
+    cx.notify();
+}
+
+fn current_lyrics_content(store: &AppStore) -> LyricsContent<'_> {
+    let track_id = store.playback.current_track.as_ref().map(|track| &track.id);
+    let bundle = store
+        .lyrics
+        .as_ref()
+        .filter(|bundle| Some(&bundle.track_id) == track_id);
+    LyricsContent::resolve(track_id.is_some(), bundle)
+}
+
+fn stage_mode(store: &AppStore, content: LyricsContent<'_>) -> LyricsDisplayMode {
+    store.effective_lyrics_display_mode(content.timed().is_some(), content.lacks_lyrics())
+}
+
+/// Requests the chart the chord view is about to draw. A track with no lyrics, or one the
+/// listener switched to Chords, is also transcribed when SheetSage2 is on.
+fn load_chord_chart(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    let content = current_lyrics_content(&app.store);
+    if stage_mode(&app.store, content) != LyricsDisplayMode::ChordChart {
+        return;
+    }
+    let lacks_lyrics = content.lacks_lyrics();
+    let Some(track_id) = app
+        .store
+        .playback
+        .current_track
+        .as_ref()
+        .map(|track| track.id.clone())
+    else {
+        return;
+    };
+    let in_focus = app.store.focus_mode || app.store.fullscreen;
+    let picked_chart = app
+        .store
+        .manual_lyrics_mode_override
+        .as_ref()
+        .is_some_and(|(id, override_focus, mode)| {
+            *id == track_id && *override_focus == in_focus && *mode == LyricsDisplayMode::ChordChart
+        });
+    let transcribe = (lacks_lyrics || picked_chart) && app.store.config.sheetsage.enabled;
+    if app.store.chord_chart_request_needed(&track_id, transcribe) {
+        app.sync_chord_chart_for_current_track(cx, transcribe);
+    }
+    if app.store.sheetsage_status.is_none() && !app.store.sheetsage_probed {
+        app.refresh_sheetsage_status(cx);
+    }
+}
+
+fn choose_lyrics_mode(
+    app: &mut UltraFastApp,
+    mode: LyricsDisplayMode,
+    cx: &mut Context<UltraFastApp>,
+) {
+    let in_focus = app.store.focus_mode || app.store.fullscreen;
+    app.store.manual_lyrics_mode_override = app
+        .store
+        .playback
+        .current_track
+        .as_ref()
+        .map(|track| (track.id.clone(), in_focus, mode));
+    app.store.set_active_lyrics_display_mode(mode);
+    app.remember_stage(cx);
+    if mode == LyricsDisplayMode::ChordChart {
+        app.sync_chord_chart_for_current_track(cx, true);
+    }
+    cx.notify();
 }
 
 fn pill(
@@ -828,6 +981,24 @@ impl LyricScroll {
             track_id: None,
         }
     }
+
+    fn reset_for_track(&mut self, track_id: Option<&String>, reduce_motion: bool) {
+        if track_id != self.track_id.as_ref() {
+            *self = Self {
+                track_id: track_id.cloned(),
+                adjust_open: self.adjust_open.clone(),
+                ..Self::new(reduce_motion)
+            };
+        }
+    }
+}
+
+const MANUAL_SCROLL_PAUSE_S: f32 = 4.0;
+
+fn scrolled_by_hand(manual_at: &Cell<Option<Instant>>) -> bool {
+    manual_at
+        .get()
+        .is_some_and(|at| at.elapsed().as_secs_f32() < MANUAL_SCROLL_PAUSE_S)
 }
 
 impl Default for LyricScroll {
@@ -2521,10 +2692,7 @@ fn render_kinetic_focus_hud(
                         .child(
                             pill("stage-hud-calm", store.t("Calm", "しっぽり"), false).on_click(
                                 cx.listener(|app, _, _, cx| {
-                                    app.store
-                                        .set_active_lyrics_display_mode(LyricsDisplayMode::Calm);
-                                    app.remember_stage(cx);
-                                    cx.notify();
+                                    choose_lyrics_mode(app, LyricsDisplayMode::Calm, cx);
                                 }),
                             ),
                         )
@@ -2553,6 +2721,7 @@ enum LyricsContent<'a> {
     Loading,
     Timed(&'a LyricsBundle),
     Plain(&'a LyricsBundle),
+    Instrumental(&'a LyricsBundle),
     Missing,
 }
 
@@ -2565,6 +2734,9 @@ impl<'a> LyricsContent<'a> {
                 Self::NoTrack
             };
         };
+        if bundle.instrumental {
+            return Self::Instrumental(bundle);
+        }
         if bundle.synced && !bundle.lines.is_empty() {
             return Self::Timed(bundle);
         }
@@ -2579,12 +2751,25 @@ impl<'a> LyricsContent<'a> {
             Self::Missing
         }
     }
+
+    fn timed(self) -> Option<&'a LyricsBundle> {
+        match self {
+            Self::Timed(bundle) => Some(bundle),
+            _ => None,
+        }
+    }
+
+    fn lacks_lyrics(self) -> bool {
+        matches!(self, Self::Missing | Self::Instrumental(_))
+    }
 }
 
-/// Below this lyric-column width the font-size control joins the Adjust row, so the mode
-/// switch, Adjust, focus and queue buttons always fit beside the source pill.
+/// Below this lyric-column width the font-size control joins the Adjust row, so the toolbar's
+/// buttons leave room for the source pill.
 const LYRICS_TOOLBAR_ROOMY_W: f32 = 460.0;
 const LYRICS_TOOLBAR_TITLE_W: f32 = 560.0;
+/// Below this width the mode switch takes a row of its own, under the pill and buttons.
+const LYRICS_TOOLBAR_ONE_ROW_W: f32 = 390.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LyricsToolbarPlan {
@@ -2592,15 +2777,22 @@ struct LyricsToolbarPlan {
     /// Loading counts as timed so the toolbar keeps its shape across track changes.
     timing: bool,
     font: bool,
+    /// The mode switch and Adjust are offered for any track.
+    track: bool,
+    mode_row: bool,
 }
 
 impl LyricsToolbarPlan {
-    fn new(content: LyricsContent<'_>, lyrics_col_w: f32) -> Self {
-        let timing = matches!(content, LyricsContent::Timed(_) | LyricsContent::Loading);
+    fn new(content: LyricsContent<'_>, mode: LyricsDisplayMode, lyrics_col_w: f32) -> Self {
+        let chart = mode == LyricsDisplayMode::ChordChart;
+        let track = content != LyricsContent::NoTrack;
+        let timing = !chart && matches!(content, LyricsContent::Timed(_) | LyricsContent::Loading);
         Self {
             compact: lyrics_col_w < LYRICS_TOOLBAR_ROOMY_W,
             timing,
-            font: timing || matches!(content, LyricsContent::Plain(_)),
+            font: track && (chart || timing || matches!(content, LyricsContent::Plain(_))),
+            track,
+            mode_row: track && lyrics_col_w < LYRICS_TOOLBAR_ONE_ROW_W,
         }
     }
 
@@ -2613,7 +2805,7 @@ impl LyricsToolbarPlan {
     }
 
     fn adjust(self) -> bool {
-        self.timing || self.font_in_adjust()
+        self.track
     }
 
     fn offset_badge(self, offset_ms: i64) -> Option<String> {
@@ -2625,16 +2817,78 @@ fn lyric_offset_label(offset_ms: i64) -> String {
     format!("{:+.2}s", offset_ms as f32 / 1000.0)
 }
 
-/// Dropping the empty result makes `load_lyrics` fetch the current track again on the next render.
-fn clear_missing_lyrics(lyrics: &mut Option<LyricsBundle>, track_id: Option<&str>) -> bool {
-    let missing = lyrics.as_ref().is_some_and(|bundle| {
-        Some(bundle.track_id.as_str()) == track_id
-            && LyricsContent::resolve(true, Some(bundle)) == LyricsContent::Missing
-    });
-    if missing {
-        *lyrics = None;
+fn lyrics_action(
+    id: &'static str,
+    p: &RytmThemePalette,
+    selected: bool,
+    enabled: bool,
+) -> Stateful<Div> {
+    let accent = rgb(p.accent);
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded_full()
+        .border_1()
+        .border_color(accent.alpha(if selected { 0.45 } else { 0.0 }))
+        .bg(accent.alpha(if selected { 0.22 } else { 0.12 }))
+        .text_size(px(11.0))
+        .font_semibold()
+        .whitespace_nowrap()
+        .text_color(accent)
+        .when(enabled, |el| {
+            el.cursor_pointer().hover(move |s| s.bg(accent.alpha(0.28)))
+        })
+        .when(!enabled, |el| el.opacity(0.4))
+}
+
+fn lyrics_repair_actions(
+    ids: [&'static str; 2],
+    store: &AppStore,
+    p: &RytmThemePalette,
+    content: LyricsContent<'_>,
+    cx: &mut Context<UltraFastApp>,
+) -> [AnyElement; 2] {
+    let track_id = store.playback.current_track.as_ref().map(|track| &track.id);
+    let searching = track_id.is_some() && store.lyrics_loading_for.as_ref() == track_id;
+    let ready = !searching && !matches!(content, LyricsContent::NoTrack | LyricsContent::Loading);
+    let instrumental = matches!(content, LyricsContent::Instrumental(_));
+    let search = lyrics_action(ids[0], p, false, ready)
+        .when(ready, |el| {
+            el.on_click(cx.listener(|app, _, _, cx| refresh_current_lyrics(app, cx)))
+        })
+        .child(icon(IconName::RefreshCw).size(px(12.0)))
+        .child(if searching {
+            store.t("Searching…", "探しています…")
+        } else {
+            store.t("Search again", "もう一度探す")
+        });
+    let tip: SharedString = if instrumental {
+        store.t(
+            "Marked as instrumental. Click to search for lyrics again.",
+            "インストに設定中。クリックすると歌詞を探し直します。",
+        )
+    } else {
+        store.t(
+            "Mark this track as having no lyrics",
+            "この曲を歌詞なしのインストにする",
+        )
     }
-    missing
+    .into();
+    let mark = lyrics_action(ids[1], p, instrumental, ready)
+        .when(ready, |el| {
+            el.on_click(cx.listener(move |app, _, _, cx| {
+                set_current_track_instrumental(app, !instrumental, cx)
+            }))
+        })
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .child(store.t("Instrumental", "この曲はインスト"));
+    [search.into_any_element(), mark.into_any_element()]
 }
 
 fn lyrics_panel(
@@ -2707,17 +2961,11 @@ fn render_lyrics(
     let p = active_palette(app);
     let store = &app.store;
     let track_id = store.playback.current_track.as_ref().map(|track| &track.id);
-    let bundle = store
-        .lyrics
-        .as_ref()
-        .filter(|bundle| Some(&bundle.track_id) == track_id);
-    let content = LyricsContent::resolve(has_track, bundle);
-    let timed = match content {
-        LyricsContent::Timed(bundle) => Some(bundle),
-        _ => None,
-    };
-    let is_kinetic =
-        store.active_lyrics_display_mode() == LyricsDisplayMode::Kinetic && timed.is_some();
+    let content = current_lyrics_content(store);
+    let timed = content.timed();
+    let mode = stage_mode(store, content);
+    let chart_mode = mode == LyricsDisplayMode::ChordChart;
+    let is_kinetic = mode == LyricsDisplayMode::Kinetic && timed.is_some();
     let full_bleed = fit == LyricsFit::Stage && is_kinetic;
     let clock_ms = lyric_clock_ms(store);
     let active = timed.and_then(|bundle| active_line(bundle, clock_ms));
@@ -2725,14 +2973,8 @@ fn render_lyrics(
     let scroll_entity = window.use_state(cx, |_, _| LyricScroll::new(reduce_motion));
     let (manual_at, offset_flash_at, row_flash, adjust_open, scroll_handle) =
         scroll_entity.update(cx, |scroll, inner_cx| {
-            if track_id != scroll.track_id.as_ref() {
-                *scroll = LyricScroll {
-                    track_id: track_id.cloned(),
-                    adjust_open: scroll.adjust_open.clone(),
-                    ..LyricScroll::new(reduce_motion)
-                };
-            }
-            if !is_kinetic {
+            scroll.reset_for_track(track_id, reduce_motion);
+            if mode == LyricsDisplayMode::Calm {
                 follow_lyrics(scroll, active, window, inner_cx);
             }
             (
@@ -2744,9 +2986,7 @@ fn render_lyrics(
             )
         });
 
-    let manual_paused = manual_at
-        .get()
-        .is_some_and(|at| at.elapsed().as_secs_f32() < 4.0);
+    let manual_paused = scrolled_by_hand(&manual_at);
 
     let offset_ms = store.lyrics_offset.offset_ms;
     let offset_flash_alpha = offset_flash_at
@@ -2760,11 +3000,14 @@ fn render_lyrics(
         })
         .unwrap_or(0.0);
 
-    let plan = LyricsToolbarPlan::new(content, lyrics_col_w);
+    let plan = LyricsToolbarPlan::new(content, mode, lyrics_col_w);
     let source_bundle = match content {
-        LyricsContent::Timed(bundle) | LyricsContent::Plain(bundle) => Some(bundle),
+        LyricsContent::Timed(bundle) | LyricsContent::Plain(bundle) if !chart_mode => Some(bundle),
         _ => None,
     };
+    let chart_pill = chart_mode
+        .then(|| chord_chart::summary_pill(store, &p, plan.compact))
+        .flatten();
     let source_pill = source_bundle.map(|bundle| {
         let spec = source_pill_spec(store, &p, bundle, timed.is_some());
         let short_source = lyrics_col_w < 390.0;
@@ -3029,11 +3272,13 @@ fn render_lyrics(
                 .into_iter()
                 .enumerate()
                 .map(|(ix, (label, delta))| {
-                    let tip: SharedString = if ix == 0 {
-                        store.t("Decrease lyric size", "歌詞を小さくする").into()
-                    } else {
-                        store.t("Increase lyric size", "歌詞を大きくする").into()
-                    };
+                    let tip: SharedString = match (ix, chart_mode) {
+                        (0, false) => store.t("Decrease lyric size", "歌詞を小さくする"),
+                        (_, false) => store.t("Increase lyric size", "歌詞を大きくする"),
+                        (0, true) => store.t("Decrease chord size", "コードを小さくする"),
+                        (_, true) => store.t("Increase chord size", "コードを大きくする"),
+                    }
+                    .into();
                     div()
                         .id(("stage-font", ix))
                         .w(px(22.0))
@@ -3057,7 +3302,7 @@ fn render_lyrics(
                 }),
         );
 
-    let display_mode = store.active_lyrics_display_mode();
+    let synced_possible = matches!(content, LyricsContent::Timed(_) | LyricsContent::Loading);
     let mode_switch = div()
         .id("stage-lyrics-style")
         .flex()
@@ -3081,21 +3326,40 @@ fn render_lyrics(
                 (
                     LyricsDisplayMode::Kinetic,
                     store.t("Kinetic", "モーション"),
+                    if synced_possible {
+                        store.t(
+                            "Motion-graphics hero lyrics",
+                            "モーショングラフィックス表示",
+                        )
+                    } else {
+                        store.t(
+                            "Kinetic lyrics need synced lyrics",
+                            "モーション表示には同期歌詞が必要です",
+                        )
+                    },
+                ),
+                (
+                    LyricsDisplayMode::ChordChart,
+                    store.t("Chords", "コード譜"),
                     store.t(
-                        "Motion-graphics hero lyrics",
-                        "モーショングラフィックス表示",
+                        "Scrolling chord chart and melody contour",
+                        "コード進行とメロディ輪郭の自動スクロール譜",
                     ),
                 ),
             ]
             .into_iter()
             .enumerate()
             .map(|(ix, (item_mode, label, tip))| {
-                let selected = display_mode == item_mode;
+                let selected = mode == item_mode;
                 let tip: SharedString = tip.into();
                 div()
                     .id(("stage-lyrics-mode", ix))
                     .h_full()
-                    .px(px(8.0))
+                    .px(px(if plan.compact { 6.0 } else { 8.0 }))
+                    .when(
+                        item_mode == LyricsDisplayMode::Kinetic && !synced_possible,
+                        |el| el.opacity(0.45),
+                    )
                     .flex()
                     .items_center()
                     .justify_center()
@@ -3117,9 +3381,7 @@ fn render_lyrics(
                     })
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        app.store.set_active_lyrics_display_mode(item_mode);
-                        app.remember_stage(cx);
-                        cx.notify();
+                        choose_lyrics_mode(app, item_mode, cx);
                     }))
                     .child(label)
             }),
@@ -3245,7 +3507,7 @@ fn render_lyrics(
         let adjust_toggle = plan.adjust().then(|| {
             let badge = plan.offset_badge(offset_ms);
             let tip: SharedString = if !plan.timing {
-                store.t("Lyric size", "文字サイズ")
+                store.t("Lyric search and options", "歌詞の再検索と設定")
             } else if plan.font_in_adjust() {
                 store.t("Adjust sync and lyric size", "同期と文字サイズを調整")
             } else {
@@ -3300,7 +3562,16 @@ fn render_lyrics(
         } else {
             (None, None)
         };
-        let adjust_row = adjust_expanded.then(|| {
+        let repair = adjust_expanded.then(|| {
+            lyrics_repair_actions(
+                ["stage-lyrics-refresh", "stage-lyrics-instrumental"],
+                store,
+                &p,
+                content,
+                cx,
+            )
+        });
+        let adjust_row = repair.map(|repair| {
             div()
                 .flex()
                 .flex_wrap()
@@ -3310,7 +3581,18 @@ fn render_lyrics(
                 .when(plan.timing, |row| {
                     row.child(sync_capsule).child(sync_here_btn)
                 })
+                .children(repair)
         });
+        let (modes_in_bar, modes_row) = if plan.mode_row {
+            (None, Some(div().flex().child(mode_switch)))
+        } else {
+            (plan.track.then_some(mode_switch), None)
+        };
+        let title = if chart_mode {
+            store.t("Chords", "コード譜")
+        } else {
+            store.tr(Text::Lyrics)
+        };
         div()
             .flex()
             .flex_col()
@@ -3338,10 +3620,11 @@ fn render_lyrics(
                                         .flex_none()
                                         .text_size(px(13.0))
                                         .font_semibold()
-                                        .child(store.tr(Text::Lyrics)),
+                                        .child(title),
                                 )
                             })
-                            .children(source_pill),
+                            .children(source_pill)
+                            .children(chart_pill),
                     )
                     .child(
                         div()
@@ -3349,16 +3632,22 @@ fn render_lyrics(
                             .flex_none()
                             .items_center()
                             .gap(px(4.0))
-                            .when(plan.timing, |right| right.child(mode_switch))
+                            .children(modes_in_bar)
                             .children(font_in_bar)
                             .children(adjust_toggle)
                             .child(focus_button)
                             .child(queue_button),
                     ),
             )
+            .children(modes_row)
             .children(adjust_row)
             .into_any_element()
     };
+
+    if chart_mode {
+        let (body, overlay) = chord_chart::render(app, window, cx, layout);
+        return lyrics_panel(&p, layout, false, glass_mode(app), toolbar, body, overlay);
+    }
 
     let scale = store.lyrics_font_scale;
     if is_kinetic && let Some(timed_bundle) = timed {
@@ -3713,40 +4002,30 @@ fn render_lyrics(
                 "Play a track to see lyrics.",
                 "曲を再生すると歌詞が表示されます。",
             )
+        } else if matches!(content, LyricsContent::Instrumental(_)) {
+            store.t(
+                "This track is instrumental.",
+                "この曲はインストゥルメンタルです。",
+            )
         } else {
             store.t(
                 "Lyrics are unavailable for this track.",
                 "この曲の歌詞は見つかりませんでした。",
             )
         };
-        let retry = (content == LyricsContent::Missing).then(|| {
+        let repair = content.lacks_lyrics().then(|| {
             div()
-                .id("stage-lyrics-retry")
                 .flex()
-                .items_center()
-                .gap(px(6.0))
-                .h(px(28.0))
-                .px(px(12.0))
-                .rounded_full()
-                .bg(rgb(p.accent).alpha(0.16))
-                .text_size(px(12.0))
-                .font_semibold()
-                .text_color(rgb(p.accent))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(p.accent).alpha(0.26)))
-                .on_click(cx.listener(|app, _, _, cx| {
-                    let track_id = app
-                        .store
-                        .playback
-                        .current_track
-                        .as_ref()
-                        .map(|track| track.id.as_str());
-                    if clear_missing_lyrics(&mut app.store.lyrics, track_id) {
-                        cx.notify();
-                    }
-                }))
-                .child(icon(IconName::RefreshCw).size(px(13.0)))
-                .child(store.t("Search again", "もう一度探す"))
+                .flex_wrap()
+                .justify_center()
+                .gap(px(8.0))
+                .children(lyrics_repair_actions(
+                    ["stage-lyrics-retry", "stage-lyrics-mark"],
+                    store,
+                    &p,
+                    content,
+                    cx,
+                ))
         });
         lines = lines.child(
             div()
@@ -3762,37 +4041,11 @@ fn render_lyrics(
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
                 .child(message)
-                .children(retry),
+                .children(repair),
         );
     }
 
-    let resume_sync = manual_paused.then(|| {
-        let manual_cell = manual_at.clone();
-        div()
-            .id("stage-resume-sync")
-            .absolute()
-            .right(px(8.0))
-            .bottom(px(8.0))
-            .h(px(24.0))
-            .px(px(10.0))
-            .rounded_full()
-            .bg(rgb(p.elevated).alpha(0.94))
-            .border_1()
-            .border_color(rgb(p.accent).alpha(0.5))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(11.0))
-            .font_semibold()
-            .text_color(rgb(p.accent))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(p.accent).alpha(0.18)))
-            .on_click(cx.listener(move |_, _, _, cx| {
-                manual_cell.set(None);
-                cx.notify();
-            }))
-            .child(store.t("Resume sync", "同期を再開"))
-    });
+    let resume_sync = manual_paused.then(|| resume_sync_pill(&p, store, manual_at.clone(), cx));
 
     lyrics_panel(
         &p,
@@ -3801,8 +4054,41 @@ fn render_lyrics(
         glass_mode(app),
         toolbar,
         lines.into_any_element(),
-        resume_sync.map(IntoElement::into_any_element),
+        resume_sync,
     )
+}
+
+fn resume_sync_pill(
+    p: &RytmThemePalette,
+    store: &AppStore,
+    manual_at: Rc<Cell<Option<Instant>>>,
+    cx: &mut Context<UltraFastApp>,
+) -> AnyElement {
+    div()
+        .id("stage-resume-sync")
+        .absolute()
+        .right(px(8.0))
+        .bottom(px(8.0))
+        .h(px(24.0))
+        .px(px(10.0))
+        .rounded_full()
+        .bg(rgb(p.elevated).alpha(0.94))
+        .border_1()
+        .border_color(rgb(p.accent).alpha(0.5))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.0))
+        .font_semibold()
+        .text_color(rgb(p.accent))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(p.accent).alpha(0.18)))
+        .on_click(cx.listener(move |_, _, _, cx| {
+            manual_at.set(None);
+            cx.notify();
+        }))
+        .child(store.t("Resume sync", "同期を再開"))
+        .into_any_element()
 }
 
 fn follow_lyrics(scroll: &mut LyricScroll, active: Option<usize>, window: &Window, cx: &gpui::App) {
@@ -3811,11 +4097,7 @@ fn follow_lyrics(scroll: &mut LyricScroll, active: Option<usize>, window: &Windo
     scroll.last_step = now;
     scroll.spring.reduce_motion = cx.reduce_motion();
 
-    if scroll
-        .manual_at
-        .get()
-        .is_some_and(|at| at.elapsed().as_secs_f32() < 4.0)
-    {
+    if scrolled_by_hand(&scroll.manual_at) {
         return;
     }
     let Some(index) = active else { return };
@@ -4356,6 +4638,7 @@ mod tests {
         let bundle = LyricsBundle {
             track_id: String::new(),
             synced: true,
+            instrumental: false,
             source: String::new(),
             lines: [(1000, Some(1300)), (1400, None)]
                 .into_iter()
@@ -4411,6 +4694,7 @@ mod tests {
         let bundle = LyricsBundle {
             track_id: "t1".to_owned(),
             synced: true,
+            instrumental: false,
             source: "lrclib:search".to_owned(),
             lines: [1_000_u64, 5_000, 9_000]
                 .into_iter()
@@ -4440,6 +4724,7 @@ mod tests {
         LyricsBundle {
             track_id: track_id.to_owned(),
             synced,
+            instrumental: false,
             source: "lrclib".to_owned(),
             lines: lines
                 .iter()
@@ -4485,64 +4770,181 @@ mod tests {
                 LyricsContent::Missing
             );
         }
+
+        let instrumental = LyricsBundle::instrumental("t", "user:instrumental");
+        let content = LyricsContent::resolve(true, Some(&instrumental));
+        assert_eq!(content, LyricsContent::Instrumental(&instrumental));
+        assert!(content.lacks_lyrics() && content.timed().is_none());
+        assert!(LyricsContent::Missing.lacks_lyrics());
+        assert!(!LyricsContent::Loading.lacks_lyrics());
+    }
+
+    #[test]
+    fn a_track_without_lyrics_opens_on_the_chord_chart_when_sheetsage_is_on() {
+        use crate::state::tests::{play, test_store};
+        let (_rt, mut store) = test_store();
+        play(&mut store, "t");
+        let mode = |store: &AppStore| stage_mode(store, current_lyrics_content(store));
+        assert_eq!(mode(&store), LyricsDisplayMode::Calm, "still loading");
+
+        store.config.sheetsage.enabled = true;
+        assert_eq!(mode(&store), LyricsDisplayMode::Calm, "still loading");
+        for bundle in [
+            LyricsBundle::instrumental("t", "lrclib"),
+            LyricsBundle::empty("t", ""),
+        ] {
+            store.lyrics = Some(bundle);
+            assert_eq!(mode(&store), LyricsDisplayMode::ChordChart);
+        }
+        store.lyrics = Some(lyric_bundle("t", true, &["la"], None));
+        assert_eq!(mode(&store), LyricsDisplayMode::Calm);
+
+        store.lyrics = Some(LyricsBundle::instrumental("t", "lrclib"));
+        store.config.sheetsage.enabled = false;
+        assert_eq!(mode(&store), LyricsDisplayMode::Calm);
     }
 
     #[test]
     fn lyrics_toolbar_hides_timing_controls_for_untimed_lyrics() {
+        use LyricsDisplayMode::{Calm, ChordChart};
         let timed = lyric_bundle("t", true, &["la"], None);
         let plain = lyric_bundle("t", false, &["la"], None);
+        let instrumental = LyricsBundle::instrumental("t", "lrclib");
         for content in [LyricsContent::Timed(&timed), LyricsContent::Loading] {
-            let plan = LyricsToolbarPlan::new(content, 720.0);
-            assert!(plan.timing && plan.adjust(), "{content:?}");
+            let plan = LyricsToolbarPlan::new(content, Calm, 720.0);
+            assert!(plan.timing && plan.adjust() && plan.track, "{content:?}");
         }
 
-        let plain_wide = LyricsToolbarPlan::new(LyricsContent::Plain(&plain), 720.0);
-        assert!(!plain_wide.timing && plain_wide.font_in_bar() && !plain_wide.adjust());
+        let plain_wide = LyricsToolbarPlan::new(LyricsContent::Plain(&plain), Calm, 720.0);
+        assert!(!plain_wide.timing && plain_wide.font_in_bar() && plain_wide.adjust());
         assert_eq!(plain_wide.offset_badge(300), None);
-        let plain_narrow = LyricsToolbarPlan::new(LyricsContent::Plain(&plain), 377.0);
+        let plain_narrow = LyricsToolbarPlan::new(LyricsContent::Plain(&plain), Calm, 377.0);
         assert!(!plain_narrow.timing && plain_narrow.font_in_adjust() && plain_narrow.adjust());
 
-        for content in [LyricsContent::Missing, LyricsContent::NoTrack] {
+        for content in [
+            LyricsContent::Missing,
+            LyricsContent::Instrumental(&instrumental),
+        ] {
             for width in [300.0, 720.0] {
-                let plan = LyricsToolbarPlan::new(content, width);
-                assert!(!plan.timing && !plan.adjust(), "{content:?} at {width}");
-                assert!(!plan.font_in_bar() && !plan.font_in_adjust());
+                let plan = LyricsToolbarPlan::new(content, Calm, width);
+                assert!(plan.track && plan.adjust(), "{content:?} at {width}");
+                assert!(!plan.timing && !plan.font_in_bar() && !plan.font_in_adjust());
             }
+        }
+        for mode in [Calm, ChordChart] {
+            let plan = LyricsToolbarPlan::new(LyricsContent::NoTrack, mode, 300.0);
+            assert!(!plan.track && !plan.adjust() && !plan.mode_row);
+            assert!(!plan.timing && !plan.font_in_bar() && !plan.font_in_adjust());
+        }
+
+        for content in [
+            LyricsContent::Timed(&timed),
+            LyricsContent::Loading,
+            LyricsContent::Missing,
+            LyricsContent::Instrumental(&instrumental),
+        ] {
+            let plan = LyricsToolbarPlan::new(content, ChordChart, 720.0);
+            assert!(
+                plan.track && plan.font_in_bar() && plan.adjust(),
+                "{content:?}"
+            );
+            assert!(!plan.timing, "{content:?}");
+            assert_eq!(plan.offset_badge(300), None);
         }
     }
 
     #[test]
     fn narrow_lyrics_toolbar_folds_font_size_and_sync_into_adjust() {
         let timed = lyric_bundle("t", true, &["la"], None);
+        let plan_at = |width| {
+            LyricsToolbarPlan::new(LyricsContent::Timed(&timed), LyricsDisplayMode::Calm, width)
+        };
         for width in [300.0, 377.0, 459.0] {
-            let plan = LyricsToolbarPlan::new(LyricsContent::Timed(&timed), width);
+            let plan = plan_at(width);
             assert!(plan.adjust() && plan.font_in_adjust(), "{width}");
             assert!(!plan.font_in_bar(), "{width}");
         }
         for width in [460.0, 720.0, 1_680.0] {
-            let plan = LyricsToolbarPlan::new(LyricsContent::Timed(&timed), width);
+            let plan = plan_at(width);
             assert!(plan.adjust() && plan.font_in_bar(), "{width}");
             assert!(!plan.font_in_adjust(), "{width}");
         }
+        for (width, own_row) in [(300.0, true), (389.0, true), (390.0, false), (720.0, false)] {
+            assert_eq!(plan_at(width).mode_row, own_row, "{width}");
+        }
 
-        let plan = LyricsToolbarPlan::new(LyricsContent::Timed(&timed), 377.0);
+        let plan = plan_at(377.0);
         assert_eq!(plan.offset_badge(0), None);
         assert_eq!(plan.offset_badge(300).as_deref(), Some("+0.30s"));
         assert_eq!(plan.offset_badge(-40).as_deref(), Some("-0.04s"));
     }
 
     #[test]
-    fn search_again_clears_only_the_current_tracks_empty_lyrics() {
-        let mut lyrics = Some(lyric_bundle("now", false, &[], None));
-        assert!(!clear_missing_lyrics(&mut lyrics, Some("next")));
-        assert!(lyrics.is_some());
-        assert!(clear_missing_lyrics(&mut lyrics, Some("now")));
-        assert_eq!(lyrics, None, "cleared so load_lyrics fetches again");
-        assert!(!clear_missing_lyrics(&mut lyrics, Some("now")));
+    fn a_lyrics_search_answer_only_updates_the_track_it_asked_about() {
+        use crate::state::tests::{play, test_store};
+        let (_rt, mut store) = test_store();
+        play(&mut store, "now");
+        let kept = lyric_bundle("now", false, &[], None);
+        let found = lyric_bundle("now", true, &["la"], None);
+        store.lyrics = Some(kept.clone());
 
-        let mut found = Some(lyric_bundle("now", true, &["la"], None));
-        assert!(!clear_missing_lyrics(&mut found, Some("now")));
-        assert!(found.is_some());
+        let first = begin_lyrics_request(&mut store, "now");
+        let second = begin_lyrics_request(&mut store, "now");
+        finish_lyrics_request(&mut store, "now", first, Some(found.clone()));
+        assert_eq!(
+            store.lyrics.as_ref(),
+            Some(&kept),
+            "a newer request is pending"
+        );
+        assert_eq!(store.lyrics_loading_for.as_deref(), Some("now"));
+        finish_lyrics_request(&mut store, "now", second, None);
+        assert_eq!(store.lyrics.as_ref(), Some(&kept));
+        assert_eq!(store.lyrics_loading_for, None);
+
+        let request = begin_lyrics_request(&mut store, "now");
+        finish_lyrics_request(&mut store, "now", request, Some(found.clone()));
+        assert_eq!(store.lyrics.as_ref(), Some(&found));
+
+        let request = begin_lyrics_request(&mut store, "now");
+        play(&mut store, "next");
+        finish_lyrics_request(&mut store, "now", request, Some(found));
+        assert_eq!(store.lyrics, None);
+    }
+
+    #[test]
+    fn a_lyrics_event_or_new_media_outdates_the_pending_answer() {
+        use crate::state::tests::{play, test_store};
+        let (_rt, mut store) = test_store();
+        play(&mut store, "now");
+        let searched = lyric_bundle("now", true, &["la"], None);
+        let marked = LyricsBundle::instrumental("now", "user:instrumental");
+
+        let load = begin_lyrics_request(&mut store, "now");
+        let elsewhere = lyric_bundle("other", true, &["la"], None);
+        store.apply_ws_event(rytm_core::WsEvent::LyricsUpdated(elsewhere));
+        finish_lyrics_request(&mut store, "now", load, Some(searched.clone()));
+        assert_eq!(
+            store.lyrics.as_ref(),
+            Some(&searched),
+            "another track's event"
+        );
+
+        let refresh = begin_lyrics_request(&mut store, "now");
+        store.apply_ws_event(rytm_core::WsEvent::LyricsUpdated(marked.clone()));
+        assert_eq!(
+            store.lyrics_loading_for, None,
+            "the event answers the search"
+        );
+        finish_lyrics_request(&mut store, "now", refresh, Some(searched.clone()));
+        assert_eq!(store.lyrics.as_ref(), Some(&marked));
+
+        let load = begin_lyrics_request(&mut store, "now");
+        let mut snapshot = store.playback.clone();
+        snapshot.audio_media_id = Some("another-stream".into());
+        store.set_playback(snapshot);
+        assert_eq!(store.lyrics_loading_for, None, "the new media asks again");
+        finish_lyrics_request(&mut store, "now", load, Some(searched));
+        assert_eq!(store.lyrics, None);
     }
 
     #[test]
@@ -4604,6 +5006,7 @@ mod tests {
         let bundle = LyricsBundle {
             track_id: "extreme".to_owned(),
             synced: true,
+            instrumental: false,
             source: "lrclib:get".to_owned(),
             lines: vec![
                 LyricLine {

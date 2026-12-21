@@ -24,6 +24,7 @@ pub mod audio_output;
 pub mod dpapi;
 pub mod dwm;
 pub mod error;
+pub mod hardware;
 pub mod hotkeys;
 pub mod icon;
 pub mod ipc;

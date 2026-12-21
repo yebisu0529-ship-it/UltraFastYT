@@ -10,6 +10,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use rytm_core::{ApplyHardwareSetupRequest, HardwareDiagnosis};
 use rytm_core::copilot::{
     ActionReply, ActionRequest, EqReceipt, EqRequest, LocalizedSample, SAMPLES,
 };
@@ -196,6 +197,16 @@ pub fn api_router() -> Router<Arc<ServerState>> {
             get(library_cache).delete(library_clear_cache),
         )
         .route("/api/lyrics/{id}", get(lyrics))
+        .route(
+            "/api/lyrics/{id}/instrumental",
+            axum::routing::put(set_lyrics_instrumental),
+        )
+        .route("/api/tracks/{id}/chord-chart", get(get_track_chord_chart))
+        .route("/api/system/hardware", get(hardware_diagnosis))
+        .route("/api/system/hardware/apply", post(apply_hardware_setup))
+        .route("/api/sheetsage/status", get(sheetsage_status))
+        .route("/api/sheetsage/start", post(sheetsage_start))
+        .route("/api/sheetsage/stop", post(sheetsage_stop))
         .route(
             "/api/lyrics/{id}/offset",
             get(lyrics_offset).put(set_lyrics_offset),
@@ -1459,6 +1470,7 @@ async fn library_clear_cache(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 struct LyricsParams {
+    refresh: Option<bool>,
     title: Option<String>,
     artist: Option<String>,
     duration_ms: Option<u64>,
@@ -1469,12 +1481,86 @@ async fn lyrics(
     Path(id): Path<String>,
     Query(params): Query<LyricsParams>,
 ) -> Result<Json<rytm_core::LyricsBundle>, BackendError> {
+    let backend = &state.backend;
+    let bundle = if params.refresh.unwrap_or_default() {
+        backend
+            .refresh_lyrics(id, params.title, params.artist, params.duration_ms)
+            .await?
+    } else {
+        backend
+            .lyrics(id, params.title, params.artist, params.duration_ms)
+            .await?
+    };
+    Ok(Json(bundle))
+}
+
+#[derive(Deserialize)]
+struct InstrumentalBody {
+    instrumental: bool,
+}
+
+async fn set_lyrics_instrumental(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    Json(body): Json<InstrumentalBody>,
+) -> Result<Json<rytm_core::LyricsBundle>, BackendError> {
     Ok(Json(
         state
             .backend
-            .lyrics(id, params.title, params.artist, params.duration_ms)
+            .set_lyrics_instrumental(id, body.instrumental)
             .await?,
     ))
+}
+
+#[derive(Deserialize)]
+struct ChordChartParams {
+    transcribe: Option<bool>,
+}
+
+async fn get_track_chord_chart(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    Query(params): Query<ChordChartParams>,
+) -> Result<Response, BackendError> {
+    if !rytm_core::is_valid_waveform_track_id(&id) {
+        return Err(BackendError::bad_request("invalid track id"));
+    }
+    let chart = state
+        .backend
+        .track_chord_chart(id, params.transcribe.unwrap_or_default())
+        .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(chart)).into_response())
+}
+
+async fn hardware_diagnosis(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<HardwareDiagnosis>, BackendError> {
+    Ok(Json(state.backend.hardware_diagnosis().await?))
+}
+
+async fn apply_hardware_setup(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<ApplyHardwareSetupRequest>,
+) -> Result<Json<AppConfig>, BackendError> {
+    Ok(Json(state.backend.apply_hardware_setup(req).await?))
+}
+
+async fn sheetsage_status(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<rytm_core::SheetSageStatus>, BackendError> {
+    Ok(Json(state.backend.sheetsage_status().await?))
+}
+
+async fn sheetsage_start(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<rytm_core::SheetSageStatus>, BackendError> {
+    Ok(Json(state.backend.sheetsage_start().await?))
+}
+
+async fn sheetsage_stop(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<rytm_core::SheetSageStatus>, BackendError> {
+    Ok(Json(state.backend.sheetsage_stop().await?))
 }
 
 async fn lyrics_offset(

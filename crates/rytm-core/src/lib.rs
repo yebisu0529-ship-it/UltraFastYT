@@ -8,8 +8,10 @@
 //! * [`config`] — `config.toml` loading/saving (`ConfigManager`).
 //! * [`i18n`] — locale detection and core localized labels.
 
+pub mod chord_chart;
 pub mod config;
 pub mod copilot;
+pub mod hardware;
 pub mod i18n;
 pub mod palette;
 pub mod request_policy;
@@ -18,6 +20,8 @@ pub mod state;
 pub mod talk_translate;
 pub mod types;
 
+pub use chord_chart::*;
+pub use hardware::*;
 pub use signal::*;
 pub use talk_translate::*;
 pub use types::*;

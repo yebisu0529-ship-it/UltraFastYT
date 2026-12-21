@@ -337,6 +337,13 @@ fn unfiltered_rows(store: &AppStore, link: LinkQuery) -> Vec<ResultRow> {
             ControlAction::Toggle(Overlay::Copilot),
         ),
         (
+            "Hardware & Sound Setup",
+            "環境診断と音質セットアップ",
+            "hardware audio dac exclusive bluetooth cuda gpu cpu sheetsage 音質 環境診断 セットアップ 排他",
+            IconName::SlidersHorizontal,
+            ControlAction::Toggle(Overlay::HardwareSetup),
+        ),
+        (
             "Talk-style Live Translate (PLaMo)",
             "Talk風Live翻訳 (PLaMo)",
             "talk line translate plamo labs 翻訳 ライブ翻訳",
@@ -2034,5 +2041,43 @@ mod tests {
                 assert_eq!(fx.detail, expected_fx_detail);
             }
         }
+    }
+
+    #[test]
+    fn hardware_setup_is_found_by_english_and_japanese_hardware_words() {
+        use crate::i18n::Locale;
+
+        let opens_setup = |row: &ResultRow| {
+            matches!(
+                row.action,
+                Action::Control(ControlAction::Toggle(Overlay::HardwareSetup))
+            )
+        };
+        let (_rt, mut store) = test_store();
+        for (locale, title) in [
+            (Locale::En, "Hardware & Sound Setup"),
+            (Locale::Ja, "環境診断と音質セットアップ"),
+        ] {
+            store.locale = locale;
+            for query in [
+                "hardware",
+                "dac",
+                "bluetooth",
+                "cuda",
+                "音質",
+                "環境診断",
+                "排他",
+            ] {
+                store.palette_query = query.into();
+                let matched = rows_for_store(&store);
+                let row = matched
+                    .iter()
+                    .find(|row| opens_setup(row))
+                    .unwrap_or_else(|| panic!("expected the setup row for query {query}"));
+                assert_eq!(row.title, title);
+            }
+        }
+        store.palette_query = "equalizer".into();
+        assert!(!rows_for_store(&store).iter().any(opens_setup));
     }
 }

@@ -549,6 +549,7 @@ pub fn run_native_desktop(
     }
     let _ = auth_tx.send(AuthCommand::Shutdown);
     runtime.block_on(async {
+        backend.shutdown_sidecars().await;
         tokio::join!(
             wait_for_native_task(server),
             wait_for_native_task(auth),

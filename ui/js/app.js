@@ -123,7 +123,9 @@
     currentWaveformTrackId: null,
     currentWaveformRevision: -1,
     currentWaveformEpoch: null,
-    waveformFetchSeq: 0
+    waveformFetchSeq: 0,
+    chordChart: null,
+    sheetsageStatus: null
   };
 
   let popoverStudioCtrl = null;
@@ -141,6 +143,8 @@
   let snapshotSeq = 0;
   let seekSeq = 0;
   let lyricsRequest = null;
+  let chordTranscribeFor = null;
+  let chordChartGeneration = 0;
   let stageQueueActionPending = false;
   let stageQueueUserScrollUntil = 0;
   const stageMvCache = new Map();
@@ -391,11 +395,12 @@
   }
 
   function queueSettingsWrite(buildPatch, { suppressToast = false } = {}) {
-    const prevCfg = state.config ? { ...state.config } : null;
     settingsWriteChain = settingsWriteChain
       .catch(() => {})
       .then(async () => {
         if (!state.config) return null;
+        // Taken once earlier writes have settled, so a failure returns to what the server last accepted.
+        const prevCfg = { ...state.config };
         const patch = typeof buildPatch === "function" ? buildPatch(state.config) : buildPatch;
         const liveEq = getLatestEqConfig();
         const mergeLiveEq = liveEq && !(patch && Object.prototype.hasOwnProperty.call(patch, "eq"));
@@ -411,7 +416,7 @@
           state.config = { ...nextCfg, ...(saved && typeof saved === "object" ? saved : {}) };
           return state.config;
         } catch (err) {
-          if (prevCfg) state.config = prevCfg;
+          state.config = prevCfg;
           if (!suppressToast) {
             showToast("error", err?.message || RYTM.i18n.t("err_save_settings"));
           }
@@ -647,6 +652,7 @@
       RYTM.youtubeAxis.deactivate();
     } else {
       teardownStageMv();
+      RYTM.youtubeAxis.syncAmbientMode?.();
     }
     syncWaveformBridgeState({ notifyLyrics: true, notifyMini: true });
   }
@@ -675,12 +681,13 @@
     return null;
   }
 
-  function maybeAttachCornerMini() {
+  // Leaving YouTube keeps a playing video in the corner; the player's Miniplayer opens it even when paused.
+  function maybeAttachCornerMini({ evenIfPaused = false } = {}) {
     const yt = RYTM.youtubeAxis;
     const mini = document.getElementById("cornerMiniCinema");
     const slot = document.getElementById("cornerMiniVideoSlot");
     const titleEl = document.getElementById("cornerMiniTitle");
-    if (!yt || !mini || !slot || !yt.currentVideo || !yt.isBackendOrLocalPlaying?.()) return false;
+    if (!yt || !mini || !slot || !yt.currentVideo || !(evenIfPaused || yt.isBackendOrLocalPlaying?.())) return false;
     if (!yt.attachCornerMini?.(slot)) return false;
     if (titleEl) titleEl.textContent = yt.currentVideo.title || "YouTube Cinema";
     mini.classList.remove("hidden");
@@ -3061,10 +3068,12 @@
     state.sleepTimer = {
       active: nextActive,
       mode: nextMode,
+      minutes: Number(payload.minutes) || null,
       remaining_ms: nextRem,
       fading: Boolean(payload.fading)
     };
     state.lastSleepSyncAt = Date.now();
+    RYTM.youtubeAxis?.onSleepTimer?.(state.sleepTimer);
 
     if (!nextActive || nextMode === "off") {
       state.sleepSelectedPreset = "off";
@@ -3077,6 +3086,16 @@
     updateSleepTimerUi();
     if (state.sleepPopoverOpen && (prevActive !== nextActive || prevMode !== nextMode)) {
       renderSleepTimerPopover();
+    }
+  }
+
+  async function setSleepTimer(payload) {
+    if (typeof RYTM.api?.setSleepTimer !== "function") return;
+    try {
+      const next = await RYTM.api.setSleepTimer(payload);
+      if (next) applySleepTimerState(next);
+    } catch (err) {
+      showToast("error", err?.message || String(err));
     }
   }
 
@@ -3176,15 +3195,8 @@
         const chosen = presets.find((p) => p.id === btn.dataset.sleepPreset);
         if (!chosen || typeof RYTM.api?.setSleepTimer !== "function") return;
         state.sleepSelectedPreset = chosen.id;
-        try {
-          const next = await RYTM.api.setSleepTimer(chosen.payload);
-          if (next) {
-            applySleepTimerState(next);
-            if (state.sleepPopoverOpen) renderSleepTimerPopover();
-          }
-        } catch (err) {
-          showToast("error", err?.message || String(err));
-        }
+        await setSleepTimer(chosen.payload);
+        if (state.sleepPopoverOpen) renderSleepTimerPopover();
       });
     });
   }
@@ -4903,15 +4915,18 @@
 
   function renderLyricsError(request) {
     const scroller = RYTM.lyrics.container?.querySelector("#lyricsScrollerEl");
-    if (!scroller || !request.error || scroller.querySelector("#lyricsRetryBtn")) return;
+    if (!scroller || !request?.error || RYTM.lyrics.shownMode === "chord_chart" || scroller.querySelector("#lyricsRetryBtn")) return;
     scroller.innerHTML = retryBanner(tx("lyrics_load_error", "Lyrics could not be loaded.", "歌詞を読み込めませんでした。"), "lyricsRetryBtn");
     scroller.querySelector("#lyricsRetryBtn").addEventListener("click", () => loadTrackLyrics(request.track, { retry: true }));
   }
 
-  async function loadTrackLyrics(track, { retry = false } = {}) {
+  async function loadTrackLyrics(track, { retry = false, refresh = false } = {}) {
     const lyrics = RYTM.lyrics;
     if (!track?.id) {
       lyricsRequest = null;
+      chordTranscribeFor = null;
+      chordChartGeneration += 1;
+      state.chordChart = null;
       if (lyrics.currentTrackId) lyrics.loadForTrack(null);
       return;
     }
@@ -4921,24 +4936,154 @@
     }
     const request = { track };
     lyricsRequest = request;
+    const previous = refresh ? lyrics.bundle : null;
     lyrics.setLoading(track);
+    if (!retry) {
+      chordTranscribeFor = null;
+      chordChartGeneration += 1;
+      state.chordChart = null;
+      loadTrackChordChart(track.id);
+    }
     try {
       const known = withKnownDuration(track);
-      const bundle = await RYTM.api.getLyrics(known.id, known.title, known.artist, known.duration_ms);
+      const bundle = await RYTM.api.getLyrics(known.id, known, { refresh });
       if (lyricsRequest !== request) return;
       lyrics.bundle = bundle;
     } catch (err) {
       if (lyricsRequest !== request) return;
-      request.error = true;
       console.warn("Lyrics could not load", err);
+      if (previous) {
+        lyrics.bundle = previous;
+        showToast("error", RYTM.i18n.t("lyrics_load_error"));
+      } else {
+        request.error = true;
+      }
     } finally {
       if (lyricsRequest === request) {
         lyrics.loading = false;
         lyrics.lastPositionMs = getInterpolatedPosMs();
         lyrics.render();
         renderLyricsError(request);
+        ensureChordTranscription();
       }
     }
+  }
+
+  function applyLyricsBundle(bundle) {
+    const lyrics = RYTM.lyrics;
+    if (!bundle?.track_id || bundle.track_id !== lyrics.currentTrackId) return;
+    if (JSON.stringify(bundle) !== JSON.stringify(lyrics.bundle)) {
+      if (lyricsRequest?.track.id === bundle.track_id) lyricsRequest = { track: lyricsRequest.track };
+      lyrics.bundle = bundle;
+      lyrics.loading = false;
+      lyrics.render?.();
+    }
+    ensureChordTranscription();
+  }
+
+  function applyChordChartUpdate(update) {
+    if (!update?.track_id || update.track_id !== RYTM.lyrics.currentTrackId) return;
+    const known = state.chordChart;
+    if (known?.track_id === update.track_id && known.chart && !update.chart) return;
+    state.chordChart = update;
+    RYTM.lyrics.setChordChart?.(update);
+  }
+
+  function onChordChartUpdated(update) {
+    if (update?.track_id === RYTM.lyrics.currentTrackId) chordChartGeneration += 1;
+    applyChordChartUpdate(update);
+    if (update?.stage === "failed") refreshSheetSageStatus();
+  }
+
+  async function loadTrackChordChart(trackId, { transcribe = false } = {}) {
+    if (typeof RYTM.api?.getTrackChordChart !== "function") return;
+    const generation = chordChartGeneration;
+    try {
+      const update = await RYTM.api.getTrackChordChart(trackId, transcribe);
+      if (generation !== chordChartGeneration) return;
+      applyChordChartUpdate(update);
+      if (!transcribe) ensureChordTranscription();
+    } catch (err) {
+      console.warn("Chord chart could not load", err);
+      if (transcribe && generation === chordChartGeneration) {
+        applyChordChartUpdate({ track_id: trackId, stage: "failed", message: err?.message || String(err) });
+      }
+    }
+  }
+
+  function ensureChordTranscription({ force = false } = {}) {
+    const lyrics = RYTM.lyrics;
+    const id = lyrics?.currentTrackId;
+    if (!id || !state.config?.sheetsage?.enabled || state.sheetsageStatus?.installed === false) return;
+    if (!force) {
+      if (chordTranscribeFor === id || lyrics.effectiveMode?.() !== "chord_chart") return;
+      const known = state.chordChart?.track_id === id ? state.chordChart : null;
+      if (known && (known.chart || known.stage !== "ready")) return;
+    }
+    chordTranscribeFor = id;
+    loadTrackChordChart(id, { transcribe: true });
+  }
+
+  function stageLyricsStyle() {
+    const stage = state.config?.stage;
+    return (RYTM.lyrics?.focusMode ? stage?.focus_lyrics : stage?.lyrics) === "chord_chart" ? "chord_chart" : "calm";
+  }
+
+  function pushSheetSageState() {
+    RYTM.lyrics?.setSheetSageState?.(state.config?.sheetsage, state.sheetsageStatus);
+  }
+
+  function syncChordPanel() {
+    pushSheetSageState();
+    RYTM.lyrics?.setDisplayMode?.(stageLyricsStyle());
+    ensureChordTranscription();
+  }
+
+  async function refreshSheetSageStatus() {
+    if (typeof RYTM.api?.getSheetSageStatus !== "function") return;
+    try {
+      state.sheetsageStatus = await RYTM.api.getSheetSageStatus();
+    } catch (err) {
+      state.sheetsageStatus = null;
+      console.warn("SheetSage2 status could not load", err);
+    }
+    pushSheetSageState();
+  }
+
+  function onLyricsModeChange(mode) {
+    const key = RYTM.lyrics.focusMode ? "focus_lyrics" : "lyrics";
+    queueSettingsWrite((cfg) => {
+      const stored = cfg.stage?.[key];
+      const next = mode === "chord_chart" || stored === "chord_chart" ? mode : stored;
+      return { stage: { ...cfg.stage, ...(next ? { [key]: next } : {}) } };
+    }).catch(() => {});
+    if (mode === "chord_chart") ensureChordTranscription();
+    else renderLyricsError(lyricsRequest);
+  }
+
+  async function setTrackInstrumental(instrumental) {
+    const id = RYTM.lyrics.currentTrackId;
+    if (!id) return;
+    try {
+      applyLyricsBundle(await RYTM.api.setLyricsInstrumental(id, instrumental));
+    } catch (err) {
+      showToast("error", err?.message || String(err));
+    }
+  }
+
+  async function enableSheetSage() {
+    try {
+      await queueSettingsWrite((cfg) => ({ sheetsage: { ...cfg.sheetsage, enabled: true } }));
+    } catch (_) {
+      return;
+    }
+    await refreshSheetSageStatus();
+    ensureChordTranscription({ force: true });
+  }
+
+  async function recheckSheetSage() {
+    await refreshSheetSageStatus();
+    ensureChordTranscription({ force: true });
   }
 
   function renderStageView() {
@@ -5023,8 +5168,18 @@
         state.stageLyricsFocus = Boolean(flag);
         el.querySelector(".stage-grid")?.classList.toggle("lyrics-focus", state.stageLyricsFocus);
         renderStageQueuePanel();
-      }
+        syncChordPanel();
+      },
+      onModeChange: onLyricsModeChange,
+      onRefreshLyrics: () => {
+        if (lyricsRequest) loadTrackLyrics(lyricsRequest.track, { retry: true, refresh: true });
+      },
+      onToggleInstrumental: setTrackInstrumental,
+      onEnableSheetSage: enableSheetSage,
+      onRetryChordChart: () => ensureChordTranscription({ force: true }),
+      onRecheckSheetSage: recheckSheetSage
     });
+    syncChordPanel();
     loadTrackLyrics(tr);
     el.querySelector("#lyricsStageMount")?.addEventListener("pointerdown", (e) => {
       if (e.target.closest(".lyrics-scroller")) RYTM.lyrics.userScrollUntil = Date.now() + 4200;
@@ -6611,6 +6766,368 @@
     return true;
   }
 
+  const hardwareProfiles = ["bit_perfect", "studio_balanced", "wireless_safe"];
+  let hardwareSetupGeneration = 0;
+  let hardwareSetup = null;
+
+  function detectActiveAudioProfile(config, device) {
+    if (Boolean(config?.wasapi_exclusive) && Boolean(config?.eq?.pure_direct)) return "bit_perfect";
+    if (device?.interface_kind === "bluetooth" && config?.bluetooth_music_mode !== false) return "wireless_safe";
+    return "studio_balanced";
+  }
+
+  function hardwareSetupTiers({ os, arch, sheetsage_install_commands: commands }) {
+    const tiers = [];
+    if (os === "windows" || os === "linux") {
+      tiers.push(...["cuda128", "cuda126"].filter((tier) => commands?.[tier]));
+    }
+    if (os === "macos" && arch === "aarch64" && commands?.mps) tiers.push("mps");
+    return [...tiers, "cpu", "skip_lightweight"];
+  }
+
+  function hardwareSetupCommand(diagnosis, tier) {
+    const { installed, device } = diagnosis.sheetsage_status || {};
+    const installedDevice = String(device || "").trim().toLowerCase();
+    const matches = tier.startsWith("cuda")
+      ? /^cuda(?::\d+)?$/.test(installedDevice) || installedDevice === tier
+      : installedDevice === tier;
+    return tier !== "skip_lightweight" && (!installed || (installedDevice && !matches))
+      ? diagnosis.sheetsage_install_commands?.[tier]
+      : null;
+  }
+
+  function updateSetupScrollAffordance(body) {
+    body.classList.toggle("has-more-content", body.scrollHeight - body.scrollTop - body.clientHeight > 1);
+  }
+
+  function renderHardwareSetupModal() {
+    const modal = document.getElementById("setupModal");
+    if (!hardwareSetup || !modal?.classList.contains("open")) return;
+    const body = modal.querySelector("#setupModalBody");
+    const card = modal.querySelector(".setup-modal-card");
+    const footer = modal.querySelector(".setup-modal-footer");
+    const focusId = modal.contains(document.activeElement) ? document.activeElement?.id : null;
+    const t = RYTM.i18n.t;
+    const label = (key, vars) => escapeHtml(t(key, vars));
+    const { diagnosis, draft, loading, saving } = hardwareSetup;
+    const disabled = saving || loading ? "disabled" : "";
+    const recommended = `<span class="tag-pill setup-recommended">${label("setup_recommended")}</span>`;
+    const gib = (mb) => Math.round(mb / 1024);
+    const khz = (hz) => hz / 1000;
+
+    const scrollTop = body.scrollTop;
+    if (saving) {
+      card.setAttribute("aria-busy", "true");
+      card.focus();
+    } else {
+      card.removeAttribute("aria-busy");
+    }
+    footer.innerHTML = `
+      <button class="btn" id="setupKeepCurrent" type="button" ${saving ? "disabled" : ""}>${label("setup_keep")}</button>
+      <button class="btn btn-accent" id="setupApply" type="button" ${!diagnosis || disabled ? "disabled" : ""}>${label("setup_apply")}</button>`;
+    modal.querySelector("#setupModalClose").disabled = saving;
+    footer.querySelector("#setupKeepCurrent").addEventListener("click", dismissHardwareSetup);
+    footer.querySelector("#setupApply").addEventListener("click", applyHardwareSetup);
+    body.innerHTML = `<p class="setup-assurance-banner">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false">
+        <path d="M12 22s7-3 7-10V5l-7-3-7 3v7c0 7 7 10 7 10Z"/><path d="m9 12 2 2 4-4"/>
+      </svg>
+      <span>${label("setup_assurance")}</span>
+    </p>`;
+    if (!diagnosis) {
+      body.insertAdjacentHTML("beforeend", loading
+        ? `<p role="status">${label("setup_loading")}</p>`
+        : `<div class="setup-callout" role="alert">${label("setup_load_error")}
+            <button class="btn btn-sm" id="setupRetry" type="button">${label("common_retry")}</button>
+          </div>`);
+      body.querySelector("#setupRetry")?.addEventListener("click", loadHardwareDiagnosis);
+    } else {
+      const device = diagnosis.active_audio_device;
+      const deviceDetails = device ? [
+        device.name,
+        device.mix_rate_hz && `${khz(device.mix_rate_hz)} kHz`,
+        device.mix_channels === 2 ? t("setup_stereo") : device.mix_channels === 1 ? t("setup_mono")
+          : device.mix_channels && t("setup_channels", { count: device.mix_channels }),
+        device.supports_exclusive && t("setup_exclusive"),
+        device.interface_kind === "bluetooth" && "Bluetooth"
+      ].filter(Boolean).join(" · ") : t("setup_no_output");
+      const gpuDetails = (diagnosis.gpus || []).filter((gpu) => gpu.vendor !== "none").map((gpu) => [
+        gpu.name,
+        gpu.vram_mb != null && t("setup_vram", { size: gib(gpu.vram_mb) }),
+        gpu.compute_capability && t("setup_compute", { version: gpu.compute_capability.join(".") })
+      ].filter(Boolean).join(" / "));
+      const osNames = { windows: "Windows", macos: "macOS", linux: "Linux" };
+      const pcDetails = [
+        ["setup_system", `${osNames[diagnosis.os] || diagnosis.os} ${diagnosis.arch}`],
+        ["setup_cpu", [diagnosis.cpu_brand, t("setup_cores", { count: diagnosis.logical_cores })].filter(Boolean).join(" · ")],
+        ["setup_ram", `${gib(diagnosis.total_ram_mb)} GiB`],
+        ["setup_disk", `${gib(diagnosis.free_disk_mb)} GiB`],
+        ["setup_gpu", gpuDetails.length ? gpuDetails.join(" · ") : t("setup_gpu_none")]
+      ];
+      const devices = diagnosis.audio_devices || [];
+      const offlineDevice = draft.device && !devices.some(({ id }) => id === draft.device);
+      const command = hardwareSetupCommand(diagnosis, draft.tier);
+      const status = diagnosis.sheetsage_status;
+      const unloadHint = draft.unloadSecs > 0
+        ? label("setup_unload_hint", { minutes: draft.unloadSecs / 60 })
+        : label("setup_unload_off_hint");
+      body.insertAdjacentHTML("beforeend", `
+        <section class="setup-section" aria-labelledby="setupAudioTitle">
+          <h3 id="setupAudioTitle">${label("setup_audio")}</h3>
+          <p class="setup-spec-summary">${escapeHtml(deviceDetails)}</p>
+          <div class="setup-device-row">
+            <label for="setupAudioDevice">${label("audio_device")}</label>
+            <select class="tb-pill-btn" id="setupAudioDevice" ${disabled}>
+              <option value="" ${draft.device ? "" : "selected"}>${label("setup_follow_default")}</option>
+              ${offlineDevice ? `<option value="${escapeAttr(draft.device)}" selected>${label("setup_device_offline", { device: draft.device })}</option>` : ""}
+              ${devices.map(({ id, name }) => `<option value="${escapeAttr(id)}" ${id === draft.device ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}
+            </select>
+            <button class="btn btn-sm" id="setupRefresh" type="button" ${disabled}>${label("setup_refresh")}</button>
+          </div>
+          ${loading ? `<p role="status">${label("setup_loading")}</p>` : ""}
+          ${hardwareSetup.loadError ? `<p class="setup-callout" role="alert">${label("setup_load_error")}</p>` : ""}
+          ${diagnosis.os_mix_resample_hint_hz && draft.profile !== "bit_perfect" ? `
+            <p class="setup-callout" id="setupResample">${label("setup_resample", {
+              source: khz(diagnosis.os_mix_resample_hint_hz)
+            })}</p>` : ""}
+          ${diagnosis.bluetooth_handsfree_warning ? `<p class="setup-callout" id="setupHandsFree">${label("setup_handsfree")}</p>` : ""}
+          <div class="setup-profile-grid" role="group" aria-label="${label("setup_audio")}">
+            ${hardwareProfiles.map((profile) => `
+              <button class="setup-profile-card" id="setupProfile-${profile}" type="button"
+                      aria-pressed="${draft.profile === profile}" ${disabled}>
+                <span class="setup-option-heading">
+                  <strong>${label(`setup_profile_${profile}`)}</strong>
+                  ${diagnosis.recommended_audio_profile === profile ? recommended : ""}
+                </span>
+                <small>${label(`setup_profile_${profile}_hint`)}</small>
+              </button>`).join("")}
+          </div>
+        </section>
+        <section class="setup-section" aria-labelledby="setupPcTitle">
+          <h3 id="setupPcTitle">${label("setup_pc")}</h3>
+          <dl class="setup-spec-table">
+            ${pcDetails.map(([key, value]) => `<dt>${label(key)}</dt><dd>${escapeHtml(value)}</dd>`).join("")}
+          </dl>
+          <div class="setup-tier-list" role="group" aria-labelledby="setupPcTitle">
+            ${hardwareSetupTiers(diagnosis).map((tier) => `
+              <label class="setup-tier-option">
+                <input type="radio" name="setupTier" id="setupTier-${tier}" ${draft.tier === tier ? "checked" : ""} ${disabled}>
+                <span class="setup-tier-copy">
+                  <span class="setup-option-heading">
+                    <strong>${label(`setup_tier_${tier}`)}</strong>
+                    ${diagnosis.recommended_sheetsage_tier === tier ? recommended : ""}
+                  </span>
+                  <small>${label(`setup_tier_${tier}_hint`)}</small>
+                </span>
+              </label>`).join("")}
+          </div>
+          ${command ? `<p class="setup-spec-summary">${status?.installed
+            ? label("setup_engine_installed", { device: status.device })
+            : label("setup_engine_missing")}</p>
+          <div class="setup-cmd-box">
+            <code>${escapeHtml(command)}</code>
+            <button class="btn btn-sm" id="setupCopy" type="button" ${disabled}>${label("setup_copy")}</button>
+          </div>` : ""}
+          <p class="setup-spec-summary">${label("setup_license", {
+            license: status?.license || t("setup_license_fallback")
+          })}</p>
+          <label class="setup-unload-row">
+            <input type="checkbox" id="setupIdleUnload" ${draft.unloadSecs > 0 ? "checked" : ""} ${disabled}>
+            <span><strong>${label("setup_unload")}</strong><small>${unloadHint}</small></span>
+          </label>
+        </section>`);
+      body.querySelector("#setupRefresh").addEventListener("click", loadHardwareDiagnosis);
+      body.querySelector("#setupAudioDevice").addEventListener("change", (event) => {
+        draft.device = event.target.value;
+        draft.deviceChanged = true;
+      });
+      hardwareProfiles.forEach((profile) => {
+        body.querySelector(`#setupProfile-${profile}`).addEventListener("click", () => {
+          draft.profile = profile;
+          renderHardwareSetupModal();
+        });
+      });
+      hardwareSetupTiers(diagnosis).forEach((tier) => {
+        body.querySelector(`#setupTier-${tier}`).addEventListener("change", () => {
+          draft.tier = tier;
+          renderHardwareSetupModal();
+        });
+      });
+      body.querySelector("#setupIdleUnload").addEventListener("change", (event) => {
+        draft.unloadSecs = event.target.checked ? 300 : 0;
+        draft.idleUnloadDirty = true;
+        renderHardwareSetupModal();
+      });
+      body.querySelector("#setupCopy")?.addEventListener("click", async () => {
+        try {
+          if (!navigator.clipboard?.writeText) throw new Error(t("setup_copy_error"));
+          await navigator.clipboard.writeText(command);
+          showToast("info", t("setup_copied"));
+        } catch (_) {
+          showToast("error", t("setup_copy_error"));
+        }
+      });
+    }
+    body.scrollTop = scrollTop;
+    updateSetupScrollAffordance(body);
+    if (saving) return;
+    const previousFocus = focusId && document.getElementById(focusId);
+    if (previousFocus && !previousFocus.disabled) previousFocus.focus({ preventScroll: true });
+    else if (!modal.contains(document.activeElement) || document.activeElement === card) {
+      (body.querySelector("#setupRetry") || modal.querySelector("#setupModalClose")).focus();
+    }
+  }
+
+  async function loadHardwareDiagnosis() {
+    const generation = ++hardwareSetupGeneration;
+    hardwareSetup.loading = true;
+    hardwareSetup.loadError = false;
+    renderHardwareSetupModal();
+    try {
+      const diagnosis = await RYTM.api.getHardwareDiagnosis();
+      if (generation !== hardwareSetupGeneration) return;
+      if (!hardwareProfiles.includes(diagnosis?.recommended_audio_profile)) {
+        throw new Error("Invalid hardware diagnosis");
+      }
+      const config = state.config;
+      const tiers = hardwareSetupTiers(diagnosis);
+      const recommendedTier = tiers.includes(diagnosis.recommended_sheetsage_tier)
+        ? diagnosis.recommended_sheetsage_tier : "cpu";
+      const draft = hardwareSetup.draft || {
+        profile: config?.hardware_setup_completed === false
+          ? diagnosis.recommended_audio_profile
+          : config?.audio_profile || detectActiveAudioProfile(config, diagnosis.active_audio_device),
+        tier: config?.sheetsage?.preferred_tier || recommendedTier,
+        device: config?.audio_output_device || "",
+        deviceChanged: false,
+        unloadSecs: config?.sheetsage?.idle_unload_secs ?? 300,
+        idleUnloadDirty: false
+      };
+      if (!hardwareProfiles.includes(draft.profile)) {
+        draft.profile = detectActiveAudioProfile(config, diagnosis.active_audio_device);
+      }
+      if (!tiers.includes(draft.tier)) draft.tier = recommendedTier;
+      hardwareSetup.draft = draft;
+      hardwareSetup.diagnosis = diagnosis;
+    } catch (_) {
+      if (generation !== hardwareSetupGeneration) return;
+      hardwareSetup.loadError = true;
+    }
+    if (generation !== hardwareSetupGeneration) return;
+    hardwareSetup.loading = false;
+    renderHardwareSetupModal();
+  }
+
+  function openHardwareSetupModal() {
+    const modal = document.getElementById("setupModal");
+    if (!modal || modal.classList.contains("open")) return;
+    const settings = document.querySelector("#settingsModal.open");
+    hardwareSetup = { settingsToRestore: settings && !settings.hasAttribute("inert") ? settings : null };
+    openModal(modal);
+    hardwareSetup.settingsToRestore?.setAttribute("inert", "");
+    return loadHardwareDiagnosis();
+  }
+
+  function closeHardwareSetupModal({ dismiss = false } = {}) {
+    const modal = document.getElementById("setupModal");
+    if (!modal?.classList.contains("open") || hardwareSetup?.saving) return;
+    if (dismiss && state.config?.hardware_setup_completed === false) return dismissHardwareSetup();
+    ++hardwareSetupGeneration;
+    hardwareSetup?.settingsToRestore?.removeAttribute("inert");
+    hardwareSetup = null;
+    modal.querySelector(".setup-modal-card").removeAttribute("aria-busy");
+    closeModal(modal);
+  }
+
+  function dismissHardwareSetup() {
+    return saveHardwareSetup(() => ({ dismiss_only: true }));
+  }
+
+  function applyHardwareSetup() {
+    const { draft, diagnosis } = hardwareSetup;
+    if (!draft || hardwareSetup.loading) return;
+    return saveHardwareSetup(() => {
+      const firstRun = state.config?.hardware_setup_completed === false;
+      return {
+        dismiss_only: false,
+        audio_profile: draft.profile,
+        set_audio_output_device: draft.deviceChanged,
+        audio_output_device: draft.device || null,
+        sheetsage_tier: draft.tier,
+        enable_sheetsage: draft.tier !== "skip_lightweight" &&
+          ((firstRun && Boolean(diagnosis.sheetsage_status?.installed)) || Boolean(state.config?.sheetsage?.enabled)),
+        ...(firstRun || draft.idleUnloadDirty ? { sheetsage_idle_unload_secs: draft.unloadSecs } : {})
+      };
+    });
+  }
+
+  async function saveHardwareSetup(buildRequest) {
+    if (!hardwareSetup || hardwareSetup.saving) return;
+    hardwareSetup.saving = true;
+    renderHardwareSetupModal();
+    const write = settingsWriteChain.catch(() => {}).then(async () => {
+      const request = buildRequest();
+      const saved = await RYTM.api.applyHardwareSetup(request);
+      state.config = { ...state.config, ...saved };
+      if (!request.dismiss_only && saved?.eq) {
+        if (state.snapshot) state.snapshot.eq = saved.eq;
+        RYTM.eqStudio?.setEq?.(saved.eq, state.view === "eq");
+      }
+      return request;
+    });
+    settingsWriteChain = write;
+    let request;
+    try {
+      request = await write;
+    } catch (_) {
+      hardwareSetup.saving = false;
+      renderHardwareSetupModal();
+      showToast("error", RYTM.i18n.t("setup_save_error"));
+      return;
+    }
+    hardwareSetup.saving = false;
+    const diagnosis = hardwareSetup.diagnosis;
+    closeHardwareSetupModal();
+    if (request.dismiss_only) return;
+    syncHardwareSetupSettings(diagnosis);
+    updatePlaybackInfoPanel();
+    syncChordPanel();
+    showToast("info", RYTM.i18n.t("setup_applied"));
+  }
+
+  function syncHardwareSetupSettings(diagnosis) {
+    const modal = document.getElementById("settingsModal");
+    if (!modal?.classList.contains("open")) return;
+    const config = state.config;
+    const badge = modal.querySelector("#cfgAudioProfileBadge");
+    if (badge) {
+      badge.hidden = !config.audio_profile;
+      badge.textContent = config.audio_profile ? RYTM.i18n.t(`setup_profile_${config.audio_profile}`) : "";
+    }
+    const select = modal.querySelector("#cfgAudioDevice");
+    const id = config.audio_output_device || "default";
+    if (select) {
+      if (!Array.from(select.options).some((option) => option.value === id)) {
+        const option = document.createElement("option");
+        option.value = id;
+        option.textContent = diagnosis.audio_devices?.find((device) => device.id === id)?.name || id;
+        select.append(option);
+      }
+      select.value = id;
+    }
+    for (const [selector, enabled] of [
+      ["#cfgWasapiExclusive", Boolean(config.wasapi_exclusive)],
+      ["#cfgBluetoothMusic", config.bluetooth_music_mode !== false],
+      ["#cfgSheetSage", Boolean(config.sheetsage?.enabled)]
+    ]) {
+      const control = modal.querySelector(selector);
+      control?.classList.toggle("on", enabled);
+      control?.setAttribute("aria-checked", String(enabled));
+    }
+    const unload = modal.querySelector("#cfgSheetSageIdleUnload");
+    if (unload) unload.value = String(config.sheetsage?.idle_unload_secs ?? 300);
+  }
+
   function closeShortcutsModal() {
     closeModal(document.getElementById("shortcutsModal"));
   }
@@ -6621,13 +7138,18 @@
 
   function handleModalKey(e) {
     if (e.isComposing || e.keyCode === 229) return false;
-    const modal = document.querySelector("#settingsModal.open, #shortcutsModal.open");
+    const modal = document.querySelector("#setupModal.open")
+      || document.querySelector("#settingsModal.open, #shortcutsModal.open");
     if (!modal) return false;
     const openPalette = isPaletteShortcut(e);
     const unmodifiedEscape = e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey;
     if (openPalette || unmodifiedEscape) {
       e.preventDefault();
       if (e.repeat) return true;
+      if (modal.id === "setupModal") {
+        if (unmodifiedEscape) closeHardwareSetupModal({ dismiss: true });
+        return true;
+      }
       if (modal.id === "settingsModal") closeSettingsModal();
       else closeShortcutsModal();
       if (openPalette) RYTM.commandPalette?.open?.();
@@ -6679,6 +7201,11 @@
     const densityVal = normalizeDensityId(c.ui_density);
     const glassMode = normalizeGlassMode(c.glass_mode);
     const waveformFxVal = normalizeWaveformFxMode(c.waveform_fx_mode);
+    const sheetsageSwitches = [
+      ["cfgSheetSage", "settings_sheetsage_enabled", Boolean(c.sheetsage?.enabled), "settings_sheetsage_enabled_hint"],
+      ["cfgSheetSageAutoSwitch", "settings_sheetsage_auto_switch", c.sheetsage?.auto_switch_no_lyrics !== false],
+      ["cfgSheetSagePrefetch", "settings_sheetsage_prefetch", c.sheetsage?.prefetch_next !== false]
+    ];
     const sp = state.signalPath || state.snapshot?.signal_path || null;
     const lm = state.loudness || state.snapshot?.loudness || null;
 
@@ -6732,6 +7259,10 @@
       </div>` : ""}
 
       <section class="settings-audio" aria-labelledby="cfgOutputTitle">
+        <div class="setup-settings-actions">
+          <span class="tag-pill accent" id="cfgAudioProfileBadge" ${c.audio_profile ? "" : "hidden"}>${c.audio_profile ? escapeHtml(t(`setup_profile_${c.audio_profile}`)) : ""}</span>
+          <button class="btn btn-sm" id="cfgAudioHardwareSetup" type="button">${escapeHtml(t("setup_open"))}</button>
+        </div>
         <div class="output-now">
           <span id="cfgOutputTitle">${escapeHtml(t("output_current"))}</span>
           <div class="output-reading" role="status">
@@ -6822,6 +7353,38 @@
           <option value="off" ${waveformFxVal === "off" ? "selected" : ""}>${escapeHtml(t("waveform_fx_off"))}</option>
         </select>
       </div>
+
+      <section class="control-card settings-sheetsage" aria-labelledby="cfgSheetSageTitle">
+        <div class="control-card-head">
+          <span id="cfgSheetSageTitle">${escapeHtml(t("settings_sheetsage_title"))}</span>
+          <span class="tag-pill">${escapeHtml(t("settings_sheetsage_labs"))}</span>
+        </div>
+        ${sheetsageSwitches.map(([id, labelKey, on, hintKey]) => `
+          <div class="settings-row">
+            <div>
+              <label for="${id}">${escapeHtml(t(labelKey))}</label>
+              ${hintKey ? `<small id="${id}Hint">${escapeHtml(t(hintKey))}</small>` : ""}
+            </div>
+            <button class="switch ${on ? "on" : ""}" id="${id}" data-cfg-switch type="button" role="switch" ${hintKey ? `aria-describedby="${id}Hint"` : ""} aria-checked="${on}"></button>
+          </div>
+        `).join("")}
+        <div class="settings-row">
+          <div>
+            <span id="cfgSheetSageStatus" role="status">${escapeHtml(t("settings_sheetsage_checking"))}</span>
+            <small id="cfgSheetSageDetail"></small>
+          </div>
+          <button class="btn btn-sm hidden" id="cfgSheetSageEngine" type="button"></button>
+        </div>
+        <div class="settings-row">
+          <label for="cfgSheetSageIdleUnload">${escapeHtml(t("setup_unload"))}</label>
+          <select class="tb-pill-btn" id="cfgSheetSageIdleUnload">
+            ${[0, 300, 900].map((seconds) => `<option value="${seconds}" ${(c.sheetsage?.idle_unload_secs ?? 300) === seconds ? "selected" : ""}>${escapeHtml(seconds ? t("setup_unload_minutes", { count: seconds / 60 }) : t("setup_unload_off"))}</option>`).join("")}
+          </select>
+        </div>
+        <div class="setup-settings-actions">
+          <button class="btn btn-sm" id="cfgSheetSageHardwareSetup" type="button">${escapeHtml(t("setup_open"))}</button>
+        </div>
+      </section>
 
       <div class="settings-row">
         <label for="cfgCacheMax">${escapeHtml(t("setting_cache_max"))}</label>
@@ -6926,6 +7489,22 @@
     });
 
     const deviceSelect = body.querySelector("#cfgAudioDevice");
+    body.querySelector("#cfgAudioHardwareSetup")?.addEventListener("click", openHardwareSetupModal);
+    body.querySelector("#cfgSheetSageHardwareSetup")?.addEventListener("click", openHardwareSetupModal);
+    body.querySelector("#cfgSheetSageIdleUnload")?.addEventListener("change", async (event) => {
+      const select = event.target;
+      const idle_unload_secs = Number(select.value);
+      select.disabled = true;
+      try {
+        await queueSettingsWrite((config) => ({
+          sheetsage: { ...config.sheetsage, idle_unload_secs }
+        }));
+      } catch (_) {
+        select.value = String(state.config?.sheetsage?.idle_unload_secs ?? 300);
+      } finally {
+        select.disabled = false;
+      }
+    });
     const refreshSettingsCacheCard = async () => {
       const summaryEl = body.querySelector("#settingsCacheSummary");
       const dirEl = body.querySelector("#settingsCacheDir");
@@ -6961,6 +7540,44 @@
       }
     });
 
+    const renderSheetSageEngine = () => {
+      const line = body.querySelector("#cfgSheetSageStatus");
+      const engine = body.querySelector("#cfgSheetSageEngine");
+      if (!line || !engine) return;
+      const status = state.sheetsageStatus;
+      let activity = "";
+      if (status?.installed) {
+        if (status.busy) activity = t("settings_sheetsage_busy");
+        else activity = status.running ? t("settings_sheetsage_running") : t("settings_sheetsage_stopped");
+      }
+      line.textContent = status
+        ? [t(status.installed ? "settings_sheetsage_installed" : "settings_sheetsage_missing"), activity, status.device, status.license]
+          .filter(Boolean).join(" · ")
+        : t("settings_sheetsage_unavailable");
+      const detail = body.querySelector("#cfgSheetSageDetail");
+      if (detail) detail.textContent = status?.error || (status && !status.installed ? status.install_hint || "" : "");
+      engine.textContent = status?.running ? t("settings_sheetsage_stop") : t("settings_sheetsage_start");
+      engine.classList.toggle("hidden", !status?.installed || (status.running && !status.managed_by_app));
+    };
+
+    body.querySelector("#cfgSheetSageEngine")?.addEventListener("click", async (e) => {
+      const button = e.currentTarget;
+      const stopping = Boolean(state.sheetsageStatus?.running);
+      button.disabled = true;
+      try {
+        state.sheetsageStatus = await (stopping ? RYTM.api.stopSheetSage() : RYTM.api.startSheetSage());
+        pushSheetSageState();
+        if (!stopping && !state.sheetsageStatus?.running) {
+          setTimeout(() => refreshSheetSageStatus().then(renderSheetSageEngine), 3000);
+        }
+      } catch (err) {
+        showToast("error", err?.message || String(err));
+      }
+      button.disabled = false;
+      renderSheetSageEngine();
+    });
+    refreshSheetSageStatus().then(renderSheetSageEngine);
+
     const save = footer.querySelector("#cfgSaveBtn");
     save.addEventListener("click", async () => {
       const selectedDevice = deviceSelect.value === "default" ? null : deviceSelect.value || c.audio_output_device || null;
@@ -6987,6 +7604,11 @@
         tray_hibernate_webview: body.querySelector("#cfgTray").classList.contains("on"),
         hide_shorts: body.querySelector("#cfgShorts").classList.contains("on"),
         waveform_fx_mode: normalizeWaveformFxMode(body.querySelector("#cfgWaveformFx")?.value || state.config?.waveform_fx_mode),
+        sheetsage: {
+          enabled: Boolean(body.querySelector("#cfgSheetSage")?.classList.contains("on")),
+          auto_switch_no_lyrics: Boolean(body.querySelector("#cfgSheetSageAutoSwitch")?.classList.contains("on")),
+          prefetch_next: Boolean(body.querySelector("#cfgSheetSagePrefetch")?.classList.contains("on"))
+        },
         auto_check_updates: body.querySelector("#cfgAutoCheckUpdates")?.classList.contains("on") ?? (state.config?.auto_check_updates !== false),
         update_include_prereleases: body.querySelector("#cfgUpdatePrereleases")?.classList.contains("on") ?? (state.config?.update_include_prereleases !== false),
         cache_max_mb: Math.max(128, Number(body.querySelector("#cfgCacheMax").value) || 2048)
@@ -6995,7 +7617,10 @@
       save.disabled = true;
       let saved = null;
       try {
-        saved = await queueSettingsWrite(patch);
+        saved = await queueSettingsWrite((config) => ({
+          ...patch,
+          sheetsage: { ...config.sheetsage, ...patch.sheetsage }
+        }));
       } catch (_) {
         save.disabled = false;
         return;
@@ -7013,6 +7638,7 @@
       RYTM.youtubeAxis.setConfig(effective);
       syncAxisVisibility();
       updateLangButton();
+      syncChordPanel();
       if (RYTM.i18n.getLocale() !== prevLocale) {
         if (state.axis === "youtube") {
           RYTM.youtubeAxis.refreshShellI18n?.();
@@ -7065,7 +7691,19 @@
     const body = document.getElementById("shortcutsBody");
     if (!modal || !body) return;
     const t = RYTM.i18n.t;
-    const rows = [
+    const youtubeRows = state.axis === "youtube" && RYTM.youtubeAxis?.shortcutRows ? [
+      ...RYTM.youtubeAxis.shortcutRows(),
+      [t("shortcut_handoff_music"), "Shift+M"],
+      [t("shortcut_talk_translate"), "Ctrl+Shift+L"],
+      [t("shortcut_queue"), "Q"],
+      [t("yt_key_search"), "/"],
+      [t("shortcut_cmd_palette"), "Ctrl+K"],
+      [t("shortcut_ai_copilot"), "Ctrl+J"],
+      [t("shortcut_share_time"), "Ctrl+Shift+C"],
+      [t("shortcut_help"), "?"],
+      [t("shortcut_close"), "Esc"]
+    ] : null;
+    const rows = youtubeRows || [
       [t("shortcut_cmd_palette"), "Ctrl+K / /"],
       [t("shortcut_ai_copilot"), "Ctrl+J"],
       [t("shortcut_play_pause"), "Space"],
@@ -8000,6 +8638,8 @@
     openThemeStudio,
     openTrackMenu,
     openSettingsModal,
+    openHardwareSetupModal,
+    closeHardwareSetupModal,
     isRecommendationHidden,
     hideRecommendationButton,
     onHideRecommendationClick,
@@ -8180,7 +8820,7 @@
 
     // Global Ctrl+V URL paste (outside editable controls)
     window.addEventListener("paste", (e) => {
-      if (document.querySelector("#settingsModal.open, #shortcutsModal.open, dialog[open]")) return;
+      if (document.querySelector("#setupModal.open, #settingsModal.open, #shortcutsModal.open, dialog[open]")) return;
       const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)
         || Boolean(document.activeElement?.isContentEditable);
       if (typing || RYTM.commandPalette.isOpen()) return;
@@ -8470,6 +9110,18 @@
     document.getElementById("settingsModal")?.addEventListener("click", (e) => {
       if (e.target.id === "settingsModal") closeSettingsModal();
     });
+    document.getElementById("setupModalClose")?.addEventListener("click", () => {
+      closeHardwareSetupModal({ dismiss: true });
+    });
+    const setupBody = document.getElementById("setupModalBody");
+    if (setupBody) {
+      const updateScroll = () => updateSetupScrollAffordance(setupBody);
+      setupBody.addEventListener("scroll", updateScroll, { passive: true });
+      if (typeof ResizeObserver === "function") new ResizeObserver(updateScroll).observe(setupBody);
+    }
+    document.getElementById("setupModal")?.addEventListener("click", (e) => {
+      if (e.target.id === "setupModal") closeHardwareSetupModal({ dismiss: true });
+    });
     document.getElementById("shortcutsModal")?.addEventListener("click", (e) => {
       if (e.target.id === "shortcutsModal") closeShortcutsModal();
     });
@@ -8549,19 +9201,22 @@
         if (!e.repeat) copyPlaybackLink();
         return;
       }
-      if (state.axis === "youtube" && (e.ctrlKey || e.metaKey) && !e.altKey && e.shiftKey && lower === "l") {
-        RYTM.youtubeAxis?.handleMediaKey?.(e);
+      // The player keeps the modified keys it owns (Ctrl+Shift+L, chapter jumps); the rest stay with the browser.
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        if (state.axis === "youtube") RYTM.youtubeAxis?.handleMediaKey?.(e);
         return;
       }
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       if (e.key === "/") {
         e.preventDefault();
-        RYTM.commandPalette.open();
+        // YouTube's `/` goes to its search box; Music keeps the command palette.
+        if (state.axis === "youtube") RYTM.youtubeAxis?.focusSearch?.();
+        else RYTM.commandPalette.open();
         return;
       }
       if (e.key === "?") {
         e.preventDefault();
+        if (state.axis === "youtube" && RYTM.youtubeAxis?.handleMediaKey?.(e)) return;
         openShortcutsModal();
         return;
       }
@@ -8569,7 +9224,7 @@
       if (lower === "m" && !e.shiftKey) {
         e.preventDefault();
         if (state.axis === "youtube") {
-          RYTM.youtubeAxis.toggleMute?.();
+          if (!RYTM.youtubeAxis.handleMediaKey?.(e)) RYTM.youtubeAxis.toggleMute?.();
         } else {
           const muted = !(state.snapshot && state.snapshot.muted);
           RYTM.api.setVolume({ muted }).then((s) => s && applySnapshot(s)).catch(() => {});
@@ -8712,6 +9367,46 @@
     dot.setAttribute("aria-label", label);
   }
 
+  function mountYoutubeAxis() {
+    RYTM.youtubeAxis.mount(document.getElementById("youtubeAxisRoot"), {
+      toast: showToast,
+      onHideShortsChange: (val) => {
+        if (state.config) {
+          queueSettingsWrite({ hide_shorts: Boolean(val) }).catch(() => {});
+        }
+      },
+      onQualityChange: (quality) => {
+        if (state.config && quality) {
+          queueSettingsWrite({ video_preferred_quality: quality }).catch(() => {});
+        }
+      },
+      onHandoffToMusic: async (videoId, posMs, abLoop = null) => {
+        const sameBackendAudio = !isBrowserAudioMode(state.snapshot)
+          && state.snapshot?.video_mode === "synced_native"
+          && state.snapshot?.audio_media_id === videoId;
+        await switchAxis("music", {
+          mediaId: videoId,
+          positionMs: sameBackendAudio ? null : posMs,
+          handoff: true,
+          abLoop
+        });
+      },
+      onPlayerPrefsChange: ({ autoplay, ambient, captionSize }) => {
+        if (state.config) {
+          queueSettingsWrite({ cinema: { autoplay, ambient_mode: ambient, caption_size_percent: captionSize } }).catch(() => {});
+        }
+      },
+      setSleepTimer,
+      openShortcuts: openShortcutsModal,
+      setMiniplayer: (open) => {
+        if (open) return maybeAttachCornerMini({ evenIfPaused: true });
+        hideAndDetachCornerMini({ pauseIfPlaying: false });
+        return true;
+      }
+    });
+    RYTM.youtubeAxis.onSleepTimer?.(state.sleepTimer);
+  }
+
   async function boot() {
     restoreHiddenCache();
     wireBrowserSeek();
@@ -8741,6 +9436,8 @@
 
     RYTM.api.on("state", (snap) => applySnapshot(snap));
     RYTM.api.on("waveform_updated", (payload) => handleWaveformUpdated(payload));
+    RYTM.api.on("lyrics_updated", applyLyricsBundle);
+    RYTM.api.on("chord_chart_updated", onChordChartUpdated);
     RYTM.api.on("recommendation_changed", handleRecommendationChanged);
     const resyncRecommendations = () => {
       hiddenRecs.pendingNotices.clear();
@@ -8758,6 +9455,7 @@
         }
         if (state.lastTrackId) {
           fetchTrackWaveform(state.lastTrackId);
+          loadTrackChordChart(state.lastTrackId);
         }
         syncQueueUI();
         await refreshSleepTimer();
@@ -8862,6 +9560,7 @@
       if (document.getElementById("shortcutsModal")?.classList.contains("open")) {
         openShortcutsModal();
       }
+      renderHardwareSetupModal();
       RYTM.aiAgent?.refreshI18n?.();
     });
 
@@ -8901,6 +9600,7 @@
         else navigateView(state.view);
       },
       openSettings: (opts) => openSettingsModal(opts),
+      openHardwareSetup: () => openHardwareSetupModal(),
       checkForUpdates: () => {
         closeThemeStudio({ restoreCommitted: true });
         openSettingsModal({ focusUpdates: true, triggerUpdateCheck: true });
@@ -8932,30 +9632,7 @@
         : Promise.resolve(false);
     RYTM.refreshPlaylists = () => loadPlaylistsData({ render: state.view === "playlists" });
 
-    RYTM.youtubeAxis.mount(document.getElementById("youtubeAxisRoot"), {
-      toast: showToast,
-      onHideShortsChange: (val) => {
-        if (state.config) {
-          queueSettingsWrite({ hide_shorts: Boolean(val) }).catch(() => {});
-        }
-      },
-      onQualityChange: (quality) => {
-        if (state.config && quality) {
-          queueSettingsWrite({ video_preferred_quality: quality }).catch(() => {});
-        }
-      },
-      onHandoffToMusic: async (videoId, posMs, abLoop = null) => {
-        const sameBackendAudio = !isBrowserAudioMode(state.snapshot)
-          && state.snapshot?.video_mode === "synced_native"
-          && state.snapshot?.audio_media_id === videoId;
-        await switchAxis("music", {
-          mediaId: videoId,
-          positionMs: sameBackendAudio ? null : posMs,
-          handoff: true,
-          abLoop
-        });
-      }
-    });
+    mountYoutubeAxis();
 
     RYTM.miniPlayer.init({
       prev: () => movePlayback("prev"),
@@ -9049,6 +9726,8 @@
     applyDensitySetting(state.config.ui_density, { persist: false });
     setAdaptiveTintEnabled(state.config.album_art_adaptive_tint, { persist: false });
     syncWaveformReactiveLoop();
+    syncChordPanel();
+    if (state.config.sheetsage?.enabled) refreshSheetSageStatus().then(() => ensureChordTranscription());
     RYTM.i18n.setLocale(state.config.locale || "auto");
     document.body.dataset.dropHint = RYTM.i18n.t("drop_hint");
     updateLangButton();
@@ -9096,6 +9775,10 @@
     } else {
       setAxisUI("music");
       navigateView("home");
+    }
+
+    if (state.connectionMode === "live" && loadedCfg?.hardware_setup_completed === false && !RYTM.miniPlayer?.enabled) {
+      openHardwareSetupModal();
     }
 
     setInterval(updateProgressTick, 140);

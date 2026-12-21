@@ -11,50 +11,618 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext, Bounds, Context, Div, ElementId, Entity, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
-    SharedString, SharedUri, StatefulInteractiveElement, Styled, StyledImage, Subscription, Window,
-    canvas, div, img, px, relative, rgb, rgba, size,
+    SharedString, SharedUri, StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div,
+    img, px, relative, rgb, rgba, size,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Sizable, WindowExt,
+    ActiveTheme, Disableable, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
+    progress::ProgressCircle,
     tooltip::Tooltip,
 };
 use rytm_core::{
-    AppAxis, CinemaVideoMode, GlassMode, PlaybackStatus, SponsorSegment, VideoDetails, VideoItem,
+    AppAxis, CinemaPreferences, CinemaVideoMode, GlassMode, PlaybackStatus, SponsorSegment,
+    VideoDetails, VideoItem,
 };
 use rytm_server::{BackendResult, PlayRequest, RytmBackend};
 
 use crate::{
     WindowAction,
-    app::{ControlAction, UltraFastApp},
+    app::{ControlAction, Overlay, UltraFastApp},
     components::{loading, volume},
     glass::{self, Surface, cast, glass_hover, glass_mode, glass_plate, jacket_shadow, plate},
     http_client::{card_thumbnail_url, hero_cover_url, image_url},
     i18n::{Locale, Text},
     icons::{IconName, icon},
-    state::{YtSearchStatus, YtView},
+    state::{PlaybackCommand, YtSearchStatus, YtView},
     theme::RytmThemePalette,
     video::{
-        StubVideoEngine, VideoBackendKind, create_native_video_engine, next_sponsor_skip_target,
-        select_video_format_for_quality, stream_endpoint,
+        StubVideoEngine, VideoBackendKind, VideoFrame, VideoTelemetry, create_native_video_engine,
+        next_sponsor_skip_target, select_video_format_for_quality, stream_endpoint,
     },
 };
 
+mod autoplay;
+mod feedback;
+mod gesture;
+mod keys;
 mod resume;
+
+use autoplay::{EndContext, SleepLatch, SleepTimer, UpNext};
+use feedback::{BezelIcon, Feedback, Side};
+use gesture::{Click, Gesture, Held, Released, StagePointer};
+use keys::{KeyMods, WatchKey, adjacent_chapter, chapter_at};
+
+/// The controls that float over the video in fullscreen, and when they step aside.
+#[derive(Default)]
+struct Hud {
+    last_activity: Option<Instant>,
+    hovered: bool,
+    hidden: bool,
+    /// The pointer was inside the window on the last frame.
+    pointer_inside: bool,
+}
+
+const HUD_IDLE: Duration = Duration::from_millis(3000);
+
+impl Hud {
+    fn wake(&mut self) -> bool {
+        self.last_activity = Some(Instant::now());
+        std::mem::take(&mut self.hidden)
+    }
+
+    /// `started` is false before the first play and after the end, where the controls stay.
+    /// `busy` covers an open menu, a drag and a held button.
+    fn idle(&self, now: Instant, started: bool, busy: bool) -> bool {
+        started
+            && !busy
+            && !self.hovered
+            && self
+                .last_activity
+                .is_some_and(|at| now.saturating_duration_since(at) >= HUD_IDLE)
+    }
+}
+
+/// GPUI has no hidden cursor style. Windows keeps the cursor it was last given until the next
+/// mouse move asks the window again, and that move is also what brings the controls back.
+#[cfg(target_os = "windows")]
+fn show_pointer(visible: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{IDC_ARROW, LoadCursorW, SetCursor};
+    // SAFETY: both calls only read their arguments. No cursor hides the pointer.
+    unsafe {
+        let cursor = if visible {
+            LoadCursorW(None, IDC_ARROW).ok()
+        } else {
+            None
+        };
+        SetCursor(cursor);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn show_pointer(_visible: bool) {}
+
+fn wake_hud(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    if app.store.fullscreen && app.cinema.update(cx, |ui, _| ui.wake()) {
+        cx.notify();
+    }
+}
+
+fn finish_rate(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    let next = app.cinema.update(cx, |ui, _| {
+        ui.rate_in_flight = None;
+        ui.queued_rate.take()
+    });
+    if let Some(rate) = next {
+        set_rate(app, rate, cx);
+    }
+}
+
+fn set_rate(app: &UltraFastApp, rate: f32, cx: &mut Context<UltraFastApp>) {
+    if app.cinema.update(cx, |ui, _| {
+        if ui.rate_in_flight.is_some() {
+            ui.queued_rate = Some(rate);
+            true
+        } else {
+            ui.rate_in_flight = Some(rate);
+            false
+        }
+    }) {
+        return;
+    }
+    app.run_backend_with_err(
+        move |backend| async move { backend.set_volume(None, None, Some(rate)).await },
+        |app, snapshot, cx| {
+            app.store.playback.playback_rate = snapshot.playback_rate;
+            finish_rate(app, cx);
+        },
+        finish_rate,
+        cx,
+    );
+}
+
+fn target_rate(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> f32 {
+    let ui = app.cinema.read(cx);
+    ui.queued_rate
+        .or(ui.rate_in_flight)
+        .unwrap_or(app.store.playback.playback_rate)
+}
+
+fn playing_or_loading(app: &UltraFastApp) -> bool {
+    matches!(
+        app.store.playback.status,
+        PlaybackStatus::Playing | PlaybackStatus::Loading
+    )
+}
+
+fn is_live(app: &UltraFastApp) -> bool {
+    app.store.yt_watch.as_ref().is_some_and(|details| {
+        details.is_live && Some(details.video.id.as_str()) == current_id(app)
+    })
+}
+
+/// Whether a hold that ends pauses the video again. `held_video` is the video the hold was on
+/// and `playing` the one in the player now. A hold that ends because another video starts has
+/// nothing to pause.
+fn repause(held: Held, held_video: Option<&str>, playing: Option<&str>, ended: bool) -> bool {
+    held.was_paused && !ended && held_video.is_some() && held_video == playing
+}
+
+fn end_hold(app: &UltraFastApp, held: Held, cx: &mut Context<UltraFastApp>) {
+    set_rate(app, held.saved_rate, cx);
+    let ended = matches!(
+        app.store.playback.status,
+        PlaybackStatus::Stopped | PlaybackStatus::Error(_)
+    );
+    let held_video = app.cinema.read(cx).video_id.clone();
+    if repause(held, held_video.as_deref(), current_id(app), ended)
+        && let Some(video) = held_video
+    {
+        // The pause names its video. It can arrive after the start of the next one, and the
+        // player then leaves that one alone.
+        app.run_backend(
+            move |backend| async move { backend.pause_video(video).await },
+            |_, _, _| {},
+            cx,
+        );
+    }
+    // The controls stepped aside for the 2x pill and come back with the release.
+    wake_hud(app, cx);
+    cx.notify();
+}
+
+/// Drops a press that has not become a hold. Returns the hold that was running.
+fn cancel_presses(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) -> Option<Held> {
+    app.cinema.update(cx, |ui, _| {
+        let pointer = ui.pointer.cancel();
+        ui.space.cancel().or(pointer)
+    })
+}
+
+/// Ends a 2x hold and drops a press that has not become one. A toggle that an earlier click
+/// armed stays armed. Returns the rate a hold restores.
+fn end_gestures(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) -> Option<f32> {
+    let held = cancel_presses(app, cx)?;
+    end_hold(app, held, cx);
+    Some(held.saved_rate)
+}
+
+/// Ends the gestures because the player is leaving this video, for another one or for Music.
+/// A hold gives its rate back but not its pause, which would chase the request that follows
+/// and could stop what that request starts.
+fn end_gestures_leaving(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    if let Some(held) = cancel_presses(app, cx) {
+        let rate_only = Held {
+            was_paused: false,
+            ..held
+        };
+        end_hold(app, rate_only, cx);
+    }
+}
+
+/// Whether the toggle of a click still applies when its 200 ms are over. It belongs to the
+/// video it was made on, and a menu or an overlay that opened meanwhile takes it back.
+fn click_still_applies(armed_for: Option<&str>, playing: Option<&str>, covered: bool) -> bool {
+    !covered && armed_for.is_some() && armed_for == playing
+}
+
+pub(crate) fn sync_interactions(
+    app: &mut UltraFastApp,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    let active = in_cinema(app) && !crate::app::is_window_minimized(window);
+    let id = current_id(app).filter(|_| active);
+    let overlay = overlay_open(app);
+    let ended = matches!(
+        app.store.playback.status,
+        PlaybackStatus::Stopped | PlaybackStatus::Error(_)
+    );
+    // The lists reload when the YouTube pages come back into view, as they did while this
+    // state only lived as long as those pages were on screen.
+    let pages_hidden = app.store.axis != AppAxis::YouTube || app.store.mini_mode;
+    let ui = app.cinema.read(cx);
+    let changed = ui.video_id.as_deref() != id;
+    let covered = overlay || ui.covers_video();
+    let down = ui.pointer.is_down() || ui.space.is_down();
+    let (space_down, hold_over) = (ui.space.is_down(), ui.holding() && ended);
+    let stale_view = pages_hidden && ui.last_view.is_some();
+    // Whatever took the keyboard gets the rest of a Space press: a text field, or a button
+    // that Tab moved the focus to.
+    let space_lost = space_down && !app.shortcuts_focused(window, cx);
+    if changed || space_lost || hold_over || (down && (!window.is_window_active() || overlay)) {
+        end_gestures(app, cx);
+    }
+    if changed || stale_view || covered {
+        app.cinema.update(cx, |ui, _| {
+            if stale_view {
+                ui.last_view = None;
+            }
+            if covered {
+                ui.take_back_click();
+            }
+            if changed {
+                ui.change_video(id.map(str::to_owned));
+            }
+        });
+    }
+    if app.cinema.read(cx).mini_pending && !window.is_fullscreen() {
+        app.cinema.update(cx, |ui, _| ui.mini_pending = false);
+        app.window_action(WindowAction::ToggleMini, window, cx);
+    }
+}
+
+/// Sleeps until `due`. A timer can fire early, and the gestures compare real time.
+async fn sleep_until(due: Instant, cx: &gpui::AsyncApp) {
+    loop {
+        let left = due.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        cx.background_executor().timer(left).await;
+    }
+}
+
+/// Shows a bezel for its second on screen. Returns the generation that names it.
+fn show_bezel(
+    app: &UltraFastApp,
+    icon: Option<BezelIcon>,
+    text: Option<SharedString>,
+    cx: &mut Context<UltraFastApp>,
+) -> u64 {
+    // The libmpv player shows feedback in the control row, so the row has to be on screen.
+    if native_video(app) {
+        wake_hud(app, cx);
+    }
+    let generation = app
+        .cinema
+        .update(cx, |ui, _| ui.feedback.show_bezel(icon, text));
+    let task = cx.spawn(async move |view, cx| {
+        cx.background_executor()
+            .timer(feedback::BEZEL_LIFETIME)
+            .await;
+        let _ = view.update(cx, |app, cx| {
+            if app
+                .cinema
+                .update(cx, |ui, _| ui.feedback.expire_bezel(generation))
+            {
+                cx.notify();
+            }
+        });
+    });
+    app.cinema.update(cx, |ui, _| ui.bezel_task = Some(task));
+    cx.notify();
+    generation
+}
+
+fn show_seek(app: &UltraFastApp, side: Side, label: SeekLabel, cx: &mut Context<UltraFastApp>) {
+    if native_video(app) {
+        wake_hud(app, cx);
+    }
+    let generation = app.cinema.update(cx, |ui, _| match label {
+        SeekLabel::Seconds(seconds) => ui.feedback.show_seek(side, seconds),
+        SeekLabel::Chapter(title) => ui.feedback.show_chapter(side, title),
+    });
+    let task = cx.spawn(async move |view, cx| {
+        cx.background_executor()
+            .timer(feedback::SEEK_LIFETIME)
+            .await;
+        let _ = view.update(cx, |app, cx| {
+            if app
+                .cinema
+                .update(cx, |ui, _| ui.feedback.expire_seek(generation))
+            {
+                cx.notify();
+            }
+        });
+    });
+    app.cinema.update(cx, |ui, _| ui.seek_task = Some(task));
+    cx.notify();
+}
+
+/// What a seek shows at the side of the video.
+enum SeekLabel {
+    Seconds(u32),
+    Chapter(SharedString),
+}
+
+#[derive(Clone, Copy)]
+enum HoldSource {
+    Pointer,
+    Space,
+}
+
+/// Starts the one-shot timer that turns the press `generation` into a 2x hold.
+fn arm_hold(
+    source: HoldSource,
+    generation: u64,
+    pressed: Instant,
+    window: &Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    cx.spawn_in(window, async move |view, cx| {
+        sleep_until(pressed + gesture::HOLD_DELAY, cx).await;
+        let _ = cx.update(|window, cx| {
+            view.update(cx, |app, cx| {
+                start_hold(app, source, generation, window, cx)
+            })
+        });
+    })
+    .detach();
+}
+
+fn start_hold(
+    app: &mut UltraFastApp,
+    source: HoldSource,
+    generation: u64,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    let paused = app.store.playback.status == PlaybackStatus::Paused;
+    // A Space press needs the keyboard it was made on. The pointer needs no focus.
+    let focused = match source {
+        HoldSource::Pointer => true,
+        HoldSource::Space => app.shortcuts_focused(window, cx),
+    };
+    let ui = app.cinema.read(cx);
+    let eligible = focused
+        && in_cinema(app)
+        && (paused || app.store.playback.status == PlaybackStatus::Playing)
+        && !is_live(app)
+        && !ui.holding()
+        && ui.video_id.as_deref() == current_id(app);
+    if !eligible {
+        return;
+    }
+    let (rate, now) = (target_rate(app, cx), Instant::now());
+    let started = app.cinema.update(cx, |ui, _| match source {
+        HoldSource::Pointer => ui.pointer.hold(generation, now, rate, paused),
+        HoldSource::Space => ui.space.hold(generation, now, rate, paused),
+    });
+    if !started {
+        return;
+    }
+    set_rate(app, gesture::HOLD_RATE, cx);
+    if paused {
+        app.playback(PlaybackCommand::Play, cx);
+    }
+    cx.notify();
+}
+
+fn stage_press(
+    app: &mut UltraFastApp,
+    event: &MouseDownEvent,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    app.window_focus.focus(window, cx);
+    wake_hud(app, cx);
+    if app.cinema.update(cx, |ui, _| ui.uncover_video()) {
+        // The press that closes a menu or the drawer does nothing else.
+        end_gestures(app, cx);
+        cx.notify();
+        return;
+    }
+    let now = Instant::now();
+    let at = (f32::from(event.position.x), f32::from(event.position.y));
+    let (generation, interrupted) = app.cinema.update(cx, |ui, _| {
+        let serial = ui.press_serial.get();
+        ui.pointer.press(now, at, serial, event.click_count)
+    });
+    if let Some(held) = interrupted {
+        end_hold(app, held, cx);
+    }
+    arm_hold(HoldSource::Pointer, generation, now, window, cx);
+}
+
+/// A pointer move over the player wakes the fullscreen controls. An event that reports the
+/// place the pointer already was is not a move and must not keep them awake.
+fn wake_on_move(
+    app: &mut UltraFastApp,
+    event: &MouseMoveEvent,
+    _: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    let at = (f32::from(event.position.x), f32::from(event.position.y));
+    let moved = app
+        .cinema
+        .update(cx, |ui, _| ui.pointer_at.replace(at) != Some(at));
+    if moved {
+        wake_hud(app, cx);
+    }
+}
+
+fn stage_release(
+    app: &mut UltraFastApp,
+    _: &MouseUpEvent,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    let up = app
+        .cinema
+        .update(cx, |ui, _| ui.pointer.release(Instant::now()));
+    if let Some(held) = up.hold_ended {
+        end_hold(app, held, cx);
+    }
+    match up.click {
+        Some(Click::Armed { generation, due }) => {
+            let icon = if playing_or_loading(app) {
+                BezelIcon::Pause
+            } else {
+                BezelIcon::Play
+            };
+            let bezel = show_bezel(app, Some(icon), None, cx);
+            app.cinema.update(cx, |ui, _| ui.click_bezel = Some(bezel));
+            let armed_for = current_id(app).map(str::to_owned);
+            cx.spawn(async move |view, cx| {
+                sleep_until(due, cx).await;
+                let _ = view.update(cx, |app, cx| {
+                    let (fire, covered) = app.cinema.update(cx, |ui, _| {
+                        let fire = ui.pointer.fire_toggle(generation, Instant::now());
+                        if fire {
+                            ui.click_bezel = None;
+                        }
+                        (fire, ui.covers_video())
+                    });
+                    let covered = covered || overlay_open(app);
+                    if fire
+                        && in_cinema(app)
+                        && click_still_applies(armed_for.as_deref(), current_id(app), covered)
+                    {
+                        toggle_play(app, cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        Some(Click::Cancelled) => {
+            app.cinema.update(cx, |ui, _| {
+                ui.click_bezel = None;
+                ui.feedback.hide_bezel();
+            });
+            cx.notify();
+        }
+        None => {}
+    }
+    if up.fullscreen {
+        app.window_action(WindowAction::ToggleFullscreen, window, cx);
+    }
+}
+
+/// The button went up somewhere else, so this was not a click on the video.
+fn stage_release_out(
+    app: &mut UltraFastApp,
+    _: &MouseUpEvent,
+    _: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    if let Some(held) = app.cinema.update(cx, |ui, _| ui.pointer.cancel()) {
+        end_hold(app, held, cx);
+    }
+}
+
+/// Whether a wheel event scrolls down. `None` when it does not move up or down at all.
+fn wheel_down(event: &gpui::ScrollEvent) -> Option<bool> {
+    let y = match event.delta {
+        gpui::ScrollDelta::Lines(lines) => lines.y,
+        gpui::ScrollDelta::Pixels(distance) => f32::from(distance.y),
+    };
+    (y != 0.0).then_some(y < 0.0)
+}
+
+/// Whether the drawer of related videos is open after a wheel turn. Down pulls it up, and up
+/// from the top of its list puts it away.
+fn drawer_after_wheel(open: bool, down: bool, at_top: bool) -> bool {
+    down || (open && !at_top)
+}
+
+/// In fullscreen the wheel pulls the related videos up over the video. Anywhere else the wheel
+/// over the video is left to the page.
+fn stage_scroll(
+    app: &mut UltraFastApp,
+    event: &gpui::ScrollEvent,
+    _: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    if !app.store.fullscreen || native_video(app) {
+        return;
+    }
+    let Some(down) = wheel_down(event) else {
+        return;
+    };
+    wake_hud(app, cx);
+    let open = app.cinema.read(cx).drawer_open;
+    // The pointer is on the video and not on the list, which counts as the top of the list.
+    let next = drawer_after_wheel(open, down, true);
+    if next != open {
+        app.cinema.update(cx, |ui, _| {
+            if next {
+                ui.open_drawer();
+            } else {
+                ui.drawer_open = false;
+            }
+        });
+        cx.notify();
+    }
+    cx.stop_propagation();
+}
+
+fn stage_context(
+    app: &mut UltraFastApp,
+    event: &MouseDownEvent,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    app.window_focus.focus(window, cx);
+    end_gestures(app, cx);
+    wake_hud(app, cx);
+    app.cinema.update(cx, |ui, _| {
+        ui.take_back_click();
+        if let Some(bounds) = ui.stage_bounds.get() {
+            ui.context_at = (
+                f32::from(event.position.x - bounds.origin.x),
+                f32::from(event.position.y - bounds.origin.y),
+            );
+        }
+        ui.menu = Some(Menu::Context);
+    });
+    cx.notify();
+}
 
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     app.active_palette()
 }
 
 const QUALITIES: [&str; 7] = ["auto", "2160p", "1440p", "1080p", "720p", "480p", "360p"];
-const SPEEDS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+/// The sleep timer lengths the settings menu offers, in minutes.
+const SLEEP_MINUTES: [u32; 6] = [10, 15, 20, 30, 45, 60];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Menu {
-    Quality,
-    Speed,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsPage {
+    Main,
     Captions,
+    Sleep,
+    /// A drag of the speed slider is part of its page, so it cannot outlive the menu.
+    Speed {
+        dragging: bool,
+    },
+    Quality,
+}
+
+const SPEED_PAGE: SettingsPage = SettingsPage::Speed { dragging: false };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Menu {
+    Settings(SettingsPage),
+    Context,
+    Chapters,
+}
+
+impl Menu {
+    fn is_speed(self) -> bool {
+        matches!(self, Self::Settings(SettingsPage::Speed { .. }))
+    }
 }
 
 /// Thumbnail URLs are parsed and validated once instead of on every frame.
@@ -77,8 +645,44 @@ impl ThumbCache {
 }
 
 #[derive(Default)]
-struct CinemaState {
-    _shortcuts: Option<Subscription>,
+pub(crate) struct CinemaState {
+    pointer: StagePointer,
+    space: Gesture,
+    /// Counts every left press in the window while the video is on screen.
+    press_serial: Rc<Cell<u64>>,
+    feedback: Feedback,
+    /// The bezel that announces the toggle a click armed.
+    click_bezel: Option<u64>,
+    bezel_task: Option<gpui::Task<()>>,
+    seek_task: Option<gpui::Task<()>>,
+    /// The video the gestures and overlays are about.
+    video_id: Option<String>,
+    watch_history: Vec<VideoItem>,
+    stage_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    context_at: (f32, f32),
+    stats_open: bool,
+    /// The clock counts down to the end instead of up from the start.
+    show_remaining: bool,
+    rate_in_flight: Option<f32>,
+    queued_rate: Option<f32>,
+    speed_rail: Rc<Cell<Option<Bounds<Pixels>>>>,
+    hud: Hud,
+    /// The height the floating control bar was last laid out at.
+    bar_height: Rc<Cell<Option<f32>>>,
+    pointer_hidden: bool,
+    /// Where the last move event put the pointer, in window coordinates.
+    pointer_at: Option<(f32, f32)>,
+    up_next: UpNext,
+    /// The video `up_next` and `sleep_latch` are about.
+    ended_video: Option<String>,
+    sleep_latch: SleepLatch,
+    countdown_task: Option<gpui::Task<()>>,
+    /// The video whose details were asked for while the watch page was not drawing.
+    related_requested: Option<String>,
+    /// The related videos are pulled up over the fullscreen video.
+    drawer_open: bool,
+    drawer_scroll: gpui::ScrollHandle,
+    mini_pending: bool,
     initialized: bool,
     watcher: bool,
     last_view: Option<YtView>,
@@ -132,66 +736,7 @@ pub fn render(
     window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
-    let app_ref = cx.weak_entity();
-    let ui = window.use_keyed_state("youtube-cinema-state", cx, |window, cx| {
-        let window_id = window.window_handle().window_id();
-        let cinema = cx.weak_entity();
-        let mut last_mute = None::<Instant>;
-        let shortcuts = cx.intercept_keystrokes(move |event, window, cx| {
-            if window.window_handle().window_id() != window_id
-                || event.input_preference == gpui::InputPreference::CharacterInput
-                || window.focused_input(cx).is_some()
-            {
-                return;
-            }
-            let key = &event.keystroke;
-            let modifiers = key.modifiers;
-            if modifiers.control
-                || modifiers.alt
-                || modifiers.platform
-                || modifiers.function
-                || !matches!(key.key.as_str(), "m" | "escape")
-            {
-                return;
-            }
-            let _ = app_ref.update(cx, |app, cx| {
-                if !in_cinema(app) || current_id(app).is_none() || overlay_open(app) {
-                    return;
-                }
-                match (key.key.as_str(), modifiers.shift) {
-                    ("m", true) => handoff(app, cx),
-                    ("m", false) => {
-                        let now = Instant::now();
-                        let new_press = last_mute.is_none_or(|previous| {
-                            now.duration_since(previous) > Duration::from_millis(250)
-                        });
-                        last_mute = Some(now);
-                        if new_press {
-                            toggle_mute(app, cx);
-                        }
-                    }
-                    ("escape", false) => {
-                        if cinema
-                            .update(cx, |ui: &mut CinemaState, _| ui.menu.take().is_some())
-                            .unwrap_or(false)
-                        {
-                            cx.notify();
-                        } else if window.is_fullscreen() {
-                            app.window_action(WindowAction::ToggleFullscreen, window, cx)
-                        } else {
-                            return;
-                        }
-                    }
-                    _ => return,
-                }
-                cx.stop_propagation();
-            });
-        });
-        CinemaState {
-            _shortcuts: Some(shortcuts),
-            ..CinemaState::default()
-        }
-    });
+    let ui = app.cinema.clone();
     if !ui.read(cx).initialized {
         if app.video_engine.label() == StubVideoEngine::LABEL {
             app.video_engine = create_native_video_engine();
@@ -1620,6 +2165,307 @@ fn search_results(
     scroll("youtube-search-results").child(content)
 }
 
+impl CinemaState {
+    fn holding(&self) -> bool {
+        self.pointer.is_holding() || self.space.is_holding()
+    }
+
+    /// Something keeps the fullscreen controls up: an open menu, a drag of the timeline, or the
+    /// button or the Space key held down. A drag of the speed slider has its menu open.
+    fn busy(&self, scrub_dragging: bool) -> bool {
+        self.menu.is_some() || scrub_dragging || self.pointer.is_down() || self.space.is_down()
+    }
+
+    fn dragging_speed(&self) -> bool {
+        self.menu == Some(Menu::Settings(SettingsPage::Speed { dragging: true }))
+    }
+
+    /// Starts or ends a drag of the speed slider. True when that changed anything, which it
+    /// cannot while the speed page is not the open menu.
+    fn drag_speed(&mut self, dragging: bool) -> bool {
+        match &mut self.menu {
+            Some(Menu::Settings(SettingsPage::Speed { dragging: current }))
+                if *current != dragging =>
+            {
+                *current = dragging;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes back the play or pause a click armed, with the bezel that announced it. A menu, an
+    /// overlay or another video came up before its 200 ms were over. True when a bezel went.
+    fn take_back_click(&mut self) -> bool {
+        let bezel = self.click_bezel.take();
+        self.pointer.cancel_toggle() && bezel.is_some_and(|bezel| self.feedback.expire_bezel(bezel))
+    }
+
+    /// A menu or the drawer of related videos lies over the video. A click that was made on
+    /// the video before it came up no longer plays or pauses, and the next press puts it
+    /// away.
+    fn covers_video(&self) -> bool {
+        self.menu.is_some() || self.drawer_open
+    }
+
+    /// Pulls the related videos up over the fullscreen video.
+    fn open_drawer(&mut self) {
+        self.drawer_open = true;
+        self.take_back_click();
+    }
+
+    /// Puts away what lies over the video. True when something did.
+    fn uncover_video(&mut self) -> bool {
+        let menu = self.menu.take().is_some();
+        std::mem::take(&mut self.drawer_open) || menu
+    }
+
+    /// Another video, or none. Nothing armed, open or counted for the old one carries over.
+    fn change_video(&mut self, id: Option<String>) {
+        self.take_back_click();
+        self.pointer.forget();
+        self.feedback.clear_seek();
+        self.menu = None;
+        self.drawer_open = false;
+        self.hud = Hud::default();
+        self.reveal_pointer();
+        // Leaving the page clears the bezel too. Another video keeps it, because the bezel of
+        // the key that asked for that video is still due.
+        if id.is_none() {
+            self.feedback.clear();
+            self.stats_open = false;
+            self.mini_pending = false;
+        }
+        self.video_id = id;
+    }
+
+    /// Brings the fullscreen controls and the pointer back. True when the controls were hidden.
+    fn wake(&mut self) -> bool {
+        let woke = self.hud.wake();
+        if woke {
+            self.reveal_pointer();
+        }
+        woke
+    }
+
+    /// `with_pointer` is false when the pointer is over another window, whose cursor is not
+    /// ours to hide.
+    fn hide_controls(&mut self, with_pointer: bool) {
+        self.hud.hidden = true;
+        self.hud.hovered = false;
+        if with_pointer && !std::mem::replace(&mut self.pointer_hidden, true) {
+            show_pointer(false);
+        }
+    }
+
+    fn reveal_pointer(&mut self) {
+        if std::mem::take(&mut self.pointer_hidden) {
+            show_pointer(true);
+        }
+    }
+
+    fn cancel_countdown(&mut self) {
+        self.up_next = self.up_next.cancel();
+        self.countdown_task = None;
+    }
+
+    fn remember(&mut self, video: &VideoItem) {
+        if self
+            .watch_history
+            .last()
+            .is_some_and(|previous| previous.id == video.id)
+        {
+            return;
+        }
+        if self.watch_history.len() == 30 {
+            self.watch_history.remove(0);
+        }
+        self.watch_history.push(video.clone());
+    }
+}
+
+fn watch_video(app: &UltraFastApp) -> Option<&VideoItem> {
+    let current = app.store.playback.current_video.as_ref()?;
+    Some(
+        app.store
+            .yt_watch
+            .as_ref()
+            .filter(|d| d.video.id == current.id)
+            .map_or(current, |d| &d.video),
+    )
+}
+
+fn next_video<'a>(app: &'a UltraFastApp, cx: &gpui::App) -> Option<&'a VideoItem> {
+    let details = app.store.yt_watch.as_ref()?;
+    if Some(details.video.id.as_str()) != current_id(app) {
+        return None;
+    }
+    let history = &app.cinema.read(cx).watch_history;
+    autoplay::pick_next(&details.related, &details.video.id, |id| {
+        history.iter().any(|watched| watched.id == id)
+    })
+}
+
+fn navigate_video(
+    app: &mut UltraFastApp,
+    forward: bool,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    let video = if forward {
+        next_video(app, cx).cloned()
+    } else {
+        app.cinema.update(cx, |ui, _| ui.watch_history.pop())
+    };
+    if let Some(video) = video {
+        start_video(app, video, None, forward, window, cx);
+        let icon = if forward {
+            BezelIcon::Next
+        } else {
+            BezelIcon::Previous
+        };
+        show_bezel(app, Some(icon), None, cx);
+    }
+}
+
+fn reached_eof(playback: &rytm_core::PlaybackSnapshot) -> bool {
+    playback.status == PlaybackStatus::Stopped
+        && playback.duration_ms != 0
+        && playback.position_ms >= playback.duration_ms
+}
+
+fn end_context(app: &UltraFastApp, sleep_at_end: bool, cx: &gpui::App) -> EndContext {
+    let playback = &app.store.playback;
+    EndContext {
+        autoplay: app.store.cinema_prefs.autoplay,
+        looping: playback.ab_loop.is_some(),
+        sleep_at_end,
+        // Only a queue track hands over to the queue. A video never does, whatever the queue
+        // still holds.
+        queue_continues: playback.current_track.is_some() && playback.next_queue_index.is_some(),
+        has_next: next_video(app, cx).is_some(),
+        fullscreen: app.store.fullscreen,
+    }
+}
+
+/// Follows the player to the end of the video and starts or drops the "Up next" countdown.
+/// It runs on every player event as well as on every frame of the watch page, so a video that
+/// ends while the window is hidden or minimized still moves on.
+pub(crate) fn sync_autoplay(
+    app: &mut UltraFastApp,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    let watching = app.store.axis == AppAxis::YouTube && app.store.yt_view == YtView::Cinema;
+    if watching {
+        load_related_off_screen(app, window, cx);
+    }
+    let id = current_id(app).filter(|_| watching);
+    let at_end = id.is_some() && reached_eof(&app.store.playback);
+    let timer = SleepTimer::of(&app.store.sleep_timer);
+    let ui = app.cinema.read(cx);
+    let same_video = ui.ended_video.as_deref() == id;
+    let (latch, before) = if same_video {
+        (ui.sleep_latch, ui.up_next)
+    } else {
+        Default::default()
+    };
+    let latch = latch.observe(timer, at_end);
+    let after = before.observe(at_end, end_context(app, latch.holds(), cx));
+    if same_video && after == ui.up_next && latch == ui.sleep_latch {
+        return;
+    }
+    let id = id.map(str::to_owned);
+    app.cinema.update(cx, |ui, _| {
+        ui.ended_video = id;
+        ui.sleep_latch = latch;
+        ui.up_next = after;
+        if !after.is_counting() {
+            ui.countdown_task = None;
+        }
+    });
+    if after.is_counting() && !before.is_counting() {
+        start_countdown(app, window, cx);
+    }
+}
+
+/// The details of the video in the player arrived. A video that ended before they did has
+/// been waiting for its next video, and a stopped player sends no further event to notice
+/// them by.
+fn details_arrived(
+    app: &mut UltraFastApp,
+    details: VideoDetails,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    app.store.yt_watch = Some(details);
+    sync_autoplay(app, window, cx);
+}
+
+/// The watch page loads a video's details when it draws, and the next video is picked from
+/// them. While the window is hidden or shows the mini player, the page does not draw, so the
+/// details are fetched here. Without them autoplay would stop after the first video that
+/// started out of sight.
+fn load_related_off_screen(
+    app: &mut UltraFastApp,
+    window: &Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    let Some(id) = current_id(app) else { return };
+    let loaded = app
+        .store
+        .yt_watch
+        .as_ref()
+        .is_some_and(|details| details.video.id == id);
+    if loaded
+        || (in_cinema(app) && app.is_effectively_visible())
+        || app.cinema.read(cx).related_requested.as_deref() == Some(id)
+    {
+        return;
+    }
+    let id = id.to_owned();
+    app.cinema
+        .update(cx, |ui, _| ui.related_requested = Some(id.clone()));
+    watch_result_in(
+        app,
+        &id,
+        window,
+        |backend, id| async move { backend.youtube_video(id).await },
+        |app, result, window, cx| {
+            if let Ok(details) = result {
+                details_arrived(app, details, window, cx);
+            }
+        },
+        cx,
+    );
+}
+
+fn start_countdown(app: &UltraFastApp, window: &Window, cx: &mut Context<UltraFastApp>) {
+    let task = cx.spawn_in(window, async move |view, cx| {
+        loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let counting = cx.update(|window, cx| {
+                view.update(cx, |app, cx| {
+                    // The player comes first, because a replay or a new video ends the count.
+                    sync_autoplay(app, window, cx);
+                    let (state, play) = app.cinema.read(cx).up_next.tick();
+                    app.cinema.update(cx, |ui, _| ui.up_next = state);
+                    if play {
+                        navigate_video(app, true, window, cx);
+                    }
+                    cx.notify();
+                    state.is_counting()
+                })
+            });
+            if !matches!(counting, Ok(Ok(true))) {
+                break;
+            }
+        }
+    });
+    app.cinema
+        .update(cx, |ui, _| ui.countdown_task = Some(task));
+}
+
 pub(super) fn play_video(
     app: &mut UltraFastApp,
     video: VideoItem,
@@ -1627,9 +2473,24 @@ pub(super) fn play_video(
     window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) {
+    start_video(app, video, progress, true, window, cx);
+}
+
+fn start_video(
+    app: &mut UltraFastApp,
+    video: VideoItem,
+    progress: Option<u64>,
+    remember: bool,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    if remember && let Some(previous) = watch_video(app).filter(|v| v.id != video.id) {
+        app.cinema.update(cx, |ui, _| ui.remember(previous));
+    }
     if current_id(app) == Some(video.id.as_str())
         && resume::live_kind(&app.store.playback.status).is_some()
     {
+        end_gestures(app, cx);
         app.dispatch(ControlAction::YouTube(YtView::Cinema), window, cx);
         if app.store.playback.status == PlaybackStatus::Paused {
             app.run_backend(
@@ -1640,6 +2501,8 @@ pub(super) fn play_video(
         }
         return;
     }
+    end_gestures_leaving(app, cx);
+    app.cinema.update(cx, |ui, _| ui.feedback.clear_seek());
     let requested_id = video.id.clone();
     app.store.axis = AppAxis::YouTube;
     app.store.yt_view = YtView::Cinema;
@@ -1755,6 +2618,38 @@ fn watch_result<T: Send + 'static, F, Fut>(
     );
 }
 
+/// `watch_result` for an answer that has to act on the window.
+fn watch_result_in<T: Send + 'static, F, Fut>(
+    app: &UltraFastApp,
+    id: &str,
+    window: &Window,
+    operation: F,
+    complete: impl FnOnce(&mut UltraFastApp, BackendResult<T>, &mut Window, &mut Context<UltraFastApp>)
+    + 'static,
+    cx: &mut Context<UltraFastApp>,
+) where
+    F: FnOnce(Arc<dyn RytmBackend>, String) -> Fut + Send + 'static,
+    Fut: Future<Output = BackendResult<T>> + Send + 'static,
+{
+    let requested = id.to_owned();
+    let id = requested.clone();
+    let job = app
+        .store
+        .spawn_backend(move |backend| operation(backend, id));
+    cx.spawn_in(window, async move |view, cx| {
+        let Ok(result) = job.await else { return };
+        let _ = cx.update(|window, cx| {
+            view.update(cx, |app, cx| {
+                if current_id(app) == Some(requested.as_str()) {
+                    complete(app, result, window, cx);
+                    cx.notify();
+                }
+            })
+        });
+    })
+    .detach();
+}
+
 fn load_watch(
     app: &mut UltraFastApp,
     ui: &Entity<CinemaState>,
@@ -1785,12 +2680,13 @@ fn load_watch(
         ui.menu = None;
     });
 
-    watch_result(
+    watch_result_in(
         app,
         id,
+        window,
         |backend, id| async move { backend.youtube_video(id).await },
-        |app, result, _| match result {
-            Ok(details) => app.store.yt_watch = Some(details),
+        |app, result, window, cx| match result {
+            Ok(details) => details_arrived(app, details, window, cx),
             Err(error) => app.store.toast("error", error.to_string()),
         },
         cx,
@@ -1854,6 +2750,15 @@ fn in_cinema(app: &UltraFastApp) -> bool {
         && app.store.yt_view == YtView::Cinema
 }
 
+/// The fullscreen controls step aside once the video has started, paused or not. Before the
+/// first play and after the end they stay.
+fn hud_may_hide(app: &UltraFastApp) -> bool {
+    matches!(
+        app.store.playback.status,
+        PlaybackStatus::Playing | PlaybackStatus::Paused
+    )
+}
+
 fn start_watcher(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
@@ -1872,9 +2777,28 @@ fn start_watcher(
                 .await;
             let keep_going = cx.update(|window, cx| {
                 view.update(cx, |app, cx| {
-                    if app.store.scrub_dragging && (!in_cinema(app) || !window.is_window_active()) {
+                    // The release of a drag never arrives once the window or the page is gone.
+                    let away = !in_cinema(app) || !window.is_window_active();
+                    if away && app.store.scrub_dragging {
                         app.store.scrub_dragging = false;
                         app.store.scrub_hover_ratio = None;
+                        cx.notify();
+                    }
+                    if away && app.cinema.update(cx, |ui, _| ui.drag_speed(false)) {
+                        cx.notify();
+                    }
+                    let ui = app.cinema.read(cx);
+                    if away && (ui.pointer.is_down() || ui.space.is_down()) {
+                        end_gestures(app, cx);
+                    }
+                    let ui = app.cinema.read(cx);
+                    let busy = ui.busy(app.store.scrub_dragging);
+                    if window.is_fullscreen()
+                        && !ui.hud.hidden
+                        && ui.hud.idle(Instant::now(), hud_may_hide(app), busy)
+                    {
+                        let hovered = window.is_window_hovered();
+                        app.cinema.update(cx, |ui, _| ui.hide_controls(hovered));
                         cx.notify();
                     }
                     if !in_cinema(app) || crate::app::is_window_minimized(window) {
@@ -1965,18 +2889,20 @@ fn elapsed_ms(since: Instant, rate: f32) -> u64 {
     (since.elapsed().as_secs_f64() * 1000.0 * f64::from(rate)) as u64
 }
 
+/// Asks the player to seek. False when the request was dropped because an earlier seek has
+/// not come back yet.
 fn seek(
     app: &mut UltraFastApp,
     ui: &Entity<CinemaState>,
     position: u64,
     sponsor: bool,
     cx: &mut Context<UltraFastApp>,
-) {
+) -> bool {
     let Some(id) = current_id(app).map(str::to_owned) else {
-        return;
+        return false;
     };
     if ui.read(cx).pending_seek {
-        return;
+        return false;
     }
     let epoch = app
         .store
@@ -2013,6 +2939,7 @@ fn seek(
         },
         cx,
     );
+    true
 }
 
 fn load_engine(
@@ -2104,10 +3031,17 @@ fn watch(
             .justify_center()
             .child(app.store.tr(Text::NothingPlaying));
     };
-    if app.store.last_watch_video_id.as_deref() != Some(id.as_str()) {
+    let keep_ended_video = reached_eof(&app.store.playback)
+        && app
+            .store
+            .yt_watch
+            .as_ref()
+            .is_some_and(|details| details.video.id == id);
+    if !keep_ended_video && app.store.last_watch_video_id.as_deref() != Some(id.as_str()) {
         load_watch(app, ui, &id, window, cx);
     }
     start_watcher(app, ui, window, cx);
+    sync_autoplay(app, window, cx);
     let fullscreen = window.is_fullscreen();
     let position = clock_position(app, ui, cx);
     let playing = app.store.playback.status == PlaybackStatus::Playing;
@@ -2166,17 +3100,75 @@ fn watch(
         .filter(|details| details.video.id == id);
     let display_video = details.map_or(video, |details| &details.video);
     let layout = WatchLayout::of(fullscreen, app.store.cinema_theater);
-    let stage = stage(app, ui, display_video, position, layout, window, cx);
-    let hud = controls(app, ui, display_video, position, layout, cx);
+    let native = native_video(app);
+    let state = ui.read(cx);
+    let holding = state.holding();
+    let busy = state.busy(app.store.scrub_dragging);
+    let inside = window.is_window_hovered();
+    let left_window = state.hud.pointer_inside && !inside;
+    if !fullscreen {
+        if state.hud.last_activity.is_some() || state.pointer_hidden || state.drawer_open {
+            ui.update(cx, |ui, _| {
+                ui.hud = Hud::default();
+                ui.reveal_pointer();
+                ui.drawer_open = false;
+            });
+        }
+    } else if state.hud.last_activity.is_none() || !hud_may_hide(app) || busy {
+        ui.update(cx, |ui, _| {
+            ui.wake();
+            ui.hud.pointer_inside = inside;
+        });
+    } else if state.hud.pointer_inside != inside {
+        ui.update(cx, |ui, _| {
+            ui.hud.pointer_inside = inside;
+            // The pointer left the window, so the controls go at once.
+            if left_window {
+                ui.hide_controls(false);
+            }
+        });
+    }
+    // The 2x pill takes the place of the floating controls. The libmpv player shows it in
+    // the control row, which therefore stays.
+    let hidden = fullscreen && (ui.read(cx).hud.hidden || (holding && !native));
+    if hidden && ui.read(cx).hud.hovered {
+        ui.update(cx, |ui, _| ui.hud.hovered = false);
+    }
     let mut body = div()
         .flex()
         .flex_1()
         .flex_col()
         .min_h_0()
         .w_full()
-        .child(stage)
+        .when(fullscreen, |body| body.bg(rgb(STAGE_BACKGROUND)))
+        .when(native && fullscreen, |body| {
+            let bar = top_bar(display_video, cx).when(hidden, |bar| bar.invisible());
+            body.child(reserved_row(bar, cx))
+        })
+        .child(stage(app, ui, display_video, position, layout, window, cx))
         .children(caption_band(app, position))
-        .child(hud);
+        .when(native && ui.read(cx).stats_open, |body| {
+            body.child(stats(app, position, cx))
+        })
+        .when(native, |body| {
+            body.children(end_card(app, ui, cx).map(|card| {
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .justify_center()
+                    .py_2()
+                    .bg(rgb(STAGE_BACKGROUND))
+                    .child(card)
+            }))
+        });
+    if !fullscreen {
+        body = body.child(controls(app, ui, display_video, position, layout, cx));
+    } else if native {
+        let bar = controls(app, ui, display_video, position, layout, cx)
+            .when(hidden, |bar| bar.invisible());
+        body = body.child(reserved_row(bar, cx));
+    }
+
     if let Some(min_height) = layout.details_min_height() {
         body =
             body.child(metadata(app, ui, display_video, details, window, cx).min_h(px(min_height)));
@@ -2193,6 +3185,17 @@ fn watch(
             ));
     }
     body
+}
+
+/// A row of the libmpv fullscreen layout. Nothing can float over that player's window, so the
+/// row keeps its place while its content is hidden. Otherwise the video would resize each time
+/// the controls come and go. Moving over the empty row brings them back.
+fn reserved_row(row: impl IntoElement, cx: &Context<UltraFastApp>) -> Div {
+    div()
+        .flex_shrink_0()
+        .w_full()
+        .on_mouse_move(cx.listener(wake_on_move))
+        .child(row)
 }
 
 /// How the watch page shares the window between the video and everything else.
@@ -2218,6 +3221,47 @@ impl WatchLayout {
             Self::Default => Some(120.0),
             Self::Theater => Some(72.0),
             Self::Fullscreen => None,
+        }
+    }
+}
+
+/// How large the controls are drawn. In fullscreen they follow YouTube's "big mode", where
+/// the 36 px row of controls is 54 px and everything in it grows by the same half.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlSize {
+    Regular,
+    Big,
+}
+
+impl ControlSize {
+    fn of(layout: WatchLayout) -> Self {
+        match layout {
+            WatchLayout::Fullscreen => Self::Big,
+            WatchLayout::Default | WatchLayout::Theater => Self::Regular,
+        }
+    }
+
+    fn factor(self) -> f32 {
+        match self {
+            Self::Regular => 1.0,
+            Self::Big => 1.5,
+        }
+    }
+
+    /// A length of the regular controls at this size.
+    fn px(self, regular: f32) -> Pixels {
+        px(regular * self.factor())
+    }
+
+    /// The small text of the controls: the time, the chapter and the speed.
+    fn text(self) -> gpui::Rems {
+        gpui::rems(0.75 * self.factor())
+    }
+
+    fn rail(self) -> volume::RailSize {
+        match self {
+            Self::Regular => volume::RailSize::Regular,
+            Self::Big => volume::RailSize::Big,
         }
     }
 }
@@ -2295,6 +3339,7 @@ fn stage(
     };
     if !audio_only {
         if let Some(frame) = video_frame {
+            content = content.children(ambient_glow(app, ui, &frame, layout, cx));
             content = content.child(
                 img(frame.image)
                     .absolute()
@@ -2373,10 +3418,14 @@ fn stage(
         );
     }
     let view = cx.weak_entity();
+    let stage_bounds = ui.read(cx).stage_bounds.clone();
+    let press_serial = ui.read(cx).press_serial.clone();
+    let pressed = ui.downgrade();
     let show_native = !overlay_open(app);
     content = content.child(
         canvas(
             move |mut bounds, window, cx| {
+                stage_bounds.set(Some(bounds));
                 let clip = window.content_mask().bounds;
                 let visible = bounds.intersect(&clip);
                 let clipped = if native_child {
@@ -2398,51 +3447,297 @@ fn stage(
                     app.video_engine.set_viewport_rect(bounds, window)
                 });
             },
-            |_, _, _, _| {},
+            move |_, _, window, _| {
+                // Every left press in the window is counted, also one that a menu or a button
+                // over the video takes, because a double click needs both of its presses on
+                // the video.
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, _, _| {
+                    if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left {
+                        press_serial.set(press_serial.get().wrapping_add(1));
+                    }
+                });
+                // The video itself only hears of moves over it. A press that strays off the
+                // video has to be followed there too, or it would still become a hold. Every
+                // other move in the window passes without touching the player.
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase != gpui::DispatchPhase::Capture
+                        || event.pressed_button != Some(MouseButton::Left)
+                    {
+                        return;
+                    }
+                    let Some(ui) = pressed.upgrade() else { return };
+                    if ui.read(cx).pointer.follows_pointer() {
+                        let at = (f32::from(event.position.x), f32::from(event.position.y));
+                        ui.update(cx, |ui, _| ui.pointer.moved(at));
+                    }
+                });
+            },
         )
         .absolute()
         .inset_0()
         .size_full(),
     );
+    content = content.child(
+        div()
+            .id("cinema-video-stage")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(MouseButton::Left, cx.listener(stage_press))
+            .on_mouse_down(MouseButton::Right, cx.listener(stage_context))
+            .on_mouse_up(MouseButton::Left, cx.listener(stage_release))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(stage_release_out))
+            .on_mouse_move(cx.listener(wake_on_move))
+            .on_scroll(cx.listener(stage_scroll)),
+    );
     if native_child {
         return content;
     }
-    content.children(engine.active_caption(position).map(|text| {
+    let state = ui.read(cx);
+    let holding = state.holding();
+    let animate = !cx.reduce_motion();
+    let fullscreen = layout == WatchLayout::Fullscreen;
+    let floating = fullscreen && !state.hud.hidden && !holding;
+    let reserve = controls_reserve(state.bar_height.get());
+    content = content.children(engine.active_caption(position).map(|text| {
         div()
             .absolute()
-            .bottom_3()
+            .bottom(px(if floating { reserve + 4.0 } else { 12.0 }))
             .left_3()
             .right_3()
             .flex()
             .justify_center()
-            .child(caption_text(text))
-    }))
+            .child(caption_text(
+                text,
+                app.store.cinema_prefs.caption_size_percent,
+            ))
+    }));
+    let lift = if floating { reserve } else { 0.0 };
+    content = content.children(more_videos_grid(app, ui, fullscreen, lift, cx));
+    if let Some(card) = end_card(app, ui, cx) {
+        content = content.child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                // The floating control bar keeps its strip at the bottom.
+                .when(fullscreen, |layer| layer.pb(px(reserve)))
+                .child(card.occlude()),
+        );
+    }
+    // Feedback is drawn over the end screen too, and takes no clicks from it.
+    content = content
+        .children(
+            state
+                .feedback
+                .seek()
+                .map(|seek| feedback::seek_layer(seek, animate)),
+        )
+        .children(
+            state
+                .feedback
+                .bezel()
+                .into_iter()
+                .flat_map(|bezel| feedback::bezel_layers(bezel, animate)),
+        )
+        .when(holding, |stage| stage.child(feedback::speedmaster_layer()));
+    if floating {
+        let measured = state.bar_height.clone();
+        content = content
+            .child(top_bar(video, cx).absolute().top_0().left_0().right_0())
+            .child(
+                controls(app, ui, video, position, layout, cx)
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .occlude()
+                    .child(
+                        canvas(
+                            move |bounds, window, _| {
+                                let height = f32::from(bounds.size.height);
+                                let known = measured.replace(Some(height));
+                                // What lies over the video was placed for the old height.
+                                if known.is_none_or(|known| (known - height).abs() > 0.5) {
+                                    window.request_animation_frame();
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    ),
+            );
+    }
+    if state.stats_open {
+        content = content.child(
+            stats(app, position, cx)
+                .absolute()
+                .left_2()
+                .top(px(if floating { TOP_BAR_HEIGHT + 6.0 } else { 8.0 }))
+                .max_w(relative(0.95))
+                .occlude(),
+        );
+    }
+    if let Some(menu) = state.menu {
+        let (width, height) = viewport(state);
+        let lift = if floating { reserve } else { 8.0 };
+        let w = width.min(300.0);
+        let h = (height - lift - 8.0).clamp(48.0, 420.0);
+        let sheet = div()
+            .id("yt-floating-menu")
+            .absolute()
+            .occlude()
+            .w(px(w))
+            .max_h(px(h))
+            .overflow_y_scroll()
+            .rounded_lg()
+            .shadow_lg()
+            .child(menu_sheet(app, ui, menu, None, cx));
+        content = content.child(match menu {
+            Menu::Context => {
+                let (x, y) = state.context_at;
+                let room = (height - CONTEXT_MENU_HEIGHT.min(h) - lift).max(0.0);
+                sheet
+                    .left(px(x.clamp(0.0, (width - w).max(0.0))))
+                    .top(px(y.clamp(0.0, room)))
+            }
+            Menu::Chapters => sheet.left(px(12.0)).bottom(px(lift)),
+            Menu::Settings(_) => sheet.right(px(12.0)).bottom(px(lift)),
+        });
+    }
+    content
+}
+
+/// Height kept clear for the control bar while it floats over the video in fullscreen: the
+/// timeline, the 54 px row of controls, their padding and some air.
+const FLOATING_CONTROLS_HEIGHT: f32 = 104.0;
+/// Air above a control bar that needs more than that.
+const FLOATING_CONTROLS_AIR: f32 = 8.0;
+/// Height of the title bar at the top of the fullscreen video.
+const TOP_BAR_HEIGHT: f32 = 64.0;
+/// Height of the right-click menu, to keep all of it on the video.
+const CONTEXT_MENU_HEIGHT: f32 = 300.0;
+
+/// Room to keep clear at the bottom of the fullscreen video. `bar` is the height the floating
+/// control bar was last laid out at. In a narrow window its groups wrap onto a second row, and
+/// captions, menus and the related videos have to clear that row too.
+fn controls_reserve(bar: Option<f32>) -> f32 {
+    bar.map_or(FLOATING_CONTROLS_HEIGHT, |bar| {
+        (bar + FLOATING_CONTROLS_AIR).max(FLOATING_CONTROLS_HEIGHT)
+    })
+}
+
+/// The average colour of a BGRA frame, read from a sparse grid of pixels, as `0xRRGGBB`.
+fn ambient_color(bgra: &[u8], width: u32, height: u32) -> Option<u32> {
+    const COLUMNS: usize = 8;
+    const ROWS: usize = 6;
+    let (width, height) = (width as usize, height as usize);
+    if width == 0 || height == 0 || bgra.len() < width * height * 4 {
+        return None;
+    }
+    let mut sum = [0usize; 3];
+    for row in 0..ROWS {
+        for column in 0..COLUMNS {
+            let x = (2 * column + 1) * width / (2 * COLUMNS);
+            let y = (2 * row + 1) * height / (2 * ROWS);
+            let pixel = &bgra[(y * width + x) * 4..][..3];
+            for (total, channel) in sum.iter_mut().zip(pixel) {
+                *total += usize::from(*channel);
+            }
+        }
+    }
+    let [blue, green, red] = sum.map(|total| (total / (COLUMNS * ROWS)) as u32);
+    Some((red << 16) | (green << 8) | blue)
+}
+
+/// Where a picture of `frame` pixels sits when it is fitted into a `stage`: left, top, width
+/// and height.
+fn contain_rect(stage: (f32, f32), frame: (u32, u32)) -> Option<(f32, f32, f32, f32)> {
+    let (frame_w, frame_h) = (frame.0 as f32, frame.1 as f32);
+    if stage.0 <= 0.0 || stage.1 <= 0.0 || frame_w <= 0.0 || frame_h <= 0.0 {
+        return None;
+    }
+    let scale = (stage.0 / frame_w).min(stage.1 / frame_h);
+    let (w, h) = (frame_w * scale, frame_h * scale);
+    Some(((stage.0 - w) / 2.0, (stage.1 - h) / 2.0, w, h))
+}
+
+/// Ambient mode is a soft glow in the colour of the picture, behind it. The stage clips the
+/// glow, so it lights the bars beside the picture and never the title or the buttons.
+fn ambient_glow(
+    app: &UltraFastApp,
+    ui: &Entity<CinemaState>,
+    frame: &VideoFrame,
+    layout: WatchLayout,
+    cx: &Context<UltraFastApp>,
+) -> Option<Div> {
+    let wanted = app.store.cinema_prefs.ambient_mode
+        && layout != WatchLayout::Fullscreen
+        && current_palette(app).dark
+        && !cx.reduce_motion();
+    if !wanted {
+        return None;
+    }
+    let stage = ui.read(cx).stage_bounds.get()?.size;
+    let color = ambient_color(frame.image.as_bytes(0)?, frame.width, frame.height)?;
+    let (x, y, w, h) = contain_rect(
+        (stage.width.into(), stage.height.into()),
+        (frame.width, frame.height),
+    )?;
+    Some(
+        div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(w))
+            .h(px(h))
+            .shadow(vec![cast(rgb(color), 0.6, 0.0, 96.0, 16.0)]),
+    )
 }
 
 /// Native-player captions sit in a band under the video, because nothing can overlap the player.
 fn caption_band(app: &UltraFastApp, position: u64) -> Option<Div> {
     (native_video(app) && app.store.cinema_caption_lang.is_some()).then(|| {
+        let percent = app.store.cinema_prefs.caption_size_percent;
+        // Room for one line at rest and two when the text wraps, at the chosen size.
+        let line = caption_pixels(percent) * CAPTION_LINE_HEIGHT;
         div()
             .flex_shrink_0()
-            .min_h(px(50.0))
-            .max_h(px(112.0))
+            .min_h(px((line + 16.0).max(50.0)))
+            .max_h(px((line * 2.0 + 16.0).max(112.0)))
             .overflow_hidden()
             .flex()
             .items_center()
             .justify_center()
             .bg(rgb(STAGE_BACKGROUND))
-            .children(app.video_engine.active_caption(position).map(caption_text))
+            .children(
+                app.video_engine
+                    .active_caption(position)
+                    .map(|text| caption_text(text, percent)),
+            )
     })
 }
 
-fn caption_text(text: String) -> Div {
+const CAPTION_LINE_HEIGHT: f32 = 1.22;
+
+/// The height of caption text in pixels. 100% is 18 px.
+fn caption_pixels(percent: u16) -> f32 {
+    18.0 * f32::from(CinemaPreferences::nearest_caption_size(percent)) / 100.0
+}
+
+fn caption_text(text: String, percent: u16) -> Div {
+    let size = caption_pixels(percent);
     div()
         .rounded_sm()
         .px_3()
         .py_1()
         .bg(rgba(0x05070ce8))
         .text_color(gpui::white())
-        .text_lg()
+        .text_size(px(size))
+        .line_height(px(size * CAPTION_LINE_HEIGHT))
         .text_center()
         .whitespace_normal()
         .child(text)
@@ -2489,6 +3784,7 @@ fn overlay_open(app: &UltraFastApp) -> bool {
     app.store.copilot_open
         || app.store.palette_open
         || app.store.settings_open
+        || app.store.hardware_setup_open
         || app.store.shortcuts_open
         || app.store.queue_open
         || app.store.theme_popover_open
@@ -2498,6 +3794,7 @@ fn overlay_open(app: &UltraFastApp) -> bool {
 }
 
 fn handoff(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    end_gestures_leaving(app, cx);
     let id = current_id(app).map(str::to_owned);
     let position = app.store.playback_position_ms();
     app.run_backend(
@@ -2507,8 +3804,30 @@ fn handoff(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
     );
 }
 
+fn volume_icon(percent: u8, muted: bool) -> BezelIcon {
+    if muted || percent == 0 {
+        BezelIcon::Muted
+    } else if percent < 50 {
+        BezelIcon::VolumeLow
+    } else {
+        BezelIcon::Volume
+    }
+}
+
 fn toggle_mute(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
     let mute = !app.store.playback.muted;
+    // Muting reads as 0%. Unmuting reads as the level that comes back.
+    let percent = if mute {
+        0
+    } else {
+        volume::shown_for(cx, &app.store.playback).percent()
+    };
+    show_bezel(
+        app,
+        Some(volume_icon(percent, mute)),
+        Some(format!("{percent}%").into()),
+        cx,
+    );
     app.run_backend(
         move |backend| async move { backend.set_volume(None, Some(mute), None).await },
         |app, snapshot, _| app.store.set_playback(snapshot),
@@ -2575,21 +3894,6 @@ fn caption_language<'a>(tracks: &'a [rytm_core::CaptionTrack], preferred: &str) 
         .map(|track| track.lang_code.as_str())
 }
 
-fn watch_command(key: &str, duration: u64) -> Option<crate::state::PlaybackCommand> {
-    use crate::state::PlaybackCommand::{Seek, SeekBy, Toggle};
-    match key {
-        "j" => Some(SeekBy(-10_000)),
-        "k" => Some(Toggle),
-        "l" => Some(SeekBy(10_000)),
-        _ => match key.as_bytes() {
-            [digit @ b'0'..=b'9'] if duration > 0 => Some(Seek(
-                ((duration as u128 * u128::from(digit - b'0')) / 10) as u64,
-            )),
-            _ => None,
-        },
-    }
-}
-
 fn toggle_video_loop(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
     let duration = app.store.playback.duration_ms;
     let current = app.store.playback.ab_loop;
@@ -2632,50 +3936,850 @@ fn toggle_video_loop(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
     );
 }
 
+fn jump_chapter(app: &mut UltraFastApp, start: u64, title: String, cx: &mut Context<UltraFastApp>) {
+    let ui = app.cinema.clone();
+    ui.update(cx, |ui, _| ui.menu = None);
+    let side = if start < app.store.playback_position_ms() {
+        Side::Back
+    } else {
+        Side::Forward
+    };
+    // The overlay names the chapter only when the seek went out.
+    if seek(app, &ui, start, false, cx) {
+        show_seek(app, side, SeekLabel::Chapter(title.into()), cx);
+    }
+}
+
+/// Sets the speed from the settings panel. A hold ends first, so the choice is not undone
+/// when the button goes up.
+fn choose_speed(app: &UltraFastApp, rate: f32, cx: &mut Context<UltraFastApp>) {
+    end_gestures(app, cx);
+    set_rate(app, rate, cx);
+    cx.notify();
+}
+
+fn nudge_speed(app: &UltraFastApp, step: f32, up: bool, cx: &mut Context<UltraFastApp>) -> f32 {
+    let restored = end_gestures(app, cx);
+    let rate = keys::speed_after_step(restored, target_rate(app, cx), step, up);
+    set_rate(app, rate, cx);
+    cx.notify();
+    rate
+}
+
+fn scale_caption(app: &mut UltraFastApp, up: bool, cx: &mut Context<UltraFastApp>) {
+    let size = keys::step_caption_size(app.store.cinema_prefs.caption_size_percent, up);
+    set_caption_size(app, size, cx);
+    show_bezel(
+        app,
+        Some(BezelIcon::CaptionsOn),
+        Some(format!("{size}%").into()),
+        cx,
+    );
+}
+
+fn set_caption_size(app: &mut UltraFastApp, percent: u16, cx: &mut Context<UltraFastApp>) {
+    app.store.cinema_prefs.caption_size_percent = percent;
+    app.remember_cinema(cx);
+    cx.notify();
+}
+
+fn set_autoplay(app: &mut UltraFastApp, on: bool, cx: &mut Context<UltraFastApp>) {
+    app.store.cinema_prefs.autoplay = on;
+    app.remember_cinema(cx);
+    cx.notify();
+}
+
+fn set_ambient(app: &mut UltraFastApp, on: bool, cx: &mut Context<UltraFastApp>) {
+    app.store.cinema_prefs.ambient_mode = on;
+    app.remember_cinema(cx);
+    cx.notify();
+}
+
+/// Play or pause without a bezel, for a click on the video that showed its bezel 200 ms ago.
+fn toggle_play(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    app.cinema.update(cx, |ui, _| ui.cancel_countdown());
+    app.playback(PlaybackCommand::Toggle, cx);
+    cx.notify();
+}
+
+fn toggle_play_with_bezel(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    let icon = if playing_or_loading(app) {
+        BezelIcon::Pause
+    } else {
+        BezelIcon::Play
+    };
+    show_bezel(app, Some(icon), None, cx);
+    toggle_play(app, cx);
+}
+
+fn seek_by(app: &mut UltraFastApp, side: Side, seconds: u32, cx: &mut Context<UltraFastApp>) {
+    let delta = keys::seek_delta_ms(side, seconds, app.store.playback.playback_rate);
+    app.playback(PlaybackCommand::SeekBy(delta), cx);
+    show_seek(app, side, SeekLabel::Seconds(seconds), cx);
+}
+
+fn change_volume(app: &mut UltraFastApp, up: bool, cx: &mut Context<UltraFastApp>) {
+    let shown = volume::nudge(app, if up { 5 } else { -5 }, cx);
+    show_bezel(
+        app,
+        Some(volume_icon(shown.percent(), shown.is_muted())),
+        Some(format!("{}%", shown.percent()).into()),
+        cx,
+    );
+}
+
+fn step_frame(app: &mut UltraFastApp, forward: bool, cx: &mut Context<UltraFastApp>) {
+    if app.store.playback.status != PlaybackStatus::Paused {
+        return;
+    }
+    let step = keys::frame_ms(app.video_engine.telemetry().source_fps);
+    let at = app.store.playback_position_ms();
+    let target = if forward {
+        at.saturating_add(step)
+    } else {
+        at.saturating_sub(step)
+    };
+    let duration = app.store.playback.duration_ms;
+    let target = if duration > 0 {
+        target.min(duration)
+    } else {
+        target
+    };
+    let ui = app.cinema.clone();
+    seek(app, &ui, target, false, cx);
+}
+
+fn toggle_theater(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    if !app.store.fullscreen {
+        app.store.cinema_theater = !app.store.cinema_theater;
+        cx.notify();
+    }
+}
+
+fn toggle_mini(app: &mut UltraFastApp, window: &mut Window, cx: &mut Context<UltraFastApp>) {
+    end_gestures(app, cx);
+    if window.is_fullscreen() {
+        app.cinema.update(cx, |ui, _| ui.mini_pending = true);
+        app.window_action(WindowAction::ToggleFullscreen, window, cx);
+    } else {
+        app.window_action(WindowAction::ToggleMini, window, cx);
+    }
+}
+
+fn toggle_captions(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    if app.store.cinema_caption_lang.is_some() {
+        set_caption(app, None, cx);
+        show_bezel(app, Some(BezelIcon::CaptionsOff), None, cx);
+    } else if let Some(lang) = caption_language(caption_tracks(app), app.store.t("en", "ja")) {
+        set_caption(app, Some(lang.to_owned()), cx);
+        show_bezel(app, Some(BezelIcon::CaptionsOn), None, cx);
+    } else {
+        app.store.toast(
+            "info",
+            app.store.t("No captions available", "字幕はありません"),
+        );
+        cx.notify();
+    }
+}
+
+/// Escape closes what is open on the player, innermost first. False when nothing was open,
+/// which leaves Escape to its window-wide meaning of leaving fullscreen.
+fn dismiss(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) -> bool {
+    let held = app.cinema.read(cx).holding();
+    end_gestures(app, cx);
+    app.cinema.update(cx, |ui, _| {
+        if ui.menu.take().is_some() || held || std::mem::take(&mut ui.drawer_open) {
+            return true;
+        }
+        if ui.up_next.is_counting() {
+            ui.cancel_countdown();
+            return true;
+        }
+        std::mem::take(&mut ui.stats_open)
+    })
+}
+
+/// Ctrl with an arrow key jumps chapters. On macOS that chord is Option with an arrow key.
+pub(crate) fn is_chapter_chord(key: &str, mods: gpui::Modifiers) -> bool {
+    let chord = if cfg!(target_os = "macos") {
+        mods.alt && !mods.control
+    } else {
+        mods.control && !mods.alt
+    };
+    chord && !mods.shift && !mods.platform && !mods.function && matches!(key, "left" | "right")
+}
+
+/// The watch page shows a video and nothing of the app lies over it, so the keys of the
+/// player are live.
+fn player_in_front(app: &UltraFastApp) -> bool {
+    in_cinema(app) && current_id(app).is_some() && !overlay_open(app)
+}
+
 pub(crate) fn handle_watch_key(
     app: &mut UltraFastApp,
     event: &gpui::KeyDownEvent,
+    window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) -> bool {
-    if !in_cinema(app) || current_id(app).is_none() || overlay_open(app) {
+    if !player_in_front(app) {
         return false;
     }
-    let key = event.keystroke.key.as_str();
-    if event.keystroke.modifiers.shift {
-        if !key.eq_ignore_ascii_case("l") {
-            return false;
-        }
-        if !event.is_held {
-            toggle_video_loop(app, cx);
-        }
+    let stroke = &event.keystroke;
+    let mods = stroke.modifiers;
+    let chapter = is_chapter_chord(&stroke.key, mods);
+    if !chapter && (mods.control || mods.alt || mods.platform || mods.function) {
+        return false;
+    }
+    let mods = KeyMods {
+        shift: mods.shift,
+        chapter,
+    };
+    let Some(key) = keys::watch_key(&stroke.key, stroke.key_char.as_deref(), mods) else {
+        return false;
+    };
+    if event.is_held && !keys::repeats(key) {
         return true;
     }
-    if let Some(command) = watch_command(key, app.store.playback.duration_ms) {
-        if !event.is_held || matches!(command, crate::state::PlaybackCommand::SeekBy(_)) {
-            app.playback(command, cx);
-        }
-        return true;
+    let handled = run_watch_key(app, key, window, cx);
+    if handled {
+        wake_hud(app, cx);
     }
+    handled
+}
+
+fn run_watch_key(
+    app: &mut UltraFastApp,
+    key: WatchKey,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) -> bool {
+    let duration = app.store.playback.duration_ms;
+    let ui = app.cinema.clone();
     match key {
-        "t" | "c" if event.is_held => return true,
-        "t" if !app.store.fullscreen => {
-            app.store.cinema_theater = !app.store.cinema_theater;
+        WatchKey::SpaceDown => {
+            let now = Instant::now();
+            let (generation, interrupted) = ui.update(cx, |ui, _| ui.space.press(now, None));
+            if let Some(held) = interrupted {
+                end_hold(app, held, cx);
+            }
+            arm_hold(HoldSource::Space, generation, now, window, cx);
         }
-        "c" if app.store.cinema_caption_lang.is_some() => set_caption(app, None, cx),
-        "c" => {
-            if let Some(lang) = caption_language(caption_tracks(app), app.store.t("en", "ja")) {
-                set_caption(app, Some(lang.to_owned()), cx);
-            } else {
-                app.store.toast(
-                    "info",
-                    app.store.t("No captions available", "字幕はありません"),
-                );
+        WatchKey::TogglePlay => toggle_play_with_bezel(app, cx),
+        WatchKey::ToggleMute => toggle_mute(app, cx),
+        WatchKey::Seek { side, seconds } => seek_by(app, side, seconds, cx),
+        WatchKey::Volume { up } => change_volume(app, up, cx),
+        WatchKey::SeekTenth(tenth) if duration > 0 => {
+            seek(app, &ui, keys::tenth_ms(duration, tenth), false, cx);
+        }
+        WatchKey::SeekEnd if duration > 0 => {
+            seek(app, &ui, duration.saturating_sub(2_000), false, cx);
+        }
+        WatchKey::SeekTenth(_) | WatchKey::SeekEnd => {}
+        WatchKey::SeekStart => {
+            seek(app, &ui, 0, false, cx);
+        }
+        WatchKey::FrameStep { forward } => step_frame(app, forward, cx),
+        WatchKey::Speed { up } => {
+            let rate = nudge_speed(app, keys::SPEED_KEY_STEP, up, cx);
+            show_bezel(app, None, Some(format!("{rate}x").into()), cx);
+        }
+        WatchKey::Chapter { next } => {
+            let at = app.store.playback_position_ms();
+            let target = watch_video(app)
+                .and_then(|video| adjacent_chapter(&video.chapters, at, next))
+                .map(|chapter| (chapter.start_ms, chapter.title.clone()));
+            if let Some((start, title)) = target {
+                jump_chapter(app, start, title, cx);
             }
         }
-        _ => return false,
+        WatchKey::CaptionSize { up } => scale_caption(app, up, cx),
+        WatchKey::Captions => toggle_captions(app, cx),
+        WatchKey::Fullscreen => app.window_action(WindowAction::ToggleFullscreen, window, cx),
+        WatchKey::Theater => toggle_theater(app, cx),
+        WatchKey::MiniPlayer => toggle_mini(app, window, cx),
+        WatchKey::NextVideo => navigate_video(app, true, window, cx),
+        WatchKey::PreviousVideo => navigate_video(app, false, window, cx),
+        WatchKey::Loop => toggle_video_loop(app, cx),
+        WatchKey::PlayInMusic => handoff(app, cx),
+        WatchKey::Dismiss => {
+            let dismissed = dismiss(app, cx);
+            if dismissed {
+                cx.notify();
+            }
+            return dismissed;
+        }
+    }
+    true
+}
+
+/// What the release of Space does once the keyboard may have gone elsewhere. A short press
+/// that ends in a text field, on a button or under an overlay is not a tap on the video. A
+/// hold ends wherever the key comes up.
+fn space_up(released: Released, on_player: bool) -> Released {
+    match released {
+        Released::Click if !on_player => Released::Nothing,
+        released => released,
+    }
+}
+
+/// Space went up. A short press toggles play and pause here, on the way up, because a long
+/// one is the 2x hold. True when the release belonged to a press the player took.
+pub(crate) fn handle_watch_key_up(
+    app: &mut UltraFastApp,
+    event: &gpui::KeyUpEvent,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) -> bool {
+    if event.keystroke.key != "space" {
+        return false;
+    }
+    let released = app.cinema.update(cx, |ui, _| ui.space.release());
+    if released == Released::Nothing {
+        return false;
+    }
+    // The test the key-down passed, asked again now that the key comes up.
+    let on_player = player_in_front(app) && app.shortcuts_focused(window, cx);
+    match space_up(released, on_player) {
+        Released::Nothing => {}
+        Released::Click => {
+            toggle_play_with_bezel(app, cx);
+            wake_hud(app, cx);
+        }
+        Released::HoldEnded(held) => end_hold(app, held, cx),
+    }
+    true
+}
+
+/// The title across the top of the fullscreen video, at the size of YouTube's big mode.
+fn top_bar(video: &VideoItem, cx: &Context<UltraFastApp>) -> Div {
+    div()
+        .on_mouse_move(cx.listener(wake_on_move))
+        .flex_shrink_0()
+        .w_full()
+        .h(px(TOP_BAR_HEIGHT))
+        .px(px(24.0))
+        .flex()
+        .items_center()
+        .bg(rgba(0x06070bd9))
+        .text_color(gpui::white())
+        .text_size(px(27.0))
+        .child(div().min_w_0().truncate().child(video.title.clone()))
+}
+
+/// How the related videos lie over the video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoreVideos {
+    /// Over all of a video that ended with nothing to play next.
+    Endscreen,
+    /// Pulled up from the bottom of the fullscreen video with the wheel.
+    Drawer,
+}
+
+fn more_videos(ended_for_good: bool, drawer_open: bool, fullscreen: bool) -> Option<MoreVideos> {
+    if ended_for_good {
+        Some(MoreVideos::Endscreen)
+    } else if drawer_open && fullscreen {
+        Some(MoreVideos::Drawer)
+    } else {
+        None
+    }
+}
+
+/// The related videos as a grid of tiles. `lift` keeps it clear of the floating control bar.
+fn more_videos_grid(
+    app: &UltraFastApp,
+    ui: &Entity<CinemaState>,
+    fullscreen: bool,
+    lift: f32,
+    cx: &Context<UltraFastApp>,
+) -> Option<gpui::Stateful<Div>> {
+    let state = ui.read(cx);
+    let playback = &app.store.playback;
+    // A looping video stops for a moment before it starts again. That is not an end.
+    let ended_for_good =
+        reached_eof(playback) && playback.ab_loop.is_none() && !state.up_next.is_counting();
+    let mode = more_videos(ended_for_good, state.drawer_open, fullscreen)?;
+    let details = app
+        .store
+        .yt_watch
+        .as_ref()
+        .filter(|details| Some(details.video.id.as_str()) == current_id(app))?;
+    let related: Vec<_> = details
+        .related
+        .iter()
+        .filter(|video| !video.is_short && !video.id.is_empty() && video.id != details.video.id)
+        .take(12)
+        .collect();
+    if related.is_empty() {
+        return None;
+    }
+    let tile_w = (viewport(state).0 * 0.27).clamp(160.0, 320.0);
+    let thumb_h = (tile_w * 9.0 / 16.0).round();
+    let tiles = related.into_iter().enumerate().map(|(index, video)| {
+        let item = video.clone();
+        div()
+            .id(("yt-more-video", index))
+            .w(px(tile_w))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|tile| tile.bg(gpui::white().alpha(0.12)))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                play_video(app, item.clone(), None, window, cx)
+            }))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(thumb_h))
+                    .rounded_md()
+                    .overflow_hidden()
+                    .bg(gpui::black())
+                    .children(
+                        state
+                            .thumbs
+                            .get(&video.thumbnail_url)
+                            .map(|source| img(source).size_full().object_fit(ObjectFit::Cover)),
+                    )
+                    .when(video.duration_ms > 0, |thumb| {
+                        thumb.child(
+                            div()
+                                .absolute()
+                                .bottom(px(4.0))
+                                .right(px(4.0))
+                                .px(px(4.0))
+                                .rounded(px(3.0))
+                                .bg(gpui::black().alpha(0.78))
+                                .text_size(px(11.0))
+                                .child(time(video.duration_ms)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .line_clamp(2)
+                    .child(video.title.clone()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(gpui::white().alpha(0.7))
+                    .truncate()
+                    .child(video.channel.clone()),
+            )
+    });
+    let grid = div()
+        .id("yt-more-videos")
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom(px(lift))
+        .occlude()
+        .overflow_y_scroll()
+        .track_scroll(&state.drawer_scroll)
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .text_color(gpui::white())
+        .on_mouse_move(cx.listener(wake_on_move))
+        .on_scroll(cx.listener(|app, event: &gpui::ScrollEvent, _, cx| {
+            // Opening is the video's business. The list only puts an open drawer away.
+            let ui = app.cinema.read(cx);
+            let at_top = ui.drawer_scroll.offset().y >= px(0.0);
+            if ui.drawer_open
+                && let Some(down) = wheel_down(event)
+                && !drawer_after_wheel(true, down, at_top)
+            {
+                app.cinema.update(cx, |ui, _| ui.drawer_open = false);
+                cx.notify();
+            }
+        }))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(app.store.t("More videos", "他の動画")),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .gap(px(12.0))
+                .children(tiles),
+        );
+    Some(match mode {
+        MoreVideos::Endscreen => grid.top_0().bg(rgba(0x000000bf)),
+        MoreVideos::Drawer => grid.h(relative(0.6)).bg(rgba(0x000000d9)),
+    })
+}
+
+/// The "Up next" card that counts down to the next video.
+fn end_card(
+    app: &UltraFastApp,
+    ui: &Entity<CinemaState>,
+    cx: &Context<UltraFastApp>,
+) -> Option<Div> {
+    let state = ui.read(cx);
+    let UpNext::Counting { remaining, total } = state.up_next else {
+        return None;
+    };
+    let next = next_video(app, cx)?;
+    let store = &app.store;
+    let heading = match store.locale {
+        Locale::En => format!("Up next in {remaining}"),
+        Locale::Ja => format!("次の動画まで {remaining} 秒"),
+    };
+    let elapsed = f32::from(total.saturating_sub(remaining)) * 100.0 / f32::from(total.max(1));
+    Some(
+        div()
+            .w(px(360.0))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .rounded_lg()
+            .bg(rgba(0x0a0b10f2))
+            .text_color(gpui::white())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child(
+                        ProgressCircle::new("yt-up-next-ring")
+                            .value(elapsed)
+                            .color(gpui::white())
+                            .size(px(18.0)),
+                    )
+                    .child(heading),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .children(state.thumbs.get(&next.thumbnail_url).map(|source| {
+                        img(source)
+                            .flex_shrink_0()
+                            .w(px(128.0))
+                            .h(px(72.0))
+                            .rounded_md()
+                            .object_fit(ObjectFit::Cover)
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .line_clamp(2)
+                                    .child(next.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(gpui::white().alpha(0.7))
+                                    .truncate()
+                                    .child(next.channel.clone()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("yt-autoplay-cancel")
+                            .small()
+                            .label(store.t("Cancel", "キャンセル"))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.window_focus.focus(window, cx);
+                                app.cinema.update(cx, |ui, _| ui.cancel_countdown());
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("yt-autoplay-now")
+                            .primary()
+                            .small()
+                            .label(store.t("Play now", "今すぐ再生"))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                navigate_video(app, true, window, cx)
+                            })),
+                    ),
+            ),
+    )
+}
+
+fn viewport(ui: &CinemaState) -> (f32, f32) {
+    ui.stage_bounds
+        .get()
+        .map_or((0.0, 0.0), |b| (b.size.width.into(), b.size.height.into()))
+}
+
+/// Two decimals as a JSON number. An `f32` widened as it is would print its rounding noise.
+fn hundredths(value: f32) -> f64 {
+    (f64::from(value) * 100.0).round() / 100.0
+}
+
+fn debug_info(
+    id: &str,
+    t: &VideoTelemetry,
+    viewport: (f32, f32),
+    position: u64,
+    speed: f32,
+    volume: f32,
+    muted: bool,
+) -> String {
+    serde_json::json!({
+        "video_id": id, "decoder": t.decoder_label, "backend": format!("{:?}", t.backend_kind),
+        "viewport": {"width": viewport.0.round(), "height": viewport.1.round()},
+        "frame": {"width": t.frame_width, "height": t.frame_height, "pts_ms": t.frame_pts_ms},
+        "source": {"width": t.source_width, "height": t.source_height, "fps": t.source_fps,
+            "itag": t.source_itag, "bitrate": t.source_bitrate, "mime": t.source_mime},
+        "position_ms": position, "playback_rate": hundredths(speed),
+        "volume": hundredths(volume), "muted": muted,
+    })
+    .to_string()
+}
+
+fn copy_text(app: &mut UltraFastApp, text: String, cx: &mut Context<UltraFastApp>) {
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+    app.store
+        .toast("info", app.store.t("Copied", "コピーしました"));
+    cx.notify();
+}
+
+fn copy_debug(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    let playback = &app.store.playback;
+    let info = debug_info(
+        current_id(app).unwrap_or_default(),
+        &app.video_engine.telemetry(),
+        viewport(app.cinema.read(cx)),
+        app.store.playback_position_ms(),
+        playback.playback_rate,
+        playback.volume,
+        playback.muted,
+    );
+    copy_text(app, info, cx);
+}
+
+fn stats(app: &UltraFastApp, position: u64, cx: &Context<UltraFastApp>) -> Div {
+    let store = &app.store;
+    let t = app.video_engine.telemetry();
+    let (w, h) = viewport(app.cinema.read(cx));
+    let size = match (
+        t.frame_width.or(t.source_width),
+        t.frame_height.or(t.source_height),
+    ) {
+        (Some(width), Some(height)) => format!("{width}×{height}"),
+        _ => "N/A".to_owned(),
+    };
+    let fps = t
+        .source_fps
+        .filter(|&fps| fps > 0)
+        .map_or_else(|| "?".to_owned(), |fps| fps.to_string());
+    let sync = t.frame_pts_ms.map_or_else(
+        || {
+            store
+                .video_sync
+                .as_ref()
+                .filter(|s| Some(s.media_id.as_str()) == current_id(app))
+                .map_or_else(
+                    || "N/A".to_owned(),
+                    |s| format!("{} ms · #{}", s.media_pts_ms, s.sync_epoch),
+                )
+        },
+        |pts| format!("{:+} ms", i128::from(pts) - i128::from(position)),
+    );
+    let chapter = watch_video(app)
+        .and_then(|video| chapter_at(&video.chapters, position))
+        .map_or("N/A", |c| c.title.as_str());
+    let fields = [
+        (
+            store.t("Video ID", "動画 ID"),
+            current_id(app).unwrap_or_default().to_owned(),
+        ),
+        (store.t("Viewport", "表示領域"), format!("{w:.0}×{h:.0}")),
+        (
+            store.t("Resolution / FPS", "解像度 / FPS"),
+            format!("{size} @ {fps}"),
+        ),
+        (store.t("Decoder", "デコーダー"), t.decoder_label.to_owned()),
+        (
+            store.t("Speed", "再生速度"),
+            format!("{}x", store.playback.playback_rate),
+        ),
+        (
+            store.t("Volume", "音量"),
+            format!(
+                "{:.0}%",
+                if store.playback.muted {
+                    0.0
+                } else {
+                    store.playback.volume * 100.0
+                }
+            ),
+        ),
+        (store.t("Sync", "同期"), sync),
+        (store.t("Chapter", "チャプター"), chapter.to_owned()),
+    ];
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .flex_shrink_0()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .bg(rgba(0x080910ed))
+        .text_xs()
+        .text_color(gpui::white())
+        .child(
+            div()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(store.t("Stats for nerds", "詳細統計情報")),
+        )
+        .children(fields.into_iter().map(|(label, value)| {
+            div()
+                .max_w(px(300.0))
+                .truncate()
+                .child(format!("{label}  {value}"))
+        }))
+        .child(
+            Button::new("yt-stats-copy")
+                .small()
+                .label(store.t("Copy debug info", "デバッグ情報をコピー"))
+                .on_click(cx.listener(|app, _, _, cx| copy_debug(app, cx))),
+        )
+        .child(
+            Button::new("yt-stats-close")
+                .small()
+                .label("×")
+                .accessibility_label(store.t("Close", "閉じる"))
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.cinema.update(cx, |ui, _| ui.stats_open = false);
+                    cx.notify();
+                })),
+        )
+}
+
+fn embed_code(id: &str) -> String {
+    let safe: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    format!(
+        r#"<iframe width="560" height="315" src="https://www.youtube.com/embed/{safe}" title="YouTube video player" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>"#
+    )
+}
+
+/// The right-click menu, in YouTube's order. The app's own entry comes last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextAction {
+    Loop,
+    Mini,
+    Link,
+    TimedLink,
+    Embed,
+    Debug,
+    Stats,
+    Music,
+}
+
+const CONTEXT_ACTIONS: [ContextAction; 8] = [
+    ContextAction::Loop,
+    ContextAction::Mini,
+    ContextAction::Link,
+    ContextAction::TimedLink,
+    ContextAction::Embed,
+    ContextAction::Debug,
+    ContextAction::Stats,
+    ContextAction::Music,
+];
+
+fn context_action(
+    app: &mut UltraFastApp,
+    action: ContextAction,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    use ContextAction::*;
+    app.cinema.update(cx, |ui, _| ui.menu = None);
+    app.window_focus.focus(window, cx);
+    match action {
+        Loop => toggle_video_loop(app, cx),
+        Link | TimedLink | Embed => {
+            let Some(id) = current_id(app) else { return };
+            let text = match action {
+                TimedLink => format!(
+                    "https://youtu.be/{id}?t={}",
+                    app.store.playback_position_ms() / 1000
+                ),
+                Embed => embed_code(id),
+                _ => format!("https://youtu.be/{id}"),
+            };
+            copy_text(app, text, cx);
+        }
+        Mini => toggle_mini(app, window, cx),
+        Music => handoff(app, cx),
+        Debug => copy_debug(app, cx),
+        Stats => app
+            .cinema
+            .update(cx, |ui, _| ui.stats_open = !ui.stats_open),
     }
     cx.notify();
-    true
+}
+
+fn context_rows(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> Vec<gpui::AnyElement> {
+    use ContextAction::*;
+    let s = &app.store;
+    let looping = s.playback.ab_loop == Some((0, s.playback.duration_ms));
+    let mut rows = Vec::new();
+    for (index, action) in CONTEXT_ACTIONS.into_iter().enumerate() {
+        let label = match action {
+            Loop => s.t("Loop", "ループ再生"),
+            Mini => s.t("Miniplayer", "ミニプレーヤー"),
+            Link => s.t("Copy video URL", "動画の URL をコピー"),
+            TimedLink => s.t(
+                "Copy video URL at current time",
+                "現時点の動画 URL をコピー",
+            ),
+            Embed => s.t("Copy embed code", "埋め込みコードをコピー"),
+            Debug => s.t("Copy debug info", "デバッグ情報をコピー"),
+            Stats => s.t("Stats for nerds", "詳細統計情報"),
+            Music => s.t("Play in Music (Shift+M)", "音楽で再生 (Shift+M)"),
+        };
+        if action == Music {
+            rows.push(menu_separator(cx).into_any_element());
+        }
+        let look = RowLook {
+            // Only Loop is a checkbox. The tick column keeps the other labels in line.
+            checked: Some(action == Loop && looping),
+            ..RowLook::default()
+        };
+        rows.push(
+            menu_row(("yt-context", index), label, look, cx)
+                .on_click(
+                    cx.listener(move |app, _, window, cx| context_action(app, action, window, cx)),
+                )
+                .into_any_element(),
+        );
+    }
+    rows
 }
 
 fn controls(
@@ -2685,7 +4789,7 @@ fn controls(
     position: u64,
     layout: WatchLayout,
     cx: &Context<UltraFastApp>,
-) -> Div {
+) -> gpui::Stateful<Div> {
     use gpui_component::Selectable as _;
 
     let store = &app.store;
@@ -2693,73 +4797,84 @@ fn controls(
     let accent: gpui::Hsla = rgb(palette.accent).into();
     let muted_text = cx.theme().muted_foreground;
     let fullscreen = layout == WatchLayout::Fullscreen;
+    let size = ControlSize::of(layout);
     let glass = glass_mode(app).filter(|_| !fullscreen);
-    let playing = matches!(
-        store.playback.status,
-        PlaybackStatus::Playing | PlaybackStatus::Loading
-    );
+    let playing = playing_or_loading(app);
+    let ended = reached_eof(&store.playback);
     let duration = if store.playback.duration_ms > 0 {
         store.playback.duration_ms
     } else {
         video.duration_ms
     };
-    let menu = ui.read(cx).menu;
+    let state = ui.read(cx);
+    let menu = state.menu;
     let toggle_menu = |item: Menu| {
         let state = ui.clone();
-        cx.listener(move |_, _: &gpui::ClickEvent, _, cx| {
+        cx.listener(move |app, _: &gpui::ClickEvent, window, cx| {
+            app.window_focus.focus(window, cx);
             state.update(cx, |ui, cx| {
-                ui.menu = (ui.menu != Some(item)).then_some(item);
+                // The speed page counts as open whether or not its slider is being dragged.
+                let open = ui
+                    .menu
+                    .is_some_and(|menu| menu == item || (menu.is_speed() && item.is_speed()));
+                ui.menu = (!open).then_some(item);
                 cx.notify();
             })
         })
     };
 
-    let play_label = store.tr(if playing { Text::Pause } else { Text::Play });
-    let play = control_button(
-        "yt-play-pause",
-        if playing {
-            IconName::Pause
-        } else {
-            IconName::Play
-        },
-        format!("{play_label} (k)"),
-        None,
-    )
-    .on_click(cx.listener(move |app, _, window, cx| {
-        app.window_focus.focus(window, cx);
-        app.run_backend(
-            move |backend| async move {
-                if playing {
-                    backend.pause().await
-                } else {
-                    backend.resume().await
-                }
-            },
-            |app, snapshot, _| app.store.set_playback(snapshot),
-            cx,
-        );
-    }));
+    let (play_icon, play_label, play_key) = if ended {
+        (IconName::RotateCcw, store.t("Replay", "もう一度再生"), None)
+    } else if playing {
+        (IconName::Pause, store.tr(Text::Pause), Some("K"))
+    } else {
+        (IconName::Play, store.tr(Text::Play), Some("K"))
+    };
+    let play = control_button(size, "yt-play-pause", play_icon, play_label, play_key, None)
+        .on_click(cx.listener(move |app, _, window, cx| {
+            app.window_focus.focus(window, cx);
+            toggle_play_with_bezel(app, cx);
+        }));
     let muted = store.playback.muted;
     let mute_label = store.tr(if muted { Text::Unmute } else { Text::Mute });
-    let volume_icon = volume::icon_for(volume::shown_for(cx, &store.playback));
+    let volume_glyph = volume::icon_for(volume::shown_for(cx, &store.playback));
     let mute = control_button(
+        size,
         "yt-mute",
-        volume_icon,
-        format!("{mute_label} (m)"),
+        volume_glyph,
+        mute_label,
+        Some("M"),
         muted.then(|| rgb(palette.danger).into()),
     )
     .on_click(cx.listener(|app, _, window, cx| {
         app.window_focus.focus(window, cx);
         toggle_mute(app, cx);
     }));
+    let elapsed = if state.show_remaining && duration > 0 {
+        format!("-{}", time(duration.saturating_sub(position)))
+    } else {
+        time(position)
+    };
+    let clock_state = ui.clone();
     let clock = div()
+        .id("yt-clock")
         .flex()
         .flex_shrink_0()
         .gap_1()
         .pl_1()
-        .text_xs()
+        .text_size(size.text())
         .whitespace_nowrap()
-        .child(time(position))
+        .when(duration > 0, |clock| {
+            clock
+                .cursor_pointer()
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    clock_state.update(cx, |ui, cx| {
+                        ui.show_remaining = !ui.show_remaining;
+                        cx.notify();
+                    })
+                }))
+        })
+        .child(elapsed)
         .when(duration > 0, |clock| {
             clock.child(
                 div()
@@ -2767,41 +4882,90 @@ fn controls(
                     .child(format!("/ {}", time(duration))),
             )
         });
-    let left =
-        div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap_0p5()
-            .child(play)
-            .child(mute)
-            .child(div().flex_shrink_0().mr_1().child(
-                crate::components::dock::render_volume_canvas(app, &palette, cx),
-            ))
-            .child(clock);
+    let left = div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_0p5()
+        .child(play)
+        .when(next_video(app, cx).is_some(), |row| {
+            row.child(
+                control_button(
+                    size,
+                    "yt-next",
+                    IconName::SkipForward,
+                    store.t("Next", "次の動画"),
+                    Some("SHIFT+N"),
+                    None,
+                )
+                .on_click(cx.listener(|app, _, window, cx| navigate_video(app, true, window, cx))),
+            )
+        })
+        .child(mute)
+        .child(
+            div()
+                .flex_shrink_0()
+                .mr_1()
+                .child(volume::render_volume_canvas(
+                    app,
+                    &palette,
+                    volume::WheelStep::Coarse,
+                    size.rail(),
+                    cx,
+                )),
+        )
+        .child(clock);
     let chapter = div()
+        .relative()
         .flex_1()
         .min_w_0()
-        .text_xs()
+        .h(size.px(24.0))
+        .flex()
+        .items_center()
+        .text_size(size.text())
         .text_color(muted_text)
-        .truncate()
-        .children(
-            chapter_at(&video.chapters, position).map(|chapter| format!("· {}", chapter.title)),
-        );
-
+        .when(!video.chapters.is_empty(), |chapter| {
+            let name = chapter_at(&video.chapters, position)
+                .map_or(store.t("Chapters", "チャプター"), |c| c.title.as_str());
+            chapter.child(
+                div()
+                    .id("yt-current-chapter")
+                    .max_w_full()
+                    .cursor_pointer()
+                    .truncate()
+                    .hover(|s| s.text_color(accent))
+                    .child(format!("• {name}  ›"))
+                    .on_click(toggle_menu(Menu::Chapters)),
+            )
+        })
+        // The libmpv player shows feedback here. The slot floats over the chapter title, so the
+        // row keeps its shape and the video its size.
+        .when(native_video(app), |chapter| {
+            chapter.children(
+                feedback::inline(&state.feedback, state.holding()).map(|line| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .flex()
+                        .items_center()
+                        .child(line)
+                }),
+            )
+        });
     let mut right = div()
         .flex()
         .flex_shrink_0()
         .ml_auto()
         .items_center()
         .gap_0p5();
-    let failed = {
-        let ui = ui.read(cx);
-        ui.streams_error.is_some() || ui.engine_error.is_some()
-    } || app
-        .video_engine
-        .status()
-        .is_some_and(|status| !status.ends_with('…'));
+    let failed = state.streams_error.is_some()
+        || state.engine_error.is_some()
+        || app
+            .video_engine
+            .status()
+            .is_some_and(|status| !status.ends_with('…'));
     if failed {
         let state = ui.clone();
         right = right.child(
@@ -2831,9 +4995,11 @@ fn controls(
         let open = store.talk_translate_open;
         right = right.child(
             control_button(
+                size,
                 "yt-talk-translate",
                 IconName::Languages,
                 store.t("Talk translation", "Talk翻訳"),
+                None,
                 open.then_some(accent),
             )
             .selected(open)
@@ -2842,65 +5008,130 @@ fn controls(
             })),
         );
     }
+    let autoplay = store.cinema_prefs.autoplay;
     let captions_on = store.cinema_caption_lang.is_some();
+    let captions_missing = caption_tracks(app).is_empty();
     let rate = store.playback.playback_rate;
     let theater = store.cinema_theater;
+    let settings_open = matches!(menu, Some(Menu::Settings(_)));
+    let speed_open = menu.is_some_and(Menu::is_speed);
+    let settings_state = ui.clone();
     right = right
         .child(
             control_button(
-                "yt-captions",
-                IconName::Captions,
-                store.t("Captions (c)", "字幕 (c)"),
-                captions_on.then_some(accent),
-            )
-            .selected(menu == Some(Menu::Captions))
-            .disabled(caption_tracks(app).is_empty())
-            .on_click(toggle_menu(Menu::Captions)),
-        )
-        .child(
-            Button::new("yt-speed")
-                .ghost()
-                .small()
-                .compact()
-                .h(px(32.0))
-                .min_w(px(40.0))
-                .rounded_full()
-                .label(format!("{rate}×"))
-                .when(rate != 1.0, |button| button.text_color(accent))
-                .selected(menu == Some(Menu::Speed))
-                .tooltip(store.t("Playback speed", "再生速度"))
-                .tooltip_placement(gpui_component::Placement::Bottom)
-                .on_click(toggle_menu(Menu::Speed)),
-        )
-        .child(
-            control_button(
-                "yt-settings",
-                IconName::Settings,
-                store.t("Quality and more", "画質・その他"),
-                None,
-            )
-            .selected(menu == Some(Menu::Quality))
-            .on_click(toggle_menu(Menu::Quality)),
-        )
-        .child(
-            control_button(
-                "yt-theater",
-                IconName::RectangleHorizontal,
-                if theater {
-                    store.t("Default view (t)", "通常表示 (t)")
+                size,
+                "yt-autoplay",
+                if autoplay {
+                    IconName::ToggleRight
                 } else {
-                    store.t("Theater mode (t)", "シアターモード (t)")
+                    IconName::ToggleLeft
                 },
-                theater.then_some(accent),
+                if autoplay {
+                    store.t("Autoplay is on", "自動再生はオンです")
+                } else {
+                    store.t("Autoplay is off", "自動再生はオフです")
+                },
+                None,
+                autoplay.then_some(accent),
             )
-            .disabled(fullscreen)
-            .on_click(cx.listener(|app, _, _, cx| {
-                app.store.cinema_theater = !app.store.cinema_theater;
-                cx.notify();
+            .on_click(cx.listener(|app, _, window, cx| {
+                app.window_focus.focus(window, cx);
+                set_autoplay(app, !app.store.cinema_prefs.autoplay, cx);
             })),
         )
         .child(
             control_button(
+                size,
+                "yt-captions",
+                IconName::Captions,
+                if captions_missing {
+                    store.t(
+                        "Subtitles/closed captions unavailable",
+                        "字幕は利用できません",
+                    )
+                } else {
+                    store.t("Subtitles/closed captions", "字幕")
+                },
+                (!captions_missing).then_some("C"),
+                captions_on.then_some(accent),
+            )
+            .selected(captions_on)
+            .disabled(captions_missing)
+            .on_click(cx.listener(|app, _, window, cx| {
+                app.window_focus.focus(window, cx);
+                toggle_captions(app, cx);
+            })),
+        )
+        .child(
+            Button::new("yt-speed")
+                .ghost()
+                .map(|button| match size {
+                    ControlSize::Regular => button.small(),
+                    ControlSize::Big => button.large(),
+                })
+                .compact()
+                .h(size.px(32.0))
+                .min_w(size.px(40.0))
+                .rounded_full()
+                .label(format!("{rate}x"))
+                .when(rate != 1.0, |button| button.text_color(accent))
+                .selected(speed_open)
+                .tooltip(store.t("Playback speed", "再生速度"))
+                .tooltip_placement(gpui_component::Placement::Bottom)
+                .on_click(toggle_menu(Menu::Settings(SPEED_PAGE))),
+        )
+        .child(
+            control_button(
+                size,
+                "yt-settings",
+                IconName::Settings,
+                store.t("Settings", "設定"),
+                None,
+                None,
+            )
+            .selected(settings_open)
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.window_focus.focus(window, cx);
+                settings_state.update(cx, |ui, cx| {
+                    ui.menu = (!matches!(ui.menu, Some(Menu::Settings(_))))
+                        .then_some(Menu::Settings(SettingsPage::Main));
+                    cx.notify();
+                })
+            })),
+        )
+        .child(
+            control_button(
+                size,
+                "yt-mini",
+                IconName::Minimize2,
+                store.t("Miniplayer", "ミニプレーヤー"),
+                Some("I"),
+                None,
+            )
+            .on_click(cx.listener(|app, _, window, cx| toggle_mini(app, window, cx))),
+        )
+        .child(
+            control_button(
+                size,
+                "yt-theater",
+                IconName::RectangleHorizontal,
+                if theater {
+                    store.t("Default view", "通常表示")
+                } else {
+                    store.t("Theater mode", "シアターモード")
+                },
+                Some("T"),
+                theater.then_some(accent),
+            )
+            .disabled(fullscreen)
+            .on_click(cx.listener(|app, _, window, cx| {
+                app.window_focus.focus(window, cx);
+                toggle_theater(app, cx);
+            })),
+        )
+        .child(
+            control_button(
+                size,
                 "yt-fullscreen",
                 if fullscreen {
                     IconName::Minimize
@@ -2908,10 +5139,11 @@ fn controls(
                     IconName::Maximize
                 },
                 if fullscreen {
-                    store.t("Exit fullscreen (f)", "全画面を終了 (f)")
+                    store.t("Exit full screen", "全画面を終了")
                 } else {
-                    store.t("Fullscreen (f)", "全画面表示 (f)")
+                    store.t("Full screen", "全画面表示")
                 },
+                Some("F"),
                 None,
             )
             .on_click(cx.listener(|app, _, window, cx| {
@@ -2925,7 +5157,7 @@ fn controls(
         .flex_wrap()
         .items_center()
         .gap_2()
-        .min_h(px(36.0))
+        .min_h(size.px(36.0))
         .child(left)
         .child(chapter)
         .child(right)
@@ -2937,7 +5169,7 @@ fn controls(
         .px_3()
         .pb_1()
         .when(!store.cinema_hud_visible, |bar| bar.pt_1())
-        .when(fullscreen, |bar| bar.pb_2())
+        .when(fullscreen, |bar| bar.px(px(24.0)).pb_2())
         .border_b_1()
         .map(|bar| match glass {
             Some(mode) => glass_plate(bar, mode, &palette, Surface::Chrome),
@@ -2948,38 +5180,61 @@ fn controls(
         .children(
             store
                 .cinema_hud_visible
-                .then(|| scrub_bar(app, ui, video, position, duration, cx))
+                .then(|| scrub_bar(app, ui, video, position, duration, size, cx))
                 .flatten(),
         )
         .child(row)
-        .children(menu.map(|menu| menu_sheet(app, ui, menu, glass, cx)))
+        // Menus float over the video. Only the libmpv player, which paints over anything on
+        // the video, gets them in the bar.
+        .children(menu.filter(|_| native_video(app)).map(|menu| {
+            div()
+                .id("yt-menu-scroll")
+                .max_h(px(156.0))
+                .overflow_y_scroll()
+                .child(menu_sheet(app, ui, menu, glass, cx))
+        }))
+        .on_mouse_move(cx.listener(wake_on_move))
+        .id("yt-watch-hud")
+        .on_hover(cx.listener(|app, hovered: &bool, _, cx| {
+            app.cinema.update(cx, |ui, _| ui.hud.hovered = *hovered);
+            wake_hud(app, cx);
+        }))
 }
 
-/// A round icon button for the watch controls. `lit` tints the icon while its mode is on.
+/// A round icon button for the watch controls. The tooltip shows the label and its key. `lit`
+/// tints the icon while its mode is on.
 fn control_button(
+    size: ControlSize,
     id: impl Into<ElementId>,
     glyph: IconName,
-    tooltip: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    key: Option<&'static str>,
     lit: Option<gpui::Hsla>,
 ) -> Button {
-    let tooltip = tooltip.into();
+    let label = label.into();
+    let (tooltip, spoken) = match key {
+        Some(key) => (
+            format!("{label}  {key}"),
+            format!("{label} ({})", key.to_lowercase()),
+        ),
+        None => (label.to_string(), label.to_string()),
+    };
     Button::new(id)
         .ghost()
         .compact()
-        .size(px(32.0))
+        .map(|button| match size {
+            ControlSize::Regular => button,
+            // A button given a size draws its icon at three quarters of it. Asking for 32 px
+            // gives the 24 px icon of the big controls, whatever the box below is set to.
+            ControlSize::Big => button.with_size(gpui_component::Size::Size(px(32.0))),
+        })
+        .size(size.px(32.0))
         .rounded_full()
         .icon(icon(glyph).when_some(lit, |glyph, color| glyph.text_color(color)))
-        .accessibility_label(tooltip.clone())
+        .accessibility_label(spoken)
         .tooltip(tooltip)
         // Below the button, because the native player paints over anything above the controls.
         .tooltip_placement(gpui_component::Placement::Bottom)
-}
-
-fn chapter_at(chapters: &[rytm_core::Chapter], position: u64) -> Option<&rytm_core::Chapter> {
-    chapters
-        .iter()
-        .filter(|chapter| chapter.start_ms <= position)
-        .max_by_key(|chapter| chapter.start_ms)
 }
 
 /// Time and chapter under the pointer. It sits over the control row because the native player
@@ -2997,8 +5252,14 @@ fn scrub_preview(
         .filter(|_| app.store.cinema_hud_visible && duration > 0)?;
     let at = (f64::from(hover) * duration as f64).round() as u64;
     let chapter = chapter_at(&video.chapters, at);
+    let segment = app
+        .store
+        .sponsor_segments
+        .iter()
+        .find(|s| (s.start_ms..s.end_ms).contains(&at));
     // Keep the centered tag inside the bar: its widest form is the time plus a capped title.
-    let half_width = if chapter.is_some() { 130.0 } else { 36.0 };
+    let half_width =
+        if chapter.is_some() { 130.0 } else { 36.0 } + if segment.is_some() { 48.0 } else { 0.0 };
     let anchor = match ui.read(cx).scrub_bounds.get() {
         Some(bounds) if f32::from(bounds.size.width) > half_width * 2.0 => {
             let width = f32::from(bounds.size.width);
@@ -3027,6 +5288,13 @@ fn scrub_preview(
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(time(at)),
         )
+        .children(segment.map(|s| {
+            div()
+                .max_w(px(90.0))
+                .truncate()
+                .text_color(segment_color(s))
+                .child(s.category.clone())
+        }))
         .children(chapter.map(|chapter| {
             div()
                 .flex_shrink_0()
@@ -3047,6 +5315,269 @@ fn scrub_preview(
     )
 }
 
+/// How one line of a player menu looks beside its label.
+#[derive(Default)]
+struct RowLook {
+    icon: Option<IconName>,
+    /// `Some` draws a tick column and ticks it when true.
+    checked: Option<bool>,
+    /// `Some` draws a switch at the end of the row.
+    switch: Option<bool>,
+    value: Option<SharedString>,
+    /// The row opens another page.
+    opens: bool,
+}
+
+fn menu_row(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    look: RowLook,
+    cx: &Context<UltraFastApp>,
+) -> gpui::Stateful<Div> {
+    let muted = cx.theme().muted_foreground;
+    let hover = cx.theme().muted;
+    let accent = cx.theme().primary;
+    div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_2()
+        .min_h(px(30.0))
+        .px_2()
+        .rounded_md()
+        .text_sm()
+        .cursor_pointer()
+        .hover(move |row| row.bg(hover))
+        .children(
+            look.icon
+                .map(|glyph| icon(glyph).size(px(15.0)).text_color(muted)),
+        )
+        .children(look.checked.map(|checked| {
+            div()
+                .w(px(14.0))
+                .flex_shrink_0()
+                .children(checked.then(|| icon(IconName::Check).size(px(14.0))))
+        }))
+        .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .children(look.value.map(|value| {
+            div()
+                .flex_shrink_0()
+                .max_w(px(130.0))
+                .truncate()
+                .text_xs()
+                .text_color(muted)
+                .child(value)
+        }))
+        .children(look.switch.map(|on| {
+            icon(if on {
+                IconName::ToggleRight
+            } else {
+                IconName::ToggleLeft
+            })
+            .size(px(20.0))
+            .text_color(if on { accent } else { muted })
+        }))
+        .when(look.opens, |row| {
+            row.child(
+                icon(IconName::ChevronRight)
+                    .size(px(14.0))
+                    .text_color(muted),
+            )
+        })
+}
+
+fn menu_separator(cx: &Context<UltraFastApp>) -> Div {
+    div()
+        .flex_shrink_0()
+        .h(px(1.0))
+        .my_1()
+        .bg(cx.theme().border)
+}
+
+/// The header of a settings page: its title, and the way back to the first page.
+fn menu_back(
+    title: &'static str,
+    ui: &Entity<CinemaState>,
+    cx: &Context<UltraFastApp>,
+) -> gpui::Stateful<Div> {
+    let state = ui.clone();
+    div()
+        .id("yt-menu-back")
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_2()
+        .min_h(px(30.0))
+        .px_1()
+        .pb_1()
+        .mb_1()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .text_sm()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .child(icon(IconName::ChevronLeft).size(px(16.0)))
+        .child(title)
+        .on_click(cx.listener(move |_, _, _, cx| open_page(&state, SettingsPage::Main, cx)))
+}
+
+fn open_page(ui: &Entity<CinemaState>, page: SettingsPage, cx: &mut Context<UltraFastApp>) {
+    ui.update(cx, |ui, cx| {
+        ui.menu = Some(Menu::Settings(page));
+        cx.notify();
+    });
+}
+
+/// A preset chip reads "1.0" and "1.25": at least one decimal, and no rounding.
+fn preset_label(preset: f32) -> String {
+    if preset.fract() == 0.0 {
+        format!("{preset:.1}")
+    } else {
+        preset.to_string()
+    }
+}
+
+fn speed_value(app: &UltraFastApp, rate: f32) -> SharedString {
+    if rate == 1.0 {
+        app.store.t("Normal", "標準").into()
+    } else {
+        format!("{rate}x").into()
+    }
+}
+
+fn sleep_value(app: &UltraFastApp) -> SharedString {
+    let timer = &app.store.sleep_timer;
+    match (timer.active, timer.mode.as_str(), timer.minutes) {
+        (true, "end_of_track", _) => app.store.t("End of video", "動画の最後まで").into(),
+        (true, _, Some(minutes)) => sleep_minutes_label(app, minutes),
+        _ => app.store.t("Off", "オフ").into(),
+    }
+}
+
+fn sleep_minutes_label(app: &UltraFastApp, minutes: u32) -> SharedString {
+    match app.store.locale {
+        Locale::En => format!("{minutes} minutes").into(),
+        Locale::Ja => format!("{minutes} 分").into(),
+    }
+}
+
+fn set_sleep_timer(
+    app: &UltraFastApp,
+    mode: &'static str,
+    minutes: Option<u32>,
+    cx: &mut Context<UltraFastApp>,
+) {
+    app.run_backend(
+        move |backend| async move { backend.set_sleep_timer(mode.to_owned(), minutes).await },
+        |app, status, _| app.store.sleep_timer = status,
+        cx,
+    );
+}
+
+/// The speed slider of the settings menu, from a quarter speed to 2x in steps of 0.05.
+fn speed_slider(
+    app: &UltraFastApp,
+    ui: &Entity<CinemaState>,
+    cx: &Context<UltraFastApp>,
+) -> gpui::Stateful<Div> {
+    let ratio = keys::slider_ratio(target_rate(app, cx));
+    let state = ui.read(cx);
+    let rail = state.speed_rail.clone();
+    let pressed = rail.clone();
+    let dragging = state.dragging_speed();
+    let (moved, released) = (cx.weak_entity(), cx.weak_entity());
+    let accent = rgb(current_palette(app).accent);
+    div()
+        .id("yt-speed-slider")
+        .relative()
+        .flex_1()
+        .min_w(px(96.0))
+        .h(px(24.0))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                app.cinema.update(cx, |ui, _| ui.drag_speed(true));
+                if let Some(ratio) = mouse_ratio(&pressed, event.position.x) {
+                    choose_speed(app, keys::slider_speed(ratio), cx);
+                }
+            }),
+        )
+        .child(
+            canvas(
+                move |bounds, _, _| rail.set(Some(bounds)),
+                move |bounds, _, window, _| {
+                    if !dragging || bounds.size.width <= Pixels::ZERO {
+                        return;
+                    }
+                    // A drag keeps following the pointer after it leaves the thin rail.
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase != gpui::DispatchPhase::Bubble {
+                            return;
+                        }
+                        let ratio = ((event.position.x - bounds.origin.x) / bounds.size.width)
+                            .clamp(0.0, 1.0);
+                        let held = event.pressed_button == Some(MouseButton::Left);
+                        let _ = moved.update(cx, |app, cx| {
+                            if !held {
+                                app.cinema.update(cx, |ui, _| ui.drag_speed(false));
+                                cx.notify();
+                                return;
+                            }
+                            let rate = keys::slider_speed(ratio);
+                            if rate != target_rate(app, cx) {
+                                choose_speed(app, rate, cx);
+                            }
+                        });
+                    });
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Bubble && event.button == MouseButton::Left
+                        {
+                            let _ = released.update(cx, |app, cx| {
+                                app.cinema.update(cx, |ui, _| ui.drag_speed(false));
+                                cx.notify();
+                            });
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(4.0))
+                .rounded_full()
+                .bg(cx.theme().muted)
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(relative(ratio))
+                        .rounded_full()
+                        .bg(accent),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(relative(ratio))
+                        .top(px(-4.0))
+                        .ml(px(-6.0))
+                        .size(px(12.0))
+                        .rounded_full()
+                        .bg(accent),
+                ),
+        )
+}
+
 fn menu_sheet(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
@@ -3059,56 +5590,231 @@ fn menu_sheet(
     let sheet = div()
         .flex()
         .flex_col()
-        .gap_2()
-        .mb_1()
-        .p_2()
+        .gap_0p5()
+        .p_1p5()
         .rounded_lg()
+        .border_1()
+        .text_color(cx.theme().popover_foreground)
         .map(|sheet| match glass {
-            Some(mode) => glass_plate(sheet, mode, &palette, Surface::Overlay).border_1(),
-            None => sheet.bg(cx.theme().secondary),
+            Some(mode) => glass_plate(sheet, mode, &palette, Surface::Overlay),
+            None => sheet.border_color(cx.theme().border).bg(cx.theme().popover),
         });
-    let row = |label: &'static str, choices: Vec<Button>| {
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .w(px(76.0))
-                    .flex_shrink_0()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(choices),
-            )
+    let page = match menu {
+        Menu::Context => return sheet.children(context_rows(app, cx)),
+        Menu::Chapters => {
+            let at = store.playback_position_ms();
+            let Some(video) = watch_video(app) else {
+                return sheet;
+            };
+            let playing = chapter_at(&video.chapters, at).map(|c| c.start_ms);
+            return sheet.children(video.chapters.iter().enumerate().map(|(index, chapter)| {
+                let start = chapter.start_ms;
+                let name = chapter.title.clone();
+                let look = RowLook {
+                    checked: Some(Some(start) == playing),
+                    value: Some(time(start).into()),
+                    ..RowLook::default()
+                };
+                menu_row(("yt-chapter-menu", index), name.clone(), look, cx).on_click(cx.listener(
+                    move |app, _, window, cx| {
+                        app.window_focus.focus(window, cx);
+                        jump_chapter(app, start, name.clone(), cx);
+                    },
+                ))
+            }));
+        }
+        Menu::Settings(page) => page,
     };
-    let close = |state: &Entity<CinemaState>, cx: &mut Context<UltraFastApp>| {
-        state.update(cx, |ui, _| ui.menu = None);
+    let open = |page: SettingsPage| {
+        let state = ui.clone();
+        cx.listener(move |_, _: &gpui::ClickEvent, _, cx| open_page(&state, page, cx))
     };
-    match menu {
-        Menu::Captions => {
-            let state = ui.clone();
-            let mut choices = vec![
-                pill(
+    match page {
+        SettingsPage::Main => {
+            let prefs = store.cinema_prefs;
+            let caption = store.cinema_caption_lang.as_ref().map_or_else(
+                || SharedString::from(store.t("Off", "オフ")),
+                |language| {
+                    caption_tracks(app)
+                        .iter()
+                        .find(|track| track.lang_code == *language)
+                        .map_or(language, |track| &track.name)
+                        .clone()
+                        .into()
+                },
+            );
+            let looping = store.playback.ab_loop == Some((0, store.playback.duration_ms));
+            let audio_state = ui.clone();
+            sheet
+                .child(
+                    menu_row(
+                        "yt-set-ambient",
+                        store.t("Ambient mode", "アンビエント モード"),
+                        RowLook {
+                            icon: Some(IconName::Lightbulb),
+                            switch: Some(prefs.ambient_mode),
+                            ..RowLook::default()
+                        },
+                        cx,
+                    )
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        set_ambient(app, !app.store.cinema_prefs.ambient_mode, cx)
+                    })),
+                )
+                .child(
+                    menu_row(
+                        "yt-set-captions",
+                        store.t("Subtitles/CC", "字幕"),
+                        RowLook {
+                            icon: Some(IconName::Captions),
+                            value: Some(caption),
+                            opens: true,
+                            ..RowLook::default()
+                        },
+                        cx,
+                    )
+                    .on_click(open(SettingsPage::Captions)),
+                )
+                .child(
+                    menu_row(
+                        "yt-set-sleep",
+                        store.t("Sleep timer", "スリープタイマー"),
+                        RowLook {
+                            icon: Some(IconName::Timer),
+                            value: Some(sleep_value(app)),
+                            opens: true,
+                            ..RowLook::default()
+                        },
+                        cx,
+                    )
+                    .on_click(open(SettingsPage::Sleep)),
+                )
+                .child(
+                    menu_row(
+                        "yt-set-speed",
+                        store.t("Playback speed", "再生速度"),
+                        RowLook {
+                            icon: Some(IconName::Gauge),
+                            value: Some(speed_value(app, target_rate(app, cx))),
+                            opens: true,
+                            ..RowLook::default()
+                        },
+                        cx,
+                    )
+                    .on_click(open(SPEED_PAGE)),
+                )
+                .child(
+                    menu_row(
+                        "yt-set-quality",
+                        store.t("Quality", "画質"),
+                        RowLook {
+                            icon: Some(IconName::Settings2),
+                            value: Some(quality_label(app, &store.cinema_quality)),
+                            opens: true,
+                            ..RowLook::default()
+                        },
+                        cx,
+                    )
+                    .on_click(open(SettingsPage::Quality)),
+                )
+                .child(menu_separator(cx))
+                .child(
+                    menu_row(
+                        "yt-audio-only",
+                        store.t("Audio only", "音声のみ"),
+                        RowLook {
+                            icon: Some(IconName::Headphones),
+                            switch: Some(store.cinema_audio_only),
+                            ..RowLook::default()
+                        },
+                        cx,
+                    )
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.store.cinema_audio_only = !app.store.cinema_audio_only;
+                        if app.store.cinema_audio_only {
+                            ensure_stopped(app, &audio_state, window, cx);
+                        }
+                        cx.notify();
+                    })),
+                )
+                .when(store.playback.duration_ms > 0, |sheet| {
+                    sheet.child(
+                        menu_row(
+                            "yt-video-loop",
+                            store.t("Loop video (Shift+L)", "この動画をリピート (Shift+L)"),
+                            RowLook {
+                                icon: Some(IconName::Repeat),
+                                switch: Some(looping),
+                                ..RowLook::default()
+                            },
+                            cx,
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| toggle_video_loop(app, cx))),
+                    )
+                })
+                .child(
+                    menu_row(
+                        "yt-timeline-toggle",
+                        store.t("Timeline", "タイムライン"),
+                        RowLook {
+                            icon: Some(IconName::PanelBottom),
+                            switch: Some(store.cinema_hud_visible),
+                            ..RowLook::default()
+                        },
+                        cx,
+                    )
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.store.cinema_hud_visible = !app.store.cinema_hud_visible;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    menu_row(
+                        "yt-handoff",
+                        store.t("Play in Music (Shift+M)", "音楽で再生 (Shift+M)"),
+                        RowLook {
+                            icon: Some(IconName::Music),
+                            ..RowLook::default()
+                        },
+                        cx,
+                    )
+                    .on_click(cx.listener(|app, _, _, cx| handoff(app, cx))),
+                )
+                .child(
+                    menu_row(
+                        "yt-shortcuts",
+                        store.t("Keyboard shortcuts (?)", "ショートカット (?)"),
+                        RowLook {
+                            icon: Some(IconName::Keyboard),
+                            ..RowLook::default()
+                        },
+                        cx,
+                    )
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.cinema.update(cx, |ui, _| ui.menu = None);
+                        app.dispatch(ControlAction::Toggle(Overlay::Shortcuts), window, cx);
+                    })),
+                )
+        }
+        SettingsPage::Captions => {
+            let off_state = ui.clone();
+            let mut rows = vec![
+                menu_row(
                     "yt-captions-off",
                     store.t("Off", "オフ"),
-                    store.cinema_caption_lang.is_none(),
+                    RowLook {
+                        checked: Some(store.cinema_caption_lang.is_none()),
+                        ..RowLook::default()
+                    },
+                    cx,
                 )
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    close(&state, cx);
                     set_caption(app, None, cx);
+                    open_page(&off_state, SettingsPage::Main, cx);
                 })),
             ];
             let mut seen = HashSet::new();
-            choices.extend(
+            rows.extend(
                 caption_tracks(app)
                     .iter()
                     .filter(|track| seen.insert(track.lang_code.as_str()))
@@ -3121,114 +5827,160 @@ fn menu_sheet(
                         } else {
                             track.name.clone()
                         };
-                        pill(
-                            ("yt-caption-option", index),
-                            label,
-                            store.cinema_caption_lang.as_ref() == Some(&language),
+                        let look = RowLook {
+                            checked: Some(store.cinema_caption_lang.as_ref() == Some(&language)),
+                            ..RowLook::default()
+                        };
+                        menu_row(("yt-caption-option", index), label, look, cx).on_click(
+                            cx.listener(move |app, _, _, cx| {
+                                set_caption(app, Some(language.clone()), cx);
+                                open_page(&state, SettingsPage::Main, cx);
+                            }),
                         )
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            close(&state, cx);
-                            set_caption(app, Some(language.clone()), cx);
-                        }))
                     }),
             );
-            sheet.child(row(store.t("Captions", "字幕"), choices))
-        }
-        Menu::Speed => sheet.child(row(
-            store.t("Speed", "再生速度"),
-            SPEEDS
-                .into_iter()
-                .enumerate()
-                .map(|(index, speed)| {
-                    let state = ui.clone();
-                    pill(
-                        ("yt-speed-option", index),
-                        format!("{speed}×"),
-                        store.playback.playback_rate == speed,
-                    )
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        close(&state, cx);
-                        app.run_backend(
-                            move |backend| async move {
-                                backend.set_volume(None, None, Some(speed)).await
-                            },
-                            |app, snapshot, _| app.store.set_playback(snapshot),
-                            cx,
-                        );
-                        cx.notify();
-                    }))
-                })
-                .collect(),
-        )),
-        Menu::Quality => {
-            let qualities = QUALITIES
-                .into_iter()
-                .enumerate()
-                .map(|(index, quality)| {
-                    let state = ui.clone();
-                    pill(
-                        ("yt-quality-option", index),
-                        quality_label(app, quality),
-                        store.cinema_quality == quality,
-                    )
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.store.cinema_quality = quality.into();
-                        close(&state, cx);
-                        cx.notify();
-                    }))
-                })
-                .collect();
-            let state = ui.clone();
-            let mut playback = vec![
-                pill(
-                    "yt-audio-only",
-                    store.t("Audio only", "音声のみ"),
-                    store.cinema_audio_only,
-                )
-                .icon(icon(IconName::Headphones))
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    app.store.cinema_audio_only = !app.store.cinema_audio_only;
-                    if app.store.cinema_audio_only {
-                        ensure_stopped(app, &state, window, cx);
-                    }
-                    cx.notify();
-                })),
-            ];
-            let loop_length = store.playback.duration_ms;
-            if loop_length > 0 {
-                playback.push(
-                    pill(
-                        "yt-video-loop",
-                        store.t("Loop video (Shift+L)", "この動画をリピート (Shift+L)"),
-                        store.playback.ab_loop == Some((0, loop_length)),
-                    )
-                    .icon(icon(IconName::Repeat))
-                    .on_click(cx.listener(|app, _, _, cx| toggle_video_loop(app, cx))),
-                );
-            }
-            playback.extend([
-                pill(
-                    "yt-timeline-toggle",
-                    store.t("Timeline", "タイムライン"),
-                    store.cinema_hud_visible,
-                )
-                .icon(icon(IconName::PanelBottom))
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.store.cinema_hud_visible = !app.store.cinema_hud_visible;
-                    cx.notify();
-                })),
-                pill(
-                    "yt-handoff",
-                    store.t("Play in Music (Shift+M)", "音楽で再生 (Shift+M)"),
-                    false,
-                )
-                .icon(icon(IconName::Music))
-                .on_click(cx.listener(|app, _, _, cx| handoff(app, cx))),
-            ]);
+            let size = store.cinema_prefs.caption_size_percent;
             sheet
-                .child(row(store.t("Quality", "画質"), qualities))
-                .child(row(store.t("Playback", "再生"), playback))
+                .child(menu_back(store.t("Subtitles/CC", "字幕"), ui, cx))
+                .children(rows)
+                .child(menu_separator(cx))
+                .child(
+                    div()
+                        .px_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(store.t("Font size", "文字サイズ")),
+                )
+                .child(div().flex().flex_wrap().gap_1().px_1().pb_1().children(
+                    CinemaPreferences::CAPTION_SIZES.into_iter().map(|percent| {
+                        pill(
+                            ("yt-caption-size", usize::from(percent)),
+                            format!("{percent}%"),
+                            percent == size,
+                        )
+                        .on_click(
+                            cx.listener(move |app, _, _, cx| set_caption_size(app, percent, cx)),
+                        )
+                    }),
+                ))
         }
+        SettingsPage::Sleep => {
+            let timer = &store.sleep_timer;
+            let off = SharedString::from(store.t("Off", "オフ"));
+            let at_end = SharedString::from(store.t("End of video", "動画の最後まで"));
+            let options =
+                std::iter::once(("off", None, off))
+                    .chain(SLEEP_MINUTES.into_iter().map(|minutes| {
+                        ("minutes", Some(minutes), sleep_minutes_label(app, minutes))
+                    }))
+                    .chain(std::iter::once(("end_of_track", None, at_end)));
+            sheet
+                .child(menu_back(
+                    store.t("Sleep timer", "スリープタイマー"),
+                    ui,
+                    cx,
+                ))
+                .children(options.enumerate().map(
+                    |(index, (mode, minutes, label)): (usize, (&'static str, Option<u32>, _))| {
+                        let state = ui.clone();
+                        let look = RowLook {
+                            checked: Some(crate::components::dock::sleep_option_selected(
+                                timer, mode, minutes,
+                            )),
+                            ..RowLook::default()
+                        };
+                        menu_row(("yt-sleep-option", index), label, look, cx).on_click(cx.listener(
+                            move |app, _, _, cx| {
+                                set_sleep_timer(app, mode, minutes, cx);
+                                open_page(&state, SettingsPage::Main, cx);
+                            },
+                        ))
+                    },
+                ))
+        }
+        SettingsPage::Speed { .. } => {
+            let rate = target_rate(app, cx);
+            let step = |id: &'static str, up: bool| {
+                Button::new(id)
+                    .ghost()
+                    .compact()
+                    .size(px(28.0))
+                    .rounded_full()
+                    .icon(icon(if up { IconName::Plus } else { IconName::Minus }))
+                    .accessibility_label(if up {
+                        store.t("Increase playback speed 0.05", "再生速度を 0.05 上げる")
+                    } else {
+                        store.t("Decrease playback speed 0.05", "再生速度を 0.05 下げる")
+                    })
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.window_focus.focus(window, cx);
+                        nudge_speed(app, keys::SPEED_FINE_STEP, up, cx);
+                    }))
+            };
+            sheet
+                .child(menu_back(store.t("Playback speed", "再生速度"), ui, cx))
+                .child(
+                    div()
+                        .flex()
+                        .justify_center()
+                        .text_lg()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(format!("{rate:.2}x")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_1()
+                        .child(step("yt-speed-minus", false))
+                        .child(speed_slider(app, ui, cx))
+                        .child(step("yt-speed-plus", true)),
+                )
+                .child(
+                    div().flex().flex_wrap().gap_1().px_1().py_1().children(
+                        keys::SPEED_PRESETS
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, preset)| {
+                                let label = if preset == 1.0 {
+                                    format!(
+                                        "{} {}",
+                                        preset_label(preset),
+                                        store.t("Normal", "標準")
+                                    )
+                                } else {
+                                    preset_label(preset)
+                                };
+                                pill(("yt-speed-option", index), label, rate == preset).on_click(
+                                    cx.listener(move |app, _, window, cx| {
+                                        app.window_focus.focus(window, cx);
+                                        choose_speed(app, preset, cx);
+                                    }),
+                                )
+                            }),
+                    ),
+                )
+        }
+        SettingsPage::Quality => sheet
+            .child(menu_back(store.t("Quality", "画質"), ui, cx))
+            .children(QUALITIES.into_iter().enumerate().map(|(index, quality)| {
+                let state = ui.clone();
+                let look = RowLook {
+                    checked: Some(store.cinema_quality == quality),
+                    ..RowLook::default()
+                };
+                menu_row(
+                    ("yt-quality-option", index),
+                    quality_label(app, quality),
+                    look,
+                    cx,
+                )
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.store.cinema_quality = quality.into();
+                    open_page(&state, SettingsPage::Main, cx);
+                }))
+            })),
     }
 }
 
@@ -3272,11 +6024,17 @@ fn scrub_bar(
     video: &VideoItem,
     position: u64,
     duration: u64,
+    size: ControlSize,
     cx: &Context<UltraFastApp>,
 ) -> Option<gpui::Stateful<Div>> {
     if duration == 0 {
         return None;
     }
+    // The rail at rest, the rail under the pointer, and the knob.
+    let (rail, rail_hot, knob) = match size {
+        ControlSize::Regular => (4.0, 6.0, 12.0),
+        ControlSize::Big => (8.0, 10.0, 18.0),
+    };
     let marks = ui.read(cx).scrub_bounds.clone();
     let down = marks.clone();
     let moved = marks.clone();
@@ -3320,7 +6078,7 @@ fn scrub_bar(
         .relative()
         .flex()
         .items_center()
-        .h(px(18.0))
+        .h(size.px(18.0))
         .cursor_pointer()
         .on_hover(cx.listener(|app, hovered: &bool, _, cx| {
             if !*hovered
@@ -3402,9 +6160,9 @@ fn scrub_bar(
         .child(
             div()
                 .relative()
-                .h(px(4.0))
-                .group_hover("cinema-scrub-bar", |style| style.h(px(6.0)))
-                .when(dragging, |rail| rail.h(px(6.0)))
+                .h(px(rail))
+                .group_hover("cinema-scrub-bar", |style| style.h(px(rail_hot)))
+                .when(dragging, |bar| bar.h(px(rail_hot)))
                 .w_full()
                 .bg(cx.theme().muted)
                 .rounded_full()
@@ -3468,9 +6226,9 @@ fn scrub_bar(
                     div()
                         .absolute()
                         .left(relative(display))
-                        .top(px(-3.0))
-                        .ml(px(-6.0))
-                        .size(px(12.0))
+                        .top(px((rail_hot - knob) / 2.0))
+                        .ml(px(-knob / 2.0))
+                        .size(px(knob))
                         .rounded_full()
                         .bg(rgb(accent))
                         .opacity(0.0)
@@ -3647,9 +6405,9 @@ fn metadata(
                         format!("{}  {}", time(position), chapter.title),
                         false,
                     )
-                    .on_click(
-                        cx.listener(move |app, _, _, cx| seek(app, &state, position, false, cx)),
-                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        seek(app, &state, position, false, cx);
+                    }))
                 }),
             ));
         }
@@ -3766,6 +6524,538 @@ fn views_label(locale: crate::i18n::Locale, text: &str) -> String {
 }
 
 #[cfg(test)]
+mod interaction_tests {
+    use super::*;
+
+    #[test]
+    fn embed_code_keeps_youtube_id_and_cannot_add_attributes() {
+        let code = embed_code("aB_-0123456");
+        assert!(code.contains(r#"src="https://www.youtube.com/embed/aB_-0123456""#));
+        assert!(code.ends_with("allowfullscreen></iframe>"));
+        assert!(!embed_code(r#"x" onload="alert(1)"#).contains(" onload="));
+    }
+
+    #[test]
+    fn debug_json_contains_video_metrics_without_stream_credentials() {
+        let telemetry = VideoTelemetry {
+            decoder_label: "FFmpeg",
+            backend_kind: VideoBackendKind::FfmpegNative,
+            frame_pts_ms: Some(123),
+            source_width: Some(1920),
+            source_fps: Some(60),
+            source_mime: Some("video/mp4".into()),
+            ..Default::default()
+        };
+        let text = debug_info("test", &telemetry, (800.0, 450.0), 127, 1.5, 0.5, true);
+        let data: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(data["video_id"], "test");
+        assert_eq!(data["frame"]["pts_ms"], 123);
+        assert_eq!(data["source"]["fps"], 60);
+        assert_eq!(data["source"]["mime"], "video/mp4");
+        assert_eq!(data["viewport"]["width"], 800.0);
+        assert_eq!(data["muted"], true);
+        assert!(data["source"]["height"].is_null());
+        assert!(!text.contains("url") && !text.contains("token"));
+    }
+
+    #[test]
+    fn debug_json_prints_rate_and_volume_as_the_user_set_them() {
+        let text = debug_info(
+            "test",
+            &VideoTelemetry::default(),
+            (0.0, 0.0),
+            0,
+            1.15,
+            0.55,
+            false,
+        );
+        assert!(text.contains(r#""playback_rate":1.15,"#), "{text}");
+        assert!(text.contains(r#""volume":0.55,"#), "{text}");
+    }
+
+    #[test]
+    fn the_right_click_menu_follows_youtube_and_puts_the_app_entry_last() {
+        use ContextAction::*;
+        assert_eq!(
+            CONTEXT_ACTIONS,
+            [Loop, Mini, Link, TimedLink, Embed, Debug, Stats, Music]
+        );
+    }
+
+    #[test]
+    fn the_controls_hide_three_seconds_after_the_last_input_once_the_video_started() {
+        let mut hud = Hud::default();
+        let now = Instant::now();
+        let later = now + Duration::from_millis(3000);
+        assert!(!hud.idle(later, true, false));
+        hud.last_activity = Some(now);
+        assert!(!hud.idle(later - Duration::from_millis(1), true, false));
+        assert!(hud.idle(later, true, false));
+        // Not before the first play or after the end, and not during a menu, a drag or a press.
+        assert!(!hud.idle(later, false, false));
+        assert!(!hud.idle(later, true, true));
+        hud.hovered = true;
+        assert!(!hud.idle(later, true, false));
+        hud.hidden = true;
+        assert!(hud.wake());
+        assert!(!hud.hidden);
+    }
+
+    #[test]
+    fn hiding_the_controls_ends_a_stale_hover_and_waking_them_is_reported_once() {
+        let mut ui = CinemaState::default();
+        ui.hud.hovered = true;
+        ui.hide_controls(false);
+        assert!(ui.hud.hidden && !ui.hud.hovered && !ui.pointer_hidden);
+        assert!(ui.wake());
+        assert!(!ui.wake());
+    }
+
+    fn video(id: &str) -> VideoItem {
+        VideoItem {
+            id: id.into(),
+            title: String::new(),
+            channel: String::new(),
+            channel_id: None,
+            channel_avatar: None,
+            duration_ms: 100,
+            view_count_text: None,
+            published_text: None,
+            thumbnail_url: String::new(),
+            description: None,
+            is_short: false,
+            chapters: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_menu_takes_back_a_click_and_only_the_bezel_of_that_click() {
+        let start = Instant::now();
+        let click = |ui: &mut CinemaState, serial| {
+            ui.pointer.press(start, (10.0, 10.0), serial, 1);
+            let Some(Click::Armed { generation, due }) = ui.pointer.release(start).click else {
+                panic!("a click arms the toggle");
+            };
+            ui.click_bezel = Some(ui.feedback.show_bezel(Some(BezelIcon::Pause), None));
+            (generation, due)
+        };
+        let mut ui = CinemaState::default();
+        let (generation, due) = click(&mut ui, 1);
+        assert!(ui.take_back_click());
+        assert!(ui.feedback.bezel().is_none());
+        assert!(!ui.pointer.fire_toggle(generation, due));
+        assert!(!ui.take_back_click());
+
+        // A key pressed after the click shows its own bezel, which stays.
+        let (generation, due) = click(&mut ui, 2);
+        ui.feedback
+            .show_bezel(Some(BezelIcon::Volume), Some("95%".into()));
+        assert!(!ui.take_back_click());
+        assert_eq!(
+            ui.feedback.bezel().and_then(|bezel| bezel.icon),
+            Some(BezelIcon::Volume)
+        );
+        assert!(!ui.pointer.fire_toggle(generation, due));
+    }
+
+    #[test]
+    fn a_click_toggles_only_the_video_it_was_made_on_and_not_under_a_menu() {
+        assert!(click_still_applies(Some("a"), Some("a"), false));
+        assert!(!click_still_applies(Some("a"), Some("b"), false));
+        assert!(!click_still_applies(Some("a"), None, false));
+        assert!(!click_still_applies(None, None, false));
+        assert!(!click_still_applies(Some("a"), Some("a"), true));
+    }
+
+    #[test]
+    fn the_drawer_of_related_videos_takes_a_click_back_like_a_menu() {
+        let start = Instant::now();
+        let mut ui = CinemaState::default();
+        ui.pointer.press(start, (10.0, 10.0), 1, 1);
+        let Some(Click::Armed { generation, due }) = ui.pointer.release(start).click else {
+            panic!("a click arms the toggle");
+        };
+        ui.click_bezel = Some(ui.feedback.show_bezel(Some(BezelIcon::Pause), None));
+        assert!(!ui.covers_video());
+        // The wheel turns down 60 ms after the click.
+        ui.open_drawer();
+        assert!(ui.drawer_open && ui.covers_video());
+        assert!(ui.feedback.bezel().is_none());
+        assert!(!ui.pointer.fire_toggle(generation, due));
+        // The timer of a click asks once more when it fires.
+        assert!(!click_still_applies(
+            Some("a"),
+            Some("a"),
+            ui.covers_video()
+        ));
+        // The next press on the video puts the drawer away and is not a click.
+        assert!(ui.uncover_video());
+        assert!(!ui.drawer_open && !ui.covers_video());
+        assert!(!ui.uncover_video());
+    }
+
+    #[test]
+    fn a_speed_drag_ends_with_its_menu_and_stops_holding_the_controls() {
+        let mut ui = CinemaState::default();
+        assert!(!ui.drag_speed(true), "no page, nothing to drag");
+        ui.menu = Some(Menu::Settings(SPEED_PAGE));
+        assert!(ui.drag_speed(true));
+        assert!(ui.dragging_speed() && ui.busy(false));
+        assert!(!ui.drag_speed(true));
+        // Escape closes the menu while the button is still down.
+        ui.menu = None;
+        assert!(!ui.dragging_speed() && !ui.busy(false));
+        assert!(!ui.drag_speed(false), "the release finds nothing to end");
+
+        // Another video closes the menu too, and the page opens at rest the next time.
+        ui.menu = Some(Menu::Settings(SPEED_PAGE));
+        assert!(ui.drag_speed(true));
+        ui.change_video(Some("next".into()));
+        assert!(ui.menu.is_none() && !ui.busy(false));
+        ui.menu = Some(Menu::Settings(SPEED_PAGE));
+        assert!(!ui.dragging_speed());
+        assert!(ui.drag_speed(true) && ui.drag_speed(false));
+    }
+
+    #[test]
+    fn a_held_space_or_button_keeps_the_controls_up_until_it_is_released() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(5);
+        let mut ui = CinemaState::default();
+        ui.hud.last_activity = Some(now);
+        assert!(ui.hud.idle(later, true, ui.busy(false)));
+        ui.space.press(now, None);
+        assert!(!ui.hud.idle(later, true, ui.busy(false)));
+        ui.space.release();
+        assert!(ui.hud.idle(later, true, ui.busy(false)));
+        ui.pointer.press(now, (10.0, 10.0), 1, 1);
+        assert!(!ui.hud.idle(later, true, ui.busy(false)));
+        ui.pointer.release(now);
+        assert!(ui.hud.idle(later, true, ui.busy(false)));
+        assert!(!ui.hud.idle(later, true, ui.busy(true)));
+    }
+
+    #[test]
+    fn a_new_video_starts_its_seek_total_from_zero_and_keeps_the_bezel_of_its_key() {
+        let mut ui = CinemaState::default();
+        ui.feedback.show_seek(Side::Forward, 5);
+        ui.feedback.show_seek(Side::Forward, 5);
+        ui.feedback.show_bezel(Some(BezelIcon::Next), None);
+        ui.change_video(Some("b".into()));
+        assert!(ui.feedback.seek().is_none());
+        ui.feedback.show_seek(Side::Forward, 5);
+        assert_eq!(
+            ui.feedback.seek().map(|seek| seek.text()).as_deref(),
+            Some("+ 5")
+        );
+        assert_eq!(
+            ui.feedback.bezel().and_then(|bezel| bezel.icon),
+            Some(BezelIcon::Next)
+        );
+        assert_eq!(ui.video_id.as_deref(), Some("b"));
+        // Leaving the page takes the bezel too.
+        ui.change_video(None);
+        assert!(ui.feedback.bezel().is_none() && ui.feedback.seek().is_none());
+    }
+
+    #[test]
+    fn a_hold_that_ends_on_another_video_does_not_pause_it() {
+        use rytm_server::MockBackend;
+
+        let held = Held {
+            saved_rate: 1.0,
+            was_paused: true,
+        };
+        assert!(repause(held, Some("a"), Some("a"), false));
+        assert!(!repause(held, Some("a"), Some("b"), false));
+        assert!(!repause(held, Some("a"), None, false));
+        assert!(!repause(held, None, None, false));
+        assert!(!repause(held, Some("a"), Some("a"), true));
+        let was_playing = Held {
+            was_paused: false,
+            ..held
+        };
+        assert!(!repause(was_playing, Some("a"), Some("a"), false));
+
+        // The pause of a hold on A reaches the player after B has started.
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let backend = MockBackend::new(std::env::temp_dir());
+        let play = |id: &str| {
+            let request = PlayRequest {
+                axis: Some(AppAxis::YouTube),
+                video: Some(video(id)),
+                ..Default::default()
+            };
+            runtime
+                .block_on(backend.play(request))
+                .expect("the mock backend plays any video")
+        };
+        play("a");
+        play("b");
+        let late = runtime
+            .block_on(backend.pause_video("a".into()))
+            .expect("a snapshot");
+        assert_eq!(late.status, PlaybackStatus::Playing);
+        assert_eq!(
+            late.current_video.map(|video| video.id).as_deref(),
+            Some("b")
+        );
+        // The same pause still stops the video it was meant for.
+        let paused = runtime
+            .block_on(backend.pause_video("b".into()))
+            .expect("a snapshot");
+        assert_eq!(paused.status, PlaybackStatus::Paused);
+    }
+
+    #[test]
+    fn a_space_release_away_from_the_player_ends_a_hold_but_is_not_a_tap() {
+        let held = Held {
+            saved_rate: 1.25,
+            was_paused: true,
+        };
+        assert_eq!(space_up(Released::Click, true), Released::Click);
+        assert_eq!(space_up(Released::Click, false), Released::Nothing);
+        for on_player in [true, false] {
+            assert_eq!(
+                space_up(Released::HoldEnded(held), on_player),
+                Released::HoldEnded(held)
+            );
+        }
+    }
+
+    #[test]
+    fn a_space_press_ends_when_tab_moves_the_keyboard_to_a_button() {
+        use crate::app::KeyFocus;
+
+        let on_window = KeyFocus {
+            text_input: false,
+            window: true,
+            own_control: false,
+        };
+        // Tab moved the focus to a button of the page. It is no text field, and it keeps
+        // Space for itself.
+        let on_button = KeyFocus {
+            window: false,
+            ..on_window
+        };
+        let on_dock_control = KeyFocus {
+            own_control: true,
+            ..on_button
+        };
+        let typing = KeyFocus {
+            text_input: true,
+            ..on_window
+        };
+        assert!(on_window.takes_shortcuts() && on_dock_control.takes_shortcuts());
+        assert!(!on_button.takes_shortcuts() && !typing.takes_shortcuts());
+
+        // Released there, the short press is not a tap on the video.
+        assert_eq!(
+            space_up(Released::Click, on_button.takes_shortcuts()),
+            Released::Nothing
+        );
+        assert_eq!(
+            space_up(Released::Click, on_window.takes_shortcuts()),
+            Released::Click
+        );
+        // Held on there, the press is dropped with the focus and cannot become the 2x hold.
+        let start = Instant::now();
+        let mut ui = CinemaState::default();
+        let (generation, _) = ui.space.press(start, None);
+        assert_eq!(ui.space.cancel(), None);
+        assert!(
+            !ui.space
+                .hold(generation, start + gesture::HOLD_DELAY, 1.0, false)
+        );
+        assert_eq!(ui.space.release(), Released::Nothing);
+    }
+
+    #[test]
+    fn what_floats_over_the_fullscreen_video_clears_a_control_bar_that_wraps() {
+        // Before the first layout, and with the usual single row: the 27 px timeline, the
+        // 54 px row, 8 px of padding and the border.
+        assert_eq!(controls_reserve(None), 104.0);
+        assert_eq!(controls_reserve(Some(90.0)), 104.0);
+        // 1024 px wide with the 340 px translation panel open, the groups of 48 px buttons
+        // wrap onto two rows.
+        let wrapped = 27.0 + 48.0 + 8.0 + 48.0 + 8.0 + 1.0;
+        assert!(wrapped > FLOATING_CONTROLS_HEIGHT);
+        for bar in [wrapped, wrapped + 56.0] {
+            assert!(controls_reserve(Some(bar)) > bar, "{bar}");
+        }
+    }
+
+    #[test]
+    fn fullscreen_controls_are_one_and_a_half_times_the_regular_ones() {
+        let big = ControlSize::of(WatchLayout::Fullscreen);
+        assert_eq!(big.px(36.0), px(54.0));
+        assert_eq!(big.rail(), volume::RailSize::Big);
+        for layout in [WatchLayout::Default, WatchLayout::Theater] {
+            let regular = ControlSize::of(layout);
+            assert_eq!(regular.px(36.0), px(36.0));
+            assert_eq!(regular.text(), gpui::rems(0.75));
+            assert_eq!(regular.rail(), volume::RailSize::Regular);
+        }
+    }
+
+    #[test]
+    fn history_keeps_the_last_thirty_distinct_transitions() {
+        let mut ui = CinemaState::default();
+        for i in 0..35 {
+            let video = VideoItem {
+                id: i.to_string(),
+                title: String::new(),
+                channel: String::new(),
+                channel_id: None,
+                channel_avatar: None,
+                duration_ms: 100,
+                view_count_text: None,
+                published_text: None,
+                thumbnail_url: String::new(),
+                description: None,
+                is_short: false,
+                chapters: Vec::new(),
+            };
+            ui.remember(&video);
+            ui.remember(&video);
+        }
+        assert_eq!(ui.watch_history.len(), 30);
+        assert_eq!(ui.watch_history[0].id, "5");
+        assert_eq!(ui.watch_history.pop().unwrap().id, "34");
+        assert_eq!(ui.watch_history.pop().unwrap().id, "33");
+    }
+
+    #[test]
+    fn a_video_has_ended_only_when_it_stopped_at_its_full_length() {
+        let mut playback = rytm_core::PlaybackSnapshot {
+            status: PlaybackStatus::Stopped,
+            duration_ms: 1234,
+            position_ms: 1234,
+            ..Default::default()
+        };
+        assert!(reached_eof(&playback));
+        playback.status = PlaybackStatus::Paused;
+        assert!(!reached_eof(&playback));
+        playback.status = PlaybackStatus::Playing;
+        assert!(!reached_eof(&playback));
+        playback.status = PlaybackStatus::Stopped;
+        playback.position_ms = 1233;
+        assert!(!reached_eof(&playback));
+        playback.duration_ms = 0;
+        assert!(!reached_eof(&playback));
+    }
+
+    #[test]
+    fn caption_text_scales_from_half_to_four_times_its_normal_height() {
+        assert_eq!(
+            CinemaPreferences::CAPTION_SIZES.map(caption_pixels),
+            [9.0, 13.5, 18.0, 27.0, 36.0, 54.0, 72.0]
+        );
+        assert_eq!(caption_pixels(110), 18.0);
+    }
+
+    #[test]
+    fn preset_chips_read_like_youtube() {
+        assert_eq!(
+            keys::SPEED_PRESETS.map(preset_label),
+            ["1.0", "1.25", "1.5", "2.0", "3.0"]
+        );
+    }
+
+    #[test]
+    fn the_ambient_glow_takes_the_average_colour_of_the_frame() {
+        // Left half pure blue, right half pure red, in BGRA.
+        let (width, height) = (16usize, 12usize);
+        let mut frame = Vec::with_capacity(width * height * 4);
+        for _ in 0..height {
+            for x in 0..width {
+                frame.extend(if x < width / 2 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                });
+            }
+        }
+        assert_eq!(ambient_color(&frame, 16, 12), Some(0x7f007f));
+        assert_eq!(ambient_color(&frame, 16, 13), None);
+        assert_eq!(ambient_color(&[], 0, 0), None);
+    }
+
+    #[test]
+    fn the_picture_is_centred_in_the_stage_with_bars_on_the_longer_side() {
+        let rounded = |stage, frame| {
+            contain_rect(stage, frame).map(|(x, y, w, h)| [x, y, w, h].map(f32::round))
+        };
+        assert_eq!(
+            rounded((1000.0, 450.0), (1920, 1080)),
+            Some([100.0, 0.0, 800.0, 450.0])
+        );
+        assert_eq!(
+            rounded((800.0, 600.0), (1920, 1080)),
+            Some([0.0, 75.0, 800.0, 450.0])
+        );
+        assert_eq!(contain_rect((0.0, 450.0), (1920, 1080)), None);
+        assert_eq!(contain_rect((800.0, 450.0), (0, 1080)), None);
+    }
+
+    #[test]
+    fn the_wheel_pulls_related_videos_up_and_puts_them_away_from_the_top() {
+        assert!(drawer_after_wheel(false, true, true));
+        assert!(drawer_after_wheel(true, true, false));
+        // Scrolling back up inside the list keeps it open until its top is reached.
+        assert!(drawer_after_wheel(true, false, false));
+        assert!(!drawer_after_wheel(true, false, true));
+        assert!(!drawer_after_wheel(false, false, true));
+
+        let turn = |y: f32| {
+            wheel_down(&gpui::ScrollEvent {
+                delta: gpui::ScrollDelta::Lines(gpui::point(0.0, y)),
+                ..Default::default()
+            })
+        };
+        assert_eq!(turn(-3.0), Some(true));
+        assert_eq!(turn(3.0), Some(false));
+        assert_eq!(turn(0.0), None);
+        let swipe = gpui::ScrollEvent {
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(40.0), px(-12.0))),
+            ..Default::default()
+        };
+        assert_eq!(wheel_down(&swipe), Some(true));
+    }
+
+    #[test]
+    fn related_videos_cover_an_ended_video_and_open_as_a_drawer_only_in_fullscreen() {
+        assert_eq!(more_videos(true, false, false), Some(MoreVideos::Endscreen));
+        assert_eq!(more_videos(true, true, true), Some(MoreVideos::Endscreen));
+        assert_eq!(more_videos(false, true, true), Some(MoreVideos::Drawer));
+        assert_eq!(more_videos(false, true, false), None);
+        assert_eq!(more_videos(false, false, true), None);
+    }
+
+    #[test]
+    fn the_chapter_chord_is_ctrl_with_an_arrow_and_nothing_else() {
+        let chord = |control, shift, alt| gpui::Modifiers {
+            control,
+            shift,
+            alt,
+            ..Default::default()
+        };
+        let (primary, other) = if cfg!(target_os = "macos") {
+            (chord(false, false, true), chord(true, false, false))
+        } else {
+            (chord(true, false, false), chord(false, false, true))
+        };
+        assert!(is_chapter_chord("left", primary));
+        assert!(is_chapter_chord("right", primary));
+        assert!(!is_chapter_chord("up", primary));
+        assert!(!is_chapter_chord("left", other));
+        assert!(!is_chapter_chord("left", chord(false, true, false)));
+        assert!(!is_chapter_chord("left", chord(true, true, false)));
+        assert!(!is_chapter_chord("left", chord(false, false, false)));
+    }
+}
+
+#[cfg(test)]
 mod watch_view_tests {
     use super::{
         ENGINE_MESSAGES_JA, EngineLoadKey, VideoBackendKind, chapter_at, engine_message,
@@ -3875,8 +7165,7 @@ mod watch_view_tests {
 
 #[cfg(test)]
 mod watch_key_tests {
-    use super::{Locale, caption_language, shelf_title, watch_command};
-    use crate::state::PlaybackCommand::{Seek, SeekBy, Toggle};
+    use super::{Locale, caption_language, shelf_title};
     use rytm_core::CaptionTrack;
 
     #[test]
@@ -3886,18 +7175,6 @@ mod watch_key_tests {
             assert_eq!(shelf_title(key, Locale::En), key);
         }
         assert_eq!(shelf_title("My channel", Locale::Ja), "My channel");
-    }
-
-    #[test]
-    fn video_transport_and_digit_keys_have_distinct_actions() {
-        assert_eq!(watch_command("j", 0), Some(SeekBy(-10_000)));
-        assert_eq!(watch_command("k", 0), Some(Toggle));
-        assert_eq!(watch_command("l", 0), Some(SeekBy(10_000)));
-        assert_eq!(watch_command("0", 123_456), Some(Seek(0)));
-        assert_eq!(watch_command("9", 123_456), Some(Seek(111_110)));
-        assert_eq!(watch_command("5", 0), None);
-        assert_eq!(watch_command("f", 123_456), None);
-        assert_eq!(watch_command("10", 123_456), None);
     }
 
     #[test]

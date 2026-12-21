@@ -4183,6 +4183,261 @@ button.thumb-play-fab:focus-visible,
   padding: 10px 6px;
 }
 
+.lyrics-mode-switch {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-pill);
+  background: var(--bg-well);
+}
+
+.lyrics-mode-btn {
+  min-height: 22px;
+  padding: 2px 10px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.lyrics-mode-btn:hover {
+  color: var(--text-primary);
+}
+
+.lyrics-mode-btn[aria-pressed="true"] {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+@media (pointer: coarse) {
+  .lyrics-mode-btn { min-height: 32px; }
+}
+
+.lyrics-scroller.lyrics-chords {
+  --chord-size: calc(clamp(12px, 4cqi, 16px) * var(--lyric-scale, 1));
+  padding: 4px 2px var(--lyric-tail, 96px);
+  gap: 0;
+}
+
+.chord-chart {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-inline-end: 6px;
+}
+
+.chord-meta {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  align-self: flex-start;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  font-size: 11px;
+  font-family: "Segoe UI", "Segoe UI Symbol", "SF Pro Display", "Helvetica Neue", Arial, sans-serif;
+  font-feature-settings: "pwid" 1;
+}
+
+.chord-line {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  opacity: 0.48;
+  transition: opacity 160ms ease;
+}
+
+.chord-line.is-past {
+  opacity: 0.36;
+}
+
+.chord-line.is-active {
+  opacity: 1;
+}
+
+.chord-line:has(.chord-bar:focus-visible) {
+  opacity: 1;
+}
+
+.chord-sec {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.chord-line.is-active .chord-sec {
+  color: var(--text-primary);
+}
+
+.chord-bars {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.chord-bar {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  padding: 5px 5px 7px 6px;
+  border: 1px solid var(--border-hairline);
+  border-inline-start: 2px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.chord-bar:hover {
+  background: var(--bg-panel);
+}
+
+.chord-bar:focus-visible {
+  outline: 2px solid var(--accent-luminous);
+  outline-offset: 1px;
+}
+
+.chord-bar.is-active {
+  border-color: var(--border-accent);
+  background: color-mix(in srgb, var(--text-primary) 7%, var(--bg-elevated));
+}
+
+.chord-bar-chords {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 7px;
+  row-gap: 2px;
+  min-width: 0;
+  min-height: calc(var(--chord-size) * 1.3);
+}
+
+.chord-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: var(--radius-sm);
+  font-family: "Segoe UI", "Segoe UI Symbol", "SF Pro Display", "Helvetica Neue", Arial, sans-serif;
+  font-feature-settings: "pwid" 1;
+  font-size: var(--chord-size);
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.chord-label.is-cont {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.chord-label.is-active {
+  background: color-mix(in srgb, var(--accent-luminous) 24%, transparent);
+  color: var(--text-primary);
+}
+
+.chord-bar.is-dense .chord-bar-chords {
+  column-gap: 4px;
+}
+
+.chord-bar.is-dense .chord-label {
+  font-size: calc(var(--chord-size) * 0.86);
+}
+
+.chord-contour {
+  position: relative;
+  height: 20px;
+  margin-top: 3px;
+}
+
+.chord-note {
+  position: absolute;
+  height: 3px;
+  min-width: 2px;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--accent-secondary) 55%, var(--text-muted));
+}
+
+.chord-note.is-active {
+  background: var(--accent-secondary);
+  height: 4px;
+}
+
+.chord-line:not(.is-active) .chord-note {
+  opacity: 0.45;
+}
+
+.chord-bar-prog {
+  position: absolute;
+  inset-inline-start: 0;
+  bottom: 0;
+  height: 3px;
+  width: 0;
+  background: var(--accent-luminous);
+}
+
+.chord-state-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 16px 4px;
+  padding: 16px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.chord-state-card p {
+  margin: 0;
+}
+
+.chord-state-card p:first-child {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+@container lyrics-host (max-width: 300px) {
+  .chord-bars { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@container lyrics-host (max-width: 380px) {
+  .lyrics-header-actions { gap: 4px; }
+}
+
+@container lyrics-host (max-width: 480px) {
+  .lyrics-large .chord-bars { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+.settings-sheetsage small {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.settings-sheetsage .settings-row > div {
+  min-width: 0;
+}
+
 /* ==========================================================================
    10-Band Parametric EQ Studio, Signal Path & LUFS Metering
    ========================================================================== */
@@ -4594,12 +4849,38 @@ input[type="range"]::-moz-range-thumb {
   overflow: hidden;
 }
 
+.yt-player-shell {
+  position: relative;
+}
+
+/* Ambient mode fills the card's padding around the player and stops at the player's bottom edge,
+   so the glow never sits behind the title, description or buttons. */
+.yt-ambient {
+  position: absolute;
+  inset: -12px -12px 0;
+  z-index: 0;
+  overflow: hidden;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  pointer-events: none;
+}
+
 .yt-glow-canvas {
-  display: none;
+  display: block;
+  width: 100%;
+  height: 100%;
+  opacity: 0.7;
+  filter: blur(18px) saturate(1.3);
+  transform: scale(1.2);
 }
 
 .yt-player-frame {
   position: relative;
+  container-type: inline-size;
+  touch-action: manipulation;
+  /* A long press means 2x here, not text selection or the touch callout. */
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
   z-index: 1;
   aspect-ratio: 16 / 9;
   width: 100%;
@@ -4648,7 +4929,7 @@ input[type="range"]::-moz-range-thumb {
   background: #000;
 }
 
-.yt-player-frame.is-fullscreen.yt-controls-hidden {
+.yt-player-frame.yt-controls-hidden {
   cursor: none;
 }
 
@@ -4713,7 +4994,7 @@ input[type="range"]::-moz-range-thumb {
   border-radius: var(--radius-sm);
   background: rgba(10, 10, 14, 0.86);
   color: #ffffff;
-  font-size: 14px;
+  font-size: calc(14px * var(--yt-caption-scale, 1));
   line-height: 1.4;
   text-align: center;
   pointer-events: none;
@@ -4824,26 +5105,170 @@ input[type="range"]::-moz-range-thumb {
   outline-offset: 2px;
 }
 
-.yt-bezel-feedback {
+/* Feedback sits under the controls (z-index 7), so it never covers the control bar. */
+.yt-bezel {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+}
+
+.yt-bezel-circle {
   position: absolute;
   top: 50%;
   left: 50%;
-  transform: translate(-50%, -50%);
-  z-index: 7;
-  padding: 9px 16px;
-  border-radius: var(--radius-md);
-  background: rgba(12, 13, 18, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  color: #f5f7fb;
-  font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 650;
-  pointer-events: none;
+  width: 78px;
+  height: 78px;
+  margin: -39px 0 0 -39px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  opacity: 0;
+}
+
+.yt-bezel-circle svg {
+  width: 36px;
+  height: 36px;
+}
+
+.yt-bezel-circle.is-pulsing {
+  animation: yt-bezel-pulse 1s linear both;
+}
+
+.yt-bezel-text {
+  position: absolute;
+  top: 10%;
+  left: 50%;
+  max-width: calc(100% - 24px);
+  padding: 10px 20px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 20px;
+  font-weight: 500;
+  line-height: 1.2;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transform: translateX(-50%);
+  opacity: 0;
+}
+
+.yt-bezel-text.is-pulsing {
+  animation: yt-bezel-fade 1s linear both;
+}
+
+@keyframes yt-bezel-pulse {
+  0% { opacity: 0; transform: scale(1); }
+  25%, 75% { opacity: 1; transform: scale(1.33); }
+  100% { opacity: 0; transform: scale(1.33); }
+}
+
+@keyframes yt-bezel-fade {
+  0% { opacity: 0; }
+  15%, 75% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+.yt-seek-overlay {
+  position: absolute;
+  top: 50%;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  max-width: 40%;
+  color: #fff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.6);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.yt-seek-overlay[data-side="back"] { left: 48px; }
+.yt-seek-overlay[data-side="forward"] { right: 48px; }
+.yt-seek-overlay.is-entering { animation: yt-fade-in 180ms ease-out both; }
+.yt-seek-overlay.is-leaving { animation: yt-fade-out 180ms ease-in both; }
+
+.yt-seek-text {
+  font-size: 24px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.yt-seek-overlay.is-chapter .yt-seek-text {
+  font-size: 15px;
+  font-weight: 600;
+  white-space: normal;
+  text-align: center;
+}
+
+.yt-seek-text.is-bumped { animation: yt-seek-bump 184ms ease-out; }
+
+.yt-seek-arrows {
+  display: flex;
+  gap: 3px;
+}
+
+.yt-seek-overlay[data-side="back"] .yt-seek-arrows { flex-direction: row-reverse; }
+
+.yt-seek-arrows span {
+  width: 0;
+  height: 0;
+  border-top: 7px solid transparent;
+  border-bottom: 7px solid transparent;
+  border-left: 10px solid currentColor;
+  opacity: 0.35;
+  animation: yt-seek-arrow 0.9s linear infinite;
+}
+
+.yt-seek-overlay[data-side="back"] .yt-seek-arrows span {
+  border-left: 0;
+  border-right: 10px solid currentColor;
+}
+
+.yt-seek-arrows span:nth-child(2) { animation-delay: 0.3s; }
+.yt-seek-arrows span:nth-child(3) { animation-delay: 0.6s; }
+
+@keyframes yt-fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes yt-fade-out { from { opacity: 1; } to { opacity: 0; } }
+@keyframes yt-seek-bump { 50% { transform: scale(0.9); } }
+@keyframes yt-seek-arrow { 0%, 66% { opacity: 0.35; } 33% { opacity: 1; } }
+
+/* YouTube's 2x pill: 20 px from the top, 32 px tall. */
+.yt-speedmaster {
+  position: absolute;
+  top: 20px;
+  left: 50%;
+  z-index: 8;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 6px 16px;
+  border-radius: 18px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.yt-speedmaster-icon svg {
+  display: block;
+  width: 20px;
+  height: 20px;
 }
 
 .yt-stats-overlay {
   position: absolute;
+  user-select: text;
   top: 14px;
   left: 14px;
   z-index: 8;
@@ -5049,6 +5474,45 @@ input[type="range"]::-moz-range-thumb {
   flex-wrap: nowrap;
 }
 
+/* The right-hand buttons never shrink, and narrow players hide the optional ones first (see the container rules
+   below). The left group is one row in which play, next, volume and the time keep their width: an open volume
+   slider gives its width back first, and the chips and the chapter title share what is left. */
+.yt-player-bar .yt-controls-left {
+  flex: 1 1 auto;
+  column-gap: 4px;
+  overflow: clip;
+  overflow-clip-margin: 4px;
+}
+
+/* A clipped row of its own that wraps: an item that does not fit moves to the hidden second row whole, so the
+   chapter title goes first, then the A-B chip, then the speed chip. youtube-axis.js takes a dropped item out of
+   the tab order and the accessibility tree. */
+.yt-controls-extras {
+  display: flex;
+  flex: 1 1 0;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: flex-start;
+  min-width: 0;
+  height: var(--yt-bar-row, 32px);
+  column-gap: 4px;
+  row-gap: 16px;
+  overflow: clip;
+  overflow-clip-margin: 4px;
+}
+
+/* A line always keeps its first item, even one that does not fit; this empty one lets every real item drop, and
+   its height centers the first line in the bar. */
+.yt-controls-extras::before {
+  content: "";
+  height: var(--yt-bar-row, 32px);
+  margin-inline-end: -4px;
+}
+
+.yt-player-bar .yt-controls-right {
+  flex: 0 0 auto;
+}
+
 .yt-ctrl-btn {
   position: relative;
   display: inline-flex;
@@ -5111,35 +5575,74 @@ input[type="range"]::-moz-range-thumb {
   pointer-events: none;
 }
 
+/* The only item of the row that may narrow: an open slider gives its width back before the time would move. */
 .yt-vol-group {
   display: inline-flex;
+  flex: 0 1 auto;
   align-items: center;
-  gap: 4px;
+  min-width: 0;
 }
 
-input[type="range"].yt-vol-slider {
-  flex: 0 0 66px;
-  width: 66px;
-  min-width: 56px;
+/* As on YouTube the slider stays folded until the volume control is hovered or focused. Scoped to the group,
+   so the dock's later .vol-slider width rule cannot reach it. */
+.yt-vol-group input[type="range"].yt-vol-slider {
+  flex: 0 1 auto;
+  width: 0;
+  min-width: 0;
   min-height: 24px;
+  margin: 0;
+  opacity: 0;
+  transition: width 0.18s ease, margin 0.18s ease, opacity 0.18s ease;
+}
+
+.yt-vol-group:hover input[type="range"].yt-vol-slider,
+.yt-vol-group:focus-within input[type="range"].yt-vol-slider {
+  width: 64px;
+  margin: 0 6px 0 2px;
+  opacity: 1;
 }
 
 .yt-time-display {
-  font-size: 11.5px;
+  flex-shrink: 0;
+  padding: 3px 4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
   color: #f5f7fb;
+  font-size: 11.5px;
   white-space: nowrap;
-  padding: 0 4px;
+  cursor: pointer;
 }
 
+.yt-time-display:hover { background: rgba(255, 255, 255, 0.14); }
+.yt-time-display:focus-visible { outline: 2px solid var(--accent-luminous); outline-offset: 1px; }
+
+/* Takes what the row leaves, down to 56 px with an ellipsis, then drops to the hidden row. */
 .yt-current-chapter {
+  flex: 1 1 56px;
   font-size: 11.5px;
   color: #d0d5e0;
-  max-width: 170px;
-  padding-left: 4px;
+  min-width: 56px;
+  max-width: max-content;
+  padding: 3px 5px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  cursor: pointer;
 }
+
+.yt-current-chapter::after { content: " ⌃"; }
+.yt-current-chapter:hover { background: rgba(255, 255, 255, 0.14); }
+.yt-current-chapter:focus-visible { outline: 2px solid var(--accent-luminous); }
+
+#ytAutoplayBtn .yt-autoplay-play-mark,
+#ytAutoplayBtn[aria-pressed="true"] .yt-autoplay-mark { display: none; }
+#ytAutoplayBtn[aria-pressed="true"] .yt-autoplay-play-mark { display: initial; }
+#ytAutoplayBtn[aria-pressed="true"] .yt-autoplay-thumb { transform: translateX(10px); }
 
 .yt-status-chip {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   min-height: 26px;
   padding: 2px 8px;
@@ -5165,7 +5668,8 @@ input[type="range"].yt-vol-slider {
 }
 
 .yt-settings-menu,
-.yt-context-menu {
+.yt-context-menu,
+.yt-chapters-popover {
   position: absolute;
   z-index: 9;
   width: min(260px, calc(100% - 20px));
@@ -5190,6 +5694,366 @@ input[type="range"].yt-vol-slider {
 .yt-context-menu {
   left: 12px;
   top: 12px;
+  max-height: calc(100% - 16px);
+}
+
+.yt-chapters-popover {
+  left: 12px;
+  bottom: 64px;
+  width: min(340px, calc(100% - 24px));
+}
+
+.yt-chapters-heading {
+  padding: 8px 10px 5px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.yt-chapter-title { min-width: 0; text-align: left; }
+.yt-menu-item[aria-current="true"] { color: var(--accent-luminous); background: rgba(255, 255, 255, 0.1); }
+
+.yt-menu-separator {
+  flex-shrink: 0;
+  height: 1px;
+  margin: 4px 6px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.yt-menu-switch {
+  position: relative;
+  flex-shrink: 0;
+  width: 30px;
+  height: 16px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.3);
+}
+
+.yt-menu-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s ease;
+}
+
+.yt-menu-item[aria-checked="true"] > .yt-menu-switch { background: var(--accent-luminous); }
+.yt-menu-item[aria-checked="true"] > .yt-menu-switch::after { transform: translateX(14px); }
+
+.yt-speed-panel {
+  flex-shrink: 0;
+  display: grid;
+  gap: 10px;
+  padding: 8px 10px 10px;
+}
+
+.yt-speed-readout {
+  text-align: center;
+  font-size: 20px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.yt-speed-slider-row {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) 28px;
+  align-items: center;
+  gap: 8px;
+}
+
+.yt-speed-step {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.yt-speed-step:disabled { opacity: 0.35; cursor: default; }
+
+.yt-speed-slider {
+  width: 100%;
+  margin: 0;
+  accent-color: var(--accent-luminous);
+}
+
+.yt-speed-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.yt-speed-chip {
+  flex: 1 0 auto;
+  display: grid;
+  justify-items: center;
+  min-width: 44px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.yt-speed-chip[aria-pressed="true"] { background: #f5f7fb; color: #101218; }
+.yt-speed-chip-sub { font-size: 10px; opacity: 0.8; }
+
+.yt-speed-step:focus-visible,
+.yt-speed-chip:focus-visible {
+  outline: 2px solid var(--accent-luminous);
+  outline-offset: 2px;
+}
+
+.yt-shortcut-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+
+.yt-shortcut-row kbd { color: #d0d5e0; white-space: nowrap; }
+
+/* Up next sits under the controls (z-index 7) and leaves the bar's height free, so the scrubber,
+   settings and exit-fullscreen stay usable during the countdown. */
+.yt-autonav-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  padding: 12px 16px 76px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+}
+
+.yt-autonav-card {
+  display: grid;
+  gap: 10px;
+  width: min(440px, 100%);
+}
+
+.yt-autonav-header { color: #d0d5e0; font-size: 15px; }
+.yt-autonav-seconds { color: #fff; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+.yt-autonav-media {
+  display: grid;
+  grid-template-columns: minmax(96px, 42%) minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+
+.yt-autonav-thumb {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 8px;
+  background: #15171c;
+}
+
+.yt-autonav-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.yt-autonav-ring {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 52px;
+  height: 52px;
+  transform: translate(-50%, -50%);
+}
+
+.yt-autonav-ring-track { fill: rgba(0, 0, 0, 0.55); stroke: rgba(255, 255, 255, 0.3); stroke-width: 4; }
+.yt-autonav-ring-play { fill: #fff; }
+
+.yt-autonav-ring-progress {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 4;
+  stroke-dasharray: 201;
+  stroke-dashoffset: 201;
+  transform: rotate(-90deg);
+  transform-origin: 36px 36px;
+  animation: yt-autonav-ring linear forwards;
+}
+
+@keyframes yt-autonav-ring { to { stroke-dashoffset: 0; } }
+
+.yt-autonav-text { min-width: 0; display: grid; gap: 4px; }
+
+.yt-autonav-title {
+  display: -webkit-box;
+  overflow: hidden;
+  font-weight: 650;
+  line-height: 1.3;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.yt-autonav-channel { min-width: 0; overflow: hidden; color: #b7c0d1; font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
+.yt-autonav-actions { display: flex; justify-content: center; gap: 8px; }
+
+.yt-autonav-button {
+  min-height: 32px;
+  padding: 4px 16px;
+  border: 0;
+  border-radius: 999px;
+  background: #2d313a;
+  color: #fff;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.yt-autonav-play { background: #f5f7fb; color: #101218; }
+.yt-autonav-button:hover { filter: brightness(0.88); }
+.yt-autonav-button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+
+/* More videos: over all of an ended video, or in fullscreen pulled up from the bottom by the wheel. Both stop
+   above the scrubber, so the controls stay usable. */
+.yt-more-videos {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 72px;
+  z-index: 6;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px;
+  color: #fff;
+}
+
+.yt-more-videos[data-mode="endscreen"] { top: 0; background: rgba(0, 0, 0, 0.75); }
+.yt-more-videos[data-mode="drawer"] { height: 60%; background: rgba(0, 0, 0, 0.85); }
+.yt-more-heading { margin-bottom: 12px; font-size: 13px; font-weight: 650; }
+
+.yt-more-grid {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+}
+
+.yt-more-tile {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  width: clamp(120px, 27cqw, 320px);
+  padding: 4px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.yt-more-tile:hover { background: rgba(255, 255, 255, 0.12); }
+.yt-more-tile:focus-visible { outline: 2px solid var(--accent-luminous); outline-offset: 2px; }
+
+.yt-more-thumb {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 6px;
+  background: #000;
+}
+
+.yt-more-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+
+.yt-more-duration {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.78);
+  font-size: 11px;
+}
+
+.yt-more-title {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.yt-more-channel { overflow: hidden; color: rgba(255, 255, 255, 0.7); font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
+
+@container (max-width: 520px) {
+  input[type="range"].yt-vol-slider { display: none; }
+  .yt-current-chapter { flex: 0 0 24px; min-width: 24px; font-size: 0; }
+  .yt-current-chapter::after { font-size: 14px; }
+  .yt-settings-menu,
+  .yt-chapters-popover { top: 8px; bottom: 8px; max-height: none; }
+  /* Small players: center feedback in the space above the bar instead of the whole frame. */
+  .yt-bezel { bottom: 68px; }
+  .yt-seek-overlay { top: calc(50% - 34px); }
+  .yt-bezel-circle { width: 56px; height: 56px; margin: -28px 0 0 -28px; }
+  .yt-bezel-circle svg { width: 26px; height: 26px; }
+  .yt-bezel-text { padding: 6px 14px; font-size: 16px; }
+  .yt-seek-overlay[data-side="back"] { left: 24px; }
+  .yt-seek-overlay[data-side="forward"] { right: 24px; }
+  .yt-autonav-overlay { padding: 8px 12px 68px; }
+  .yt-autonav-card { gap: 6px; }
+  .yt-autonav-media { grid-template-columns: 96px minmax(0, 1fr); }
+  .yt-autonav-ring { width: 36px; height: 36px; }
+}
+
+/* Narrow players keep the time whole even as "-1:58:16 / 2:02:21": the Miniplayer and Theater buttons (also on
+   I and T) go first, then the buttons shrink. */
+@container (max-width: 490px) {
+  #ytMiniplayerBtn,
+  #ytTheaterBtn { display: none; }
+}
+
+@container (max-width: 440px) {
+  .yt-player-controls { padding-inline: 6px; }
+  .yt-player-bar, .yt-player-bar .yt-controls-group, .yt-controls-extras { gap: 2px; }
+  .yt-controls-extras::before { margin-inline-end: -2px; }
+  .yt-ctrl-btn { min-width: 24px; padding-inline: 3px; }
+  .yt-time-display { font-size: 10px; padding-inline: 2px; }
+}
+
+/* Phones keep a small thumbnail with its countdown ring and a one-line channel. */
+@container (max-width: 400px) {
+  .yt-more-videos { padding: 8px; }
+  .yt-more-grid { gap: 8px; }
+  .yt-more-tile { width: calc(50% - 4px); }
+  .yt-autonav-media { grid-template-columns: 72px minmax(0, 1fr); gap: 8px; }
+  .yt-autonav-ring { width: 30px; height: 30px; }
+  .yt-autonav-title { -webkit-line-clamp: 1; }
+}
+
+/* Phone-sized players leave about 64 px above the bar: header, one title line and the buttons. */
+@container (max-width: 340px) {
+  .yt-autonav-overlay { padding: 4px 8px 72px; }
+  .yt-autonav-card { gap: 2px; }
+  .yt-autonav-header,
+  .yt-autonav-title { font-size: 12px; }
+  .yt-autonav-title { -webkit-line-clamp: 1; }
+  .yt-autonav-button { min-height: 24px; padding: 2px 10px; font-size: 12px; }
+  .yt-bezel-circle { width: 44px; height: 44px; margin: -22px 0 0 -22px; }
+  .yt-bezel-circle svg { width: 20px; height: 20px; }
+  .yt-bezel-text { padding: 4px 10px; font-size: 13px; }
+  .yt-seek-text { font-size: 18px; }
 }
 
 .yt-menu-header {
@@ -5245,7 +6109,7 @@ input[type="range"].yt-vol-slider {
   outline-offset: 1px;
 }
 
-.yt-menu-item[aria-checked="true"] {
+.yt-menu-item[role="menuitemradio"][aria-checked="true"] {
   color: var(--accent-luminous);
   font-weight: 650;
 }
@@ -5266,8 +6130,65 @@ input[type="range"].yt-vol-slider {
   white-space: nowrap;
 }
 
-.yt-player-frame.is-fullscreen #ytTheaterBtn {
+.yt-player-frame.is-fullscreen #ytTheaterBtn,
+.yt-player-frame.is-fullscreen #ytMiniplayerBtn {
   display: none;
+}
+
+/* Full screen is YouTube's big mode where the screen has room for it: a 54 px control row, larger time text and
+   a thicker progress bar. Screens under 661 px get a 40 px row, and phones (500 px and under) keep the normal
+   player's bar, so the time and the volume control always fit. Captions, menus and Up next move up with the
+   taller bars. */
+@container (min-width: 501px) {
+  .yt-player-frame.is-fullscreen .yt-player-bar .yt-controls-group,
+  .yt-player-frame.is-fullscreen .yt-controls-extras { column-gap: 2px; }
+  .yt-player-frame.is-fullscreen .yt-controls-extras::before { margin-inline-end: -2px; }
+  .yt-player-frame.is-fullscreen .yt-scrubber { height: 28px; }
+  .yt-player-frame.is-fullscreen .yt-scrub-track { height: 6px; }
+  .yt-player-frame.is-fullscreen .yt-scrubber:hover .yt-scrub-track,
+  .yt-player-frame.is-fullscreen .yt-scrubber:focus-visible .yt-scrub-track { height: 9px; }
+  .yt-player-frame.is-fullscreen .yt-scrub-thumb { width: 19px; height: 19px; }
+  .yt-player-frame.is-fullscreen .yt-hover-preview { font-size: 14px; }
+  .yt-player-frame.is-fullscreen.yt-controls-hidden .yt-caption-overlay { bottom: 32px; }
+  .yt-player-frame.is-fullscreen .yt-more-videos { padding: 20px 24px; }
+  .yt-player-frame.is-fullscreen .yt-more-heading { font-size: 16px; }
+  .yt-player-frame.is-fullscreen .yt-more-title { font-size: 15px; }
+}
+
+@container (min-width: 661px) {
+  .yt-player-frame.is-fullscreen .yt-player-bar { --yt-bar-row: 54px; }
+  .yt-player-frame.is-fullscreen .yt-player-controls { padding: 30px 20px 6px; gap: 2px; }
+  .yt-player-frame.is-fullscreen .yt-ctrl-btn { min-width: 54px; min-height: 54px; padding: 0 10px; }
+  .yt-player-frame.is-fullscreen .yt-ctrl-btn svg { width: 26px; height: 26px; }
+  .yt-player-frame.is-fullscreen #ytAutoplayBtn svg { width: 38px; height: 24px; }
+  .yt-player-frame.is-fullscreen .yt-settings-badge { top: 8px; right: 6px; font-size: 10px; }
+  .yt-player-frame.is-fullscreen .yt-time-display { padding-inline: 8px; font-size: 18px; }
+  .yt-player-frame.is-fullscreen .yt-current-chapter { font-size: 18px; }
+  .yt-player-frame.is-fullscreen .yt-status-chip { min-height: 32px; padding-inline: 12px; font-size: 14px; }
+  .yt-player-frame.is-fullscreen .yt-vol-group:hover input[type="range"].yt-vol-slider,
+  .yt-player-frame.is-fullscreen .yt-vol-group:focus-within input[type="range"].yt-vol-slider { width: 96px; }
+  .yt-player-frame.is-fullscreen .yt-caption-overlay { bottom: 126px; }
+  .yt-player-frame.is-fullscreen .yt-settings-menu,
+  .yt-player-frame.is-fullscreen .yt-chapters-popover { bottom: 100px; }
+  .yt-player-frame.is-fullscreen .yt-autonav-overlay { padding-bottom: 108px; }
+  .yt-player-frame.is-fullscreen .yt-more-videos { bottom: 96px; }
+}
+
+@container (min-width: 501px) and (max-width: 660px) {
+  .yt-player-frame.is-fullscreen .yt-player-bar { --yt-bar-row: 40px; }
+  .yt-player-frame.is-fullscreen .yt-player-controls { padding: 24px 12px 6px; gap: 2px; }
+  .yt-player-frame.is-fullscreen .yt-ctrl-btn { min-width: 40px; min-height: 40px; padding: 0 7px; }
+  .yt-player-frame.is-fullscreen .yt-ctrl-btn svg { width: 22px; height: 22px; }
+  .yt-player-frame.is-fullscreen #ytAutoplayBtn svg { width: 32px; height: 20px; }
+  .yt-player-frame.is-fullscreen .yt-settings-badge { top: 4px; right: 3px; }
+  .yt-player-frame.is-fullscreen .yt-time-display { padding-inline: 6px; font-size: 14px; }
+  .yt-player-frame.is-fullscreen .yt-current-chapter { font-size: 14px; }
+  .yt-player-frame.is-fullscreen .yt-status-chip { min-height: 28px; padding-inline: 10px; font-size: 12px; }
+  .yt-player-frame.is-fullscreen .yt-caption-overlay { bottom: 106px; }
+  .yt-player-frame.is-fullscreen .yt-settings-menu,
+  .yt-player-frame.is-fullscreen .yt-chapters-popover { bottom: 80px; }
+  .yt-player-frame.is-fullscreen .yt-autonav-overlay { padding-bottom: 88px; }
+  .yt-player-frame.is-fullscreen .yt-more-videos { bottom: 76px; }
 }
 
 .yt-watch-meta {
@@ -6256,6 +7177,222 @@ input[type="range"].vol-slider {
   flex-shrink: 0;
 }
 
+.setup-modal-card {
+  width: min(740px, 100%);
+  max-height: min(82vh, calc(100dvh - 88px));
+}
+
+#setupModalBody {
+  scrollbar-width: thin;
+  scrollbar-color: var(--text-secondary) transparent;
+}
+
+#setupModalBody::-webkit-scrollbar {
+  width: 8px;
+}
+
+#setupModalBody::-webkit-scrollbar-thumb {
+  background: var(--text-secondary);
+  border: 2px solid transparent;
+  border-radius: 8px;
+  background-clip: padding-box;
+}
+
+#setupModalBody.has-more-content + .setup-modal-footer {
+  box-shadow: 0 -8px 14px -10px var(--text-secondary);
+}
+
+.setup-modal-footer,
+.setup-settings-actions,
+.setup-device-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.setup-device-row select {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.setup-settings-actions [hidden] {
+  display: none;
+}
+
+.setup-assurance-banner,
+.setup-callout {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+}
+
+.setup-callout {
+  border-inline-start: 3px solid var(--warn);
+}
+
+.setup-assurance-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+  background: color-mix(in srgb, var(--warn) 8%, var(--bg-panel));
+}
+
+.setup-assurance-banner svg {
+  flex: none;
+  color: var(--warn);
+}
+
+.setup-callout .btn {
+  margin-inline-start: 8px;
+}
+
+.setup-section {
+  display: grid;
+  gap: 10px;
+  padding-block: 8px;
+  min-width: 0;
+}
+
+.setup-section h3,
+.setup-spec-summary {
+  margin: 0;
+}
+
+.setup-spec-summary {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.setup-spec-table {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 16px;
+  margin: 0;
+}
+
+.setup-spec-table dt {
+  color: var(--text-secondary);
+}
+
+.setup-spec-table dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.setup-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 10px;
+}
+
+.setup-profile-card,
+.setup-tier-option {
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.setup-profile-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  font: inherit;
+  text-align: start;
+}
+
+.setup-profile-card[aria-pressed="true"],
+.setup-tier-option:has(input:checked) {
+  border-color: var(--accent-luminous);
+  box-shadow: inset 0 0 0 1px var(--border-accent);
+  background: var(--bg-active);
+}
+
+.setup-profile-card small,
+.setup-tier-option small,
+.setup-unload-row small {
+  display: block;
+  color: var(--text-secondary);
+}
+
+.setup-option-heading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px;
+  width: 100%;
+}
+
+.setup-recommended {
+  color: var(--accent-luminous);
+}
+
+.setup-tier-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (width < 560px) {
+  .setup-tier-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.setup-tier-copy {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 4px;
+}
+
+.setup-tier-option,
+.setup-unload-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.setup-tier-option input,
+.setup-unload-row input {
+  accent-color: var(--accent-luminous);
+}
+
+.setup-tier-option {
+  align-items: flex-start;
+}
+
+.setup-cmd-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-well);
+}
+
+.setup-cmd-box code {
+  flex: 1 1 260px;
+  min-width: 0;
+  font-family: monospace;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.setup-unload-row {
+  align-items: flex-start;
+}
+
 .settings-row {
   flex-shrink: 0;
   display: flex;
@@ -6977,7 +8114,7 @@ body.drag-file-active::after {
   .yt-cinema-grid.drawer-collapsed.talk-open,
   .yt-cinema-grid.theater.talk-open { grid-template-columns: minmax(0, 1fr); }
   .floating-dock { grid-template-columns: minmax(0, 180px) minmax(0, 1fr) auto; }
-  .vol-slider { display: none; }
+  .vol-slider:not(.yt-vol-slider) { display: none; }
   .account-pill.signed-in .account-name { display: none; }
   #themeQuickBtnLabel,
   .account-pill.signed-out > span {
@@ -7028,7 +8165,7 @@ body.drag-file-active::after {
   .dock-divider,
   #dockHandoffYtBtn { display: none; }
   .dock-track-btn { min-width: 96px; }
-  .yt-current-chapter, input[type="range"].yt-vol-slider { display: none; }
+  input[type="range"].yt-vol-slider { display: none; }
   .theme-studio-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #newPlName { min-width: 0 !important; flex: 1 1 120px; max-width: 100%; }
 }
@@ -8265,6 +9402,18 @@ body.axis-youtube .rytm-ai-drawer {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .yt-ambient { display: none; }
+  .yt-bezel-circle.is-pulsing,
+  .yt-bezel-text.is-pulsing,
+  .yt-seek-overlay.is-entering,
+  .yt-seek-overlay.is-leaving,
+  .yt-seek-text.is-bumped,
+  .yt-seek-arrows span,
+  .yt-autonav-ring-progress { animation: none !important; }
+  .yt-bezel-circle.is-pulsing,
+  .yt-bezel-text.is-pulsing { opacity: 1; }
+  .yt-seek-arrows span { opacity: 1; }
+
   :root,
   [data-waveform-fx="dynamic"],
   [data-waveform-fx="subtle"],

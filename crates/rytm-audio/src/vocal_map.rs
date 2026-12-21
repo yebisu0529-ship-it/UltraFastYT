@@ -493,6 +493,7 @@ mod tests {
         let mut bundle = LyricsBundle {
             track_id: "test-tail".to_owned(),
             synced: true,
+            instrumental: false,
             source: "lrclib:get".to_owned(),
             lines: vec![LyricLine {
                 time_ms: 0,
@@ -538,6 +539,7 @@ mod tests {
         let mut bundle = LyricsBundle {
             track_id: "test-pause".to_owned(),
             synced: true,
+            instrumental: false,
             source: "lrclib:get".to_owned(),
             lines: vec![LyricLine {
                 time_ms: 0,

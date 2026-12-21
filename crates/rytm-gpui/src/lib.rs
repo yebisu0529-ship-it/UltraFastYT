@@ -335,6 +335,7 @@ fn subscribe(
                 if let Ok(update) = update { app.store.update_status = update; }
                 if let Ok(sleep) = sleep { app.store.sleep_timer = sleep; }
                 if let Ok(config) = config && config != app.store.config { app.apply_config(config, cx); }
+                if app.store.first_run_hardware_setup_due() { app.open_hardware_setup(cx); }
                 app.sync_theme(cx);
                 cx.notify();
             }));
@@ -366,6 +367,8 @@ fn subscribe(
                                 return;
                             }
                             let palette_changed = matches!(event, WsEvent::State(_));
+                            let playback_moved =
+                                matches!(event, WsEvent::State(_) | WsEvent::SleepTimer(_));
                             let prev_track_id = if palette_changed {
                                 app.store
                                     .playback
@@ -398,6 +401,10 @@ fn subscribe(
                             }
                             if let Some((request_id, action)) = app.store.apply_ws_event(event) {
                                 app.receive_ui_command(request_id, action, window, cx);
+                            }
+                            // A video that ends while the window is hidden still has to move on.
+                            if playback_moved {
+                                views::cinema::sync_autoplay(app, window, cx);
                             }
                             app.flush_toast_notifications(window, cx);
                             if palette_changed {

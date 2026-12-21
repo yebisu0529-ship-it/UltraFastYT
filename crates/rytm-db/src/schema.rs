@@ -7,7 +7,7 @@ use rusqlite::{Connection, ErrorCode};
 use crate::error::Result;
 
 /// Schema generation recorded in `PRAGMA user_version` after a successful migration.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// Every table and index, created only when missing so re-opening is a no-op.
 const MIGRATION_SQL: &str = "
@@ -141,6 +141,14 @@ CREATE TABLE IF NOT EXISTS lyrics_offsets (
 );
 
 CREATE INDEX IF NOT EXISTS idx_video_progress_updated ON video_progress (updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS chord_chart_cache (
+    track_id TEXT PRIMARY KEY,
+    version INTEGER NOT NULL,
+    chart_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chord_chart_cache_updated ON chord_chart_cache (updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS waveform_cache (
     track_id   TEXT PRIMARY KEY,
@@ -324,6 +332,7 @@ mod tests {
             "video_progress",
             "lyrics_offsets",
             "waveform_cache",
+            "chord_chart_cache",
         ] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
@@ -333,7 +342,11 @@ mod tests {
             assert!(exists, "missing table {table}");
         }
 
-        for index in ["idx_video_progress_updated", "idx_waveform_cache_updated"] {
+        for index in [
+            "idx_video_progress_updated",
+            "idx_waveform_cache_updated",
+            "idx_chord_chart_cache_updated",
+        ] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
                 params![index],
@@ -435,7 +448,7 @@ mod tests {
         let after_version: i64 =
             conn.query_row("PRAGMA user_version", params![], |row| row.get(0))?;
         assert_eq!(after_version, SCHEMA_VERSION);
-        assert_eq!(after_version, 5);
+        assert_eq!(after_version, 6);
         let count: i64 =
             conn.query_row("SELECT count(*) FROM hidden_recommendations", [], |r| {
                 r.get(0)

@@ -31,6 +31,21 @@ pub enum VideoBackendKind {
     Stub,
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct VideoTelemetry {
+    pub decoder_label: &'static str,
+    pub backend_kind: VideoBackendKind,
+    pub frame_width: Option<u32>,
+    pub frame_height: Option<u32>,
+    pub frame_pts_ms: Option<u64>,
+    pub source_width: Option<u32>,
+    pub source_height: Option<u32>,
+    pub source_fps: Option<u32>,
+    pub source_itag: Option<u32>,
+    pub source_bitrate: Option<u64>,
+    pub source_mime: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct VideoFrame {
     pub session_id: u64,
@@ -48,6 +63,13 @@ pub struct DirectVideoSource<'a> {
 pub trait NativeVideoEngine {
     fn label(&self) -> &'static str;
     fn backend_kind(&self) -> VideoBackendKind;
+    fn telemetry(&self) -> VideoTelemetry {
+        VideoTelemetry {
+            decoder_label: self.label(),
+            backend_kind: self.backend_kind(),
+            ..Default::default()
+        }
+    }
     fn load(
         &mut self,
         streams: &VideoStreamCatalog,
@@ -580,6 +602,24 @@ impl HybridVideoEngine {
 }
 
 impl NativeVideoEngine for HybridVideoEngine {
+    fn telemetry(&self) -> VideoTelemetry {
+        let source = self.source.as_ref().map(|s| &s.format);
+        let frame = self.current_frame();
+        VideoTelemetry {
+            decoder_label: self.label(),
+            backend_kind: self.backend_kind(),
+            frame_width: frame.as_ref().map(|f| f.width),
+            frame_height: frame.as_ref().map(|f| f.height),
+            frame_pts_ms: frame.map(|f| f.position_ms),
+            source_width: source.map(|s| s.width),
+            source_height: source.map(|s| s.height),
+            source_fps: source.map(|s| s.fps),
+            source_itag: source.map(|s| s.itag),
+            source_bitrate: source.map(|s| s.bitrate),
+            source_mime: source.map(|s| s.mime_type.clone()),
+        }
+    }
+
     fn label(&self) -> &'static str {
         match self.backend_kind() {
             VideoBackendKind::Mpv => "libmpv · Hardware video",
@@ -1290,6 +1330,11 @@ struct FfmpegFrameBackend {
     consecutive_reseeks: u8,
     downscale_fallback: bool,
     hardware: bool,
+    /// One more start is owed to the decoder that follows a start-up a restart cut short. A
+    /// start right after such a cut has been seen to fail where the same start a moment later
+    /// worked. A start that fails on its own gets no second try, which would only double the
+    /// wait for a stream that is not there.
+    spare_start: bool,
     failed: bool,
 }
 
@@ -1310,6 +1355,7 @@ impl FfmpegFrameBackend {
             consecutive_reseeks: 0,
             downscale_fallback: false,
             hardware: true,
+            spare_start: false,
             failed: false,
         }
     }
@@ -1338,7 +1384,35 @@ impl FfmpegFrameBackend {
         self.consecutive_reseeks = 0;
         self.downscale_fallback = false;
         self.hardware = true;
+        self.spare_start = false;
         self.failed = false;
+    }
+
+    /// Drops every decoder and the picture, for a start at another position.
+    fn begin_restart(&mut self, mut retire_image: impl FnMut(Arc<RenderImage>)) {
+        // A decoder without a picture was still starting, and this restart cuts it short.
+        let cut_short = [&self.decoder, &self.standby]
+            .into_iter()
+            .flatten()
+            .any(|decoder| decoder.first_frame_at.is_none());
+        self.spare_start |= cut_short;
+        self.failed_resize = None;
+        self.decoder = None;
+        self.pending = None;
+        self.standby = None;
+        self.standby_pending = None;
+        self.restart = false;
+        self.failed = false;
+        self.consecutive_reseeks = 0;
+        if let Some(frame) = self.current.take() {
+            retire_image(frame.image);
+        }
+    }
+
+    /// A decoder ended without a picture. True when another one may start in its place: first
+    /// without hardware decoding, then with the start a cut-short start-up is owed.
+    fn may_start_again(&mut self) -> bool {
+        std::mem::take(&mut self.hardware) || std::mem::take(&mut self.spare_start)
     }
 
     fn target_dimensions(&self, dimensions: (u32, u32)) -> (u32, u32) {
@@ -1407,17 +1481,7 @@ impl FfmpegFrameBackend {
             self.last_clock = Some((now, position));
         }
         if self.restart || jump {
-            self.failed_resize = None;
-            self.decoder = None;
-            self.pending = None;
-            self.standby = None;
-            self.standby_pending = None;
-            self.restart = false;
-            self.failed = false;
-            self.consecutive_reseeks = 0;
-            if let Some(frame) = self.current.take() {
-                retire_image(frame.image);
-            }
+            self.begin_restart(&mut retire_image);
         }
         if self.failed {
             bail!("FFmpeg failed to open the video stream");
@@ -1444,6 +1508,10 @@ impl FfmpegFrameBackend {
                 match Decoder::start(&self.binary, source, target_dims, position, self.hardware) {
                     Ok(decoder) => self.decoder = Some(decoder),
                     Err(error) => {
+                        // The next call starts it once more.
+                        if std::mem::take(&mut self.spare_start) {
+                            return Ok(self.current.is_some());
+                        }
                         self.failed = true;
                         return Err(error);
                     }
@@ -1506,12 +1574,13 @@ impl FfmpegFrameBackend {
             }
             candidate = self.pending.take();
         }
-        if decoder.exhausted && decoder.first_frame_at.is_none() {
+        if decoder.first_frame_at.is_some() {
+            self.spare_start = false;
+        } else if decoder.exhausted {
             self.decoder = None;
             self.standby = None;
             self.standby_pending = None;
-            if self.hardware {
-                self.hardware = false;
+            if self.may_start_again() {
                 return Ok(false);
             }
             self.failed = true;
@@ -2968,6 +3037,26 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_reports_source_without_requiring_a_decoded_frame() {
+        let mut engine = test_engine();
+        assert!(engine.telemetry().source_width.is_none());
+        engine.active = Some(VideoBackendKind::Mpv);
+        engine.source = Some(Source {
+            url: stream_endpoint("http://127.0.0.1:7890", "test", "fixture", 137).unwrap(),
+            user_agent: None,
+            format: format(137, 1080, 24, false),
+        });
+        let info = engine.telemetry();
+        assert_eq!(info.decoder_label, engine.label());
+        assert_eq!(info.backend_kind, VideoBackendKind::Mpv);
+        assert_eq!(info.source_itag, Some(137));
+        assert_eq!(info.source_width, Some(1920));
+        assert_eq!(info.source_height, Some(1080));
+        assert_eq!(info.source_fps, Some(24));
+        assert!(info.frame_pts_ms.is_none());
+    }
+
+    #[test]
     fn set_speed_matches_core_playback_rate_clamp() {
         let mut engine = test_engine();
         engine.set_speed(0.1);
@@ -3165,6 +3254,81 @@ mod tests {
         assert!(backend.needs_resize((1280, 720)));
         backend.stop(None);
         assert!(backend.failed_resize.is_none());
+    }
+
+    #[test]
+    fn only_a_start_up_cut_short_by_a_restart_earns_one_more_start() -> Result<()> {
+        let dimensions = (2, 2);
+        let source = Source {
+            url: stream_endpoint("http://127.0.0.1:7890", "test", "fixture", 137).unwrap(),
+            user_agent: None,
+            format: format(137, 1080, 30, false),
+        };
+        // A decoder that has sent no picture and never will, because its FFmpeg is gone.
+        let silent = || test_decoder(Instant::now(), dimensions).1;
+        // A restart that drops a decoder before its first picture, as overlapping seeks do.
+        let cut_short = |backend: &mut FfmpegFrameBackend| {
+            backend.decoder = Some(silent());
+            backend.begin_restart(|_| {});
+        };
+        // No FFmpeg lives at an empty path, so a decoder the backend starts itself fails to
+        // start.
+        let mut backend = FfmpegFrameBackend::new(PathBuf::new());
+        let sync = |backend: &mut FfmpegFrameBackend| {
+            backend.sync(&source, dimensions, 0, false, 1.0, true, |_| {})
+        };
+
+        // A first load falls back from hardware to software decoding and then reports.
+        backend.decoder = Some(silent());
+        assert!(!sync(&mut backend)?);
+        assert!(backend.decoder.is_none() && !backend.failed);
+        backend.decoder = Some(silent());
+        assert!(sync(&mut backend).is_err());
+        assert!(backend.failed);
+
+        // A lone seek cuts nothing short. Its decoder gets no second try, neither at its
+        // first picture nor at its start.
+        backend.begin_restart(|_| {});
+        assert!(!backend.failed);
+        backend.decoder = Some(silent());
+        assert!(sync(&mut backend).is_err());
+        assert!(backend.failed);
+        backend.begin_restart(|_| {});
+        assert!(sync(&mut backend).is_err());
+        assert!(backend.failed);
+
+        // After a start-up that was cut short, one failure is forgiven. Here the first
+        // picture fails to come, and the start that follows fails for good.
+        cut_short(&mut backend);
+        assert!(!backend.failed);
+        backend.decoder = Some(silent());
+        assert!(!sync(&mut backend)?);
+        assert!(backend.decoder.is_none() && !backend.failed);
+        assert!(sync(&mut backend).is_err());
+        assert!(backend.failed);
+
+        // The other way round: the start fails and is tried again, and the decoder that
+        // then starts sends no picture.
+        cut_short(&mut backend);
+        assert!(!sync(&mut backend)?);
+        assert!(backend.decoder.is_none() && !backend.failed);
+        backend.decoder = Some(silent());
+        assert!(sync(&mut backend).is_err());
+        assert!(backend.failed);
+
+        // A picture ends the turbulence, and the spare start goes with it.
+        cut_short(&mut backend);
+        let (frames, alive) = test_decoder(Instant::now(), dimensions);
+        backend.decoder = Some(alive);
+        frames.send(RawFrame {
+            session_id: 8,
+            pts_ms: 0,
+            pixels: vec![0; 16],
+        })?;
+        assert!(sync(&mut backend)?);
+        backend.decoder = Some(silent());
+        assert!(sync(&mut backend).is_err());
+        Ok(())
     }
 
     #[test]

@@ -209,7 +209,7 @@
     }
 
     open(prefill = "") {
-      if (!this.overlay) return;
+      if (!this.overlay || document.getElementById("setupModal")?.classList.contains("open")) return;
       if (!this.isOpen()) this.returnFocus = document.activeElement;
       this.closeConflictingModals();
       this.input.placeholder = tr("cmd_placeholder", "Search Music, Library, YouTube, actions, or paste URL...");
@@ -506,6 +506,7 @@
           }
         },
         { title: tr("settings_title", "Open Settings"), meta: tr("cmd_meta_config", "Config"), run: () => this.hooks.openSettings && this.hooks.openSettings() },
+        { title: tr("setup_title", "Hardware & sound setup"), meta: tr("cmd_meta_config", "Config"), run: () => this.hooks.openHardwareSetup && this.hooks.openHardwareSetup() },
         {
           title: tr("setting_tray", "Hibernate WebView to Tray (~12MB)"),
           meta: "IPC",

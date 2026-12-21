@@ -1370,6 +1370,7 @@ pub fn parse_ytmusic_lyrics(video_id: &str, root: &Value) -> Option<LyricsBundle
         let mut bundle = LyricsBundle {
             track_id,
             synced: true,
+            instrumental: false,
             source: "ytmusic".to_string(),
             lines,
             plain: Some(plain),
@@ -1393,6 +1394,7 @@ pub fn parse_ytmusic_lyrics(video_id: &str, root: &Value) -> Option<LyricsBundle
     let mut bundle = LyricsBundle {
         track_id,
         synced: false,
+        instrumental: false,
         source: "ytmusic".to_string(),
         lines: Vec::new(),
         plain: Some(plain),

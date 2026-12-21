@@ -320,6 +320,7 @@ mod tests {
         }
         LyricsBundle {
             synced: true,
+            instrumental: false,
             source: "fixture".into(),
             track_id: "track".into(),
             lines,

@@ -11,12 +11,12 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
 };
-use rytm_core::{AppConfig, WaveformFxMode};
+use rytm_core::{AppConfig, SHEETSAGE_LICENSE_LABEL, SheetSageStatus, WaveformFxMode};
 
 use crate::{
     app::{ControlAction, UltraFastApp},
     components::titlebar::{GlassPicker, glass_section},
-    i18n::Text,
+    i18n::{Locale, Text, tr_pair},
     state::{MusicView, SettingsTab},
     theme::THEME_REGISTRY,
 };
@@ -45,6 +45,12 @@ pub(super) const WAVEFORM_FX_OPTIONS: [(WaveformFxMode, &str, &str, &str); 3] = 
         "Off",
         "オフ",
     ),
+];
+
+const IDLE_UNLOAD_OPTIONS: [(u32, &str, &str, &str); 3] = [
+    (0, "labs-sheetsage-idle-off", "Off", "オフ"),
+    (300, "labs-sheetsage-idle-5", "5 min", "5 分"),
+    (900, "labs-sheetsage-idle-15", "15 min", "15 分"),
 ];
 
 pub(super) const WAVEFORM_FX_REDUCE_MOTION_NOTE: (&str, &str) = (
@@ -160,7 +166,7 @@ pub(super) fn close_button(id: &'static str, app: &UltraFastApp, cx: &AppCx<'_>)
         )
 }
 
-fn group(title: &'static str, body: impl IntoElement, cx: &AppCx<'_>) -> Div {
+pub(super) fn group(title: &'static str, body: impl IntoElement, cx: &AppCx<'_>) -> Div {
     div()
         .rounded_lg()
         .border_1()
@@ -178,7 +184,7 @@ fn group(title: &'static str, body: impl IntoElement, cx: &AppCx<'_>) -> Div {
         .child(body)
 }
 
-fn property(label: &'static str, control: impl IntoElement) -> Div {
+pub(super) fn property(label: &'static str, control: impl IntoElement) -> Div {
     div()
         .flex()
         .flex_wrap()
@@ -644,7 +650,7 @@ fn set_output(app: &UltraFastApp, device: Option<String>, exclusive: bool, cx: &
     );
 }
 
-mod audio;
+pub(super) mod audio;
 
 fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
     let config = &app.store.config;
@@ -810,9 +816,177 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                     ],
                     cx,
                     |config, theme| config.talk_translate.theme = theme.into(),
-                )),
+                ))
+                .child(toggle(
+                    "labs-chord-chart",
+                    app.store.t(
+                        "Chord Chart (Local SheetSage2)",
+                        "コード譜自動採譜 (ローカル SheetSage2)",
+                    ),
+                    config.sheetsage.enabled,
+                    app,
+                    cx,
+                    |config| config.sheetsage.enabled = !config.sheetsage.enabled,
+                ))
+                .child(toggle(
+                    "labs-chord-auto-switch",
+                    app.store.t(
+                        "Auto-switch on instrumental / no lyrics",
+                        "歌詞なし・インスト曲で自動表示",
+                    ),
+                    config.sheetsage.auto_switch_no_lyrics,
+                    app,
+                    cx,
+                    |config| {
+                        config.sheetsage.auto_switch_no_lyrics =
+                            !config.sheetsage.auto_switch_no_lyrics;
+                    },
+                ))
+                .child(toggle(
+                    "labs-chord-prefetch",
+                    app.store
+                        .t("Pre-analyze next queued track", "次の曲を先行解析"),
+                    config.sheetsage.prefetch_next,
+                    app,
+                    cx,
+                    |config| config.sheetsage.prefetch_next = !config.sheetsage.prefetch_next,
+                ))
+                .child(idle_unload_choices(app, cx))
+                .child(property(
+                    app.store.t("Engine for this PC", "この PC に合うエンジン"),
+                    Button::new("labs-hardware-setup")
+                        .small()
+                        .label(app.store.t("Hardware setup", "PC環境に合わせて選択"))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.dispatch(
+                                ControlAction::Toggle(crate::app::Overlay::HardwareSetup),
+                                window,
+                                cx,
+                            )
+                        })),
+                ))
+                .child(sheetsage_status_row(app, cx)),
             cx,
         ))
+}
+
+fn sheetsage_summary(locale: Locale, status: Option<&SheetSageStatus>) -> String {
+    let t = |en, ja| tr_pair(locale, en, ja);
+    let license = t(SHEETSAGE_LICENSE_LABEL, "CC BY-NC 4.0 (非商用)");
+    let Some(status) = status else {
+        return format!("{} · {license}", t("Checking status", "状態を確認中"));
+    };
+    let mut parts = vec![if status.installed {
+        t("Installed", "インストール済み")
+    } else {
+        t("Not installed", "未インストール")
+    }];
+    if status.installed {
+        parts.push(match (status.running, status.busy) {
+            (true, true) => t("Running (busy)", "起動中（解析中）"),
+            (true, false) => t("Running", "起動中"),
+            (false, _) => t("Stopped", "停止中"),
+        });
+    }
+    parts.extend(status.device.as_deref().filter(|device| !device.is_empty()));
+    parts.push(license);
+    parts.join(" · ")
+}
+
+fn idle_unload_choices(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+    let current = app.store.config.sheetsage.idle_unload_secs;
+    property(
+        app.store
+            .t("Idle auto-unload", "アイドル時の自動アンロード"),
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(IDLE_UNLOAD_OPTIONS.map(|(secs, id, en, ja)| {
+                Button::new(id)
+                    .small()
+                    .selected(current == secs)
+                    .label(app.store.t(en, ja))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        change_config(app, cx, move |config| {
+                            config.sheetsage.idle_unload_secs = secs;
+                        })
+                    }))
+            })),
+    )
+}
+
+fn sheetsage_status_row(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+    let status = app.store.sheetsage_status.as_ref();
+    let installed = status.is_some_and(|status| status.installed);
+    let running = status.is_some_and(|status| status.running);
+    let managed = status.is_some_and(|status| status.managed_by_app);
+    let note = status.and_then(|status| {
+        if !status.installed {
+            Some(status.install_hint.clone())
+        } else {
+            status.error.clone()
+        }
+    });
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(sheetsage_summary(app.store.locale, status))
+                .when_some(note.filter(|note| !note.is_empty()), |column, note| {
+                    column.child(note)
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .child(
+                    Button::new("labs-sheetsage-start")
+                        .small()
+                        .label(app.store.t("Start", "起動"))
+                        .disabled(!installed || running)
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.run_sheetsage_command(
+                                |backend| async move { backend.sheetsage_start().await },
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    Button::new("labs-sheetsage-stop")
+                        .small()
+                        .label(app.store.t("Stop", "停止"))
+                        .disabled(!running || !managed)
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.run_sheetsage_command(
+                                |backend| async move { backend.sheetsage_stop().await },
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    Button::new("labs-sheetsage-refresh")
+                        .small()
+                        .label(app.store.t("Refresh", "状態を更新"))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.run_sheetsage_command(
+                                |backend| async move { backend.sheetsage_status().await },
+                                cx,
+                            );
+                        })),
+                ),
+        )
 }
 
 fn storage(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> Div {
@@ -1098,6 +1272,7 @@ pub fn render(
                 |app, status, _| app.store.update_status = status,
                 cx,
             ),
+            SettingsTab::Video => app.refresh_sheetsage_status(cx),
             _ => {}
         }
     }
@@ -1282,5 +1457,40 @@ mod tests {
             assert!(!en.is_empty() && !ja.is_empty() && en != ja);
         }
         assert_ne!(SETTINGS_GLASS_ID, TITLEBAR_GLASS_ID);
+    }
+
+    #[test]
+    fn sheetsage_summary_names_install_run_state_device_and_license() {
+        let mut status = SheetSageStatus {
+            installed: true,
+            running: true,
+            busy: false,
+            managed_by_app: true,
+            endpoint: String::new(),
+            device: Some("cuda".into()),
+            model_name: None,
+            engine_label: String::new(),
+            license: String::new(),
+            install_hint: String::new(),
+            error: None,
+        };
+        assert_eq!(
+            sheetsage_summary(Locale::En, Some(&status)),
+            format!("Installed · Running · cuda · {SHEETSAGE_LICENSE_LABEL}")
+        );
+        assert_eq!(
+            sheetsage_summary(Locale::Ja, Some(&status)),
+            "インストール済み · 起動中 · cuda · CC BY-NC 4.0 (非商用)"
+        );
+        status.busy = true;
+        assert!(sheetsage_summary(Locale::En, Some(&status)).contains("Running (busy)"));
+        status.installed = false;
+        status.running = false;
+        status.device = None;
+        assert_eq!(
+            sheetsage_summary(Locale::En, Some(&status)),
+            format!("Not installed · {SHEETSAGE_LICENSE_LABEL}")
+        );
+        assert!(sheetsage_summary(Locale::En, None).starts_with("Checking status"));
     }
 }

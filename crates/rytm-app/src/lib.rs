@@ -509,6 +509,7 @@ fn run_web_server(
         let server_result = serve_web_until_shutdown(listener, router, server_state, shutdown).await;
 
         ticker_handle.abort();
+        backend.shutdown_sidecars().await;
         stop_web_playback(move || backend.stop_playback(), Duration::from_secs(2)).await;
         if owns_instance_file {
             let _ = clear_instance_info(&data_dir);
