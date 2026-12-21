@@ -311,7 +311,7 @@ fn render_notice(
                     store.t("Caching audio...", "音声をキャッシュしています...")
                 }
                 ChordChartJobStage::StartingEngine => {
-                    store.t("Starting SheetSage2...", "SheetSage2 を起動しています...")
+                    store.t("Starting the chord engine...", "採譜の準備をしています...")
                 }
                 ChordChartJobStage::Transcribing => store.t(
                     "Transcribing the chord chart (tens of seconds the first time)",

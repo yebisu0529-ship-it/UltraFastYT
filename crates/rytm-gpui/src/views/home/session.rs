@@ -17,7 +17,7 @@ use crate::{
 
 /// What the player is doing with the song it has loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Session {
+pub(in crate::views) enum Session {
     Playing,
     Loading,
     /// Paused by the listener. `at` is set once the song is past its start.
@@ -34,7 +34,7 @@ pub(super) enum Session {
 }
 
 impl Session {
-    pub(super) fn of(pb: &PlaybackSnapshot) -> Option<Self> {
+    pub(in crate::views) fn of(pb: &PlaybackSnapshot) -> Option<Self> {
         pb.current_track.as_ref()?;
         let unfinished = pb.duration_ms == 0 || pb.position_ms < pb.duration_ms;
         let at = (pb.position_ms >= 1_000 && unfinished).then_some(pb.position_ms);
@@ -110,7 +110,7 @@ pub(super) fn main_action(session: Option<Session>, locale: Locale) -> String {
 }
 
 /// The glyph for what a press does: pause the loaded song while it plays, play otherwise.
-pub(super) fn press_glyph(session: Option<Session>) -> IconName {
+pub(in crate::views) fn press_glyph(session: Option<Session>) -> IconName {
     match session.map(Session::command) {
         Some(PlaybackCommand::Pause) => IconName::Pause,
         _ => IconName::Play,
@@ -119,7 +119,7 @@ pub(super) fn press_glyph(session: Option<Session>) -> IconName {
 
 /// What a click on song `id` sends to the player. `None` means the song is not the loaded one,
 /// so the click starts it.
-pub(super) fn click_command(pb: &PlaybackSnapshot, id: &str) -> Option<PlaybackCommand> {
+pub(in crate::views) fn click_command(pb: &PlaybackSnapshot, id: &str) -> Option<PlaybackCommand> {
     let loaded = pb
         .current_track
         .as_ref()

@@ -602,17 +602,17 @@ pub fn render(
         app.store.t("Idle", "待機中").to_string()
     };
 
-    let cache_label = if let Some(summary) = &app.store.cache_summary {
-        let mb = summary.total_bytes as f64 / (1024.0 * 1024.0);
-        if pb.cache_hit {
-            format!("HIT · {} ({mb:.0} MB)", summary.entry_count)
-        } else {
-            format!("STREAM · {} ({mb:.0} MB)", summary.entry_count)
-        }
-    } else if pb.cache_hit {
-        app.store.t("Cache HIT", "キャッシュ HIT").to_string()
+    let cache_use = if pb.cache_hit {
+        app.store.t("In use", "使用中")
     } else {
-        app.store.t("Live Stream", "ライブストリーム").to_string()
+        app.store.t("Not in use", "未使用")
+    };
+    let cache_label = match &app.store.cache_summary {
+        Some(summary) => {
+            let mb = summary.total_bytes as f64 / (1024.0 * 1024.0);
+            format!("{cache_use} · {mb:.0} MB")
+        }
+        None => cache_use.to_owned(),
     };
 
     let engine_label = pb.audio_engine.clone();
@@ -662,7 +662,10 @@ pub fn render(
                                     .min_w_0()
                                     .truncate()
                                     .child(if exclusive {
-                                        format!("{engine_label} · EXCL")
+                                        format!(
+                                            "{engine_label} · {}",
+                                            app.store.t("Exclusive", "排他")
+                                        )
                                     } else {
                                         engine_label.clone()
                                     }),

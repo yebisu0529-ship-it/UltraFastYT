@@ -826,6 +826,8 @@ pub struct AppStore {
     pub cache_summary: Option<CacheSummary>,
     pub cloud_liked: Vec<Track>,
     pub cloud_playlists: Vec<MusicShelfPlaylist>,
+    /// The YouTube Music playlist open in the library.
+    pub(crate) cloud_playlist: Option<Playlist>,
     pub cloud_history: Vec<Track>,
     pub yt_home: Option<YouTubeHomeData>,
     pub yt_subs: Vec<ChannelSubscription>,
@@ -998,7 +1000,7 @@ impl AppStore {
             explore_country: "JP".to_string(),
             explore_genre: None,
             explore_genre_params: None,
-            discover_mode: "quick_picks".to_string(),
+            discover_mode: "unheard_radar".to_string(),
             discover_mood: None,
             discover_new_artists: false,
             discover_reroll: 0,
@@ -1012,6 +1014,7 @@ impl AppStore {
             cache_summary: None,
             cloud_liked: Vec::new(),
             cloud_playlists: Vec::new(),
+            cloud_playlist: None,
             cloud_history: Vec::new(),
             yt_home: None,
             yt_subs: Vec::new(),
@@ -1156,7 +1159,12 @@ impl AppStore {
         ] {
             mark(list);
         }
-        for playlist in self.playlists.iter_mut().chain(&mut self.selected_playlist) {
+        for playlist in self
+            .playlists
+            .iter_mut()
+            .chain(&mut self.selected_playlist)
+            .chain(&mut self.cloud_playlist)
+        {
             mark(&mut playlist.tracks);
         }
         if let Some(home) = &mut self.home {
@@ -1694,6 +1702,7 @@ impl AppStore {
         self.account = account;
         self.cloud_liked.clear();
         self.cloud_playlists.clear();
+        self.cloud_playlist = None;
         self.cloud_history.clear();
         self.yt_subs.clear();
         self.yt_watch_later.clear();
@@ -2536,6 +2545,82 @@ pub(crate) mod tests {
         assert!(store.home_visibility.refresh && store.discover_visibility.refresh);
         assert!(store.home.is_some() && store.discover.is_some());
         assert_eq!(store.playback.current_track.as_ref(), Some(&t));
+    }
+
+    #[test]
+    fn a_like_reaches_every_copy_of_the_song_on_any_page_and_no_other_song() {
+        use rytm_core::{
+            DiscoveryFeed, DiscoveryTrack, MusicHomeData, MusicHomeSection, Playlist, Track,
+        };
+
+        let (_rt, mut store) = test_store();
+        let songs = || {
+            ["a", "b"].map(|id| Track {
+                id: id.into(),
+                ..Default::default()
+            })
+        };
+        let shelf = || MusicHomeSection {
+            title: String::new(),
+            items: songs().into(),
+        };
+        let playlist = || Playlist {
+            id: "p".into(),
+            name: "P".into(),
+            description: None,
+            cover_url: None,
+            tracks: songs().into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        store.playback.current_track = Some(songs()[0].clone());
+        store.playback.queue.items = songs().into();
+        store.history = songs().into();
+        store.cloud_history = songs().into();
+        store.playlists = vec![playlist()];
+        store.selected_playlist = Some(playlist());
+        store.cloud_playlist = Some(playlist());
+        store.home = Some(MusicHomeData {
+            quick_picks: songs().into(),
+            sections: vec![shelf()],
+            ..Default::default()
+        });
+        store.home_personal = vec![shelf()];
+        store.discover = Some(DiscoveryFeed {
+            tracks: songs()
+                .map(|track| DiscoveryTrack {
+                    track,
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        });
+
+        let hearts = |store: &AppStore| -> Vec<Vec<bool>> {
+            let home = store.home.as_ref().unwrap();
+            let picks = &store.discover.as_ref().unwrap().tracks;
+            let picks: Vec<Track> = picks.iter().map(|pick| pick.track.clone()).collect();
+            [
+                &store.playback.queue.items,
+                &store.history,
+                &store.cloud_history,
+                &store.playlists[0].tracks,
+                &store.selected_playlist.as_ref().unwrap().tracks,
+                &store.cloud_playlist.as_ref().unwrap().tracks,
+                &home.quick_picks,
+                &home.sections[0].items,
+                &store.home_personal[0].items,
+                &picks,
+            ]
+            .into_iter()
+            .map(|list| list.iter().map(|track| track.is_liked).collect())
+            .collect()
+        };
+        store.mark_liked("a", true);
+        assert!(hearts(&store).iter().all(|list| list == &[true, false]));
+        assert!(store.playback.current_track.as_ref().unwrap().is_liked);
+        store.mark_liked("a", false);
+        assert!(hearts(&store).iter().all(|list| list == &[false, false]));
     }
 
     pub(crate) fn test_store() -> (tokio::runtime::Runtime, AppStore) {

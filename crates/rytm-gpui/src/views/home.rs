@@ -39,8 +39,8 @@ use super::{
 
 pub(crate) mod first_run;
 mod layout;
-mod queueing;
-mod session;
+pub(in crate::views) mod queueing;
+pub(in crate::views) mod session;
 mod shelves;
 
 use layout::HomeLayout;
@@ -225,7 +225,7 @@ fn finish_home(
 }
 
 /// A click on a song. The loaded song continues or pauses. Any other song starts now.
-fn activate(app: &UltraFastApp, track: &Track, cx: &mut Context<UltraFastApp>) {
+pub(super) fn activate(app: &UltraFastApp, track: &Track, cx: &mut Context<UltraFastApp>) {
     match session::click_command(&app.store.playback, &track.id) {
         Some(command) => app.playback(command, cx),
         None => play_track(app, track.clone(), cx),
@@ -248,7 +248,7 @@ fn play_track(app: &UltraFastApp, track: Track, cx: &mut Context<UltraFastApp>) 
     );
 }
 
-fn queue_track(
+pub(super) fn queue_track(
     app: &UltraFastApp,
     track: Track,
     action: QueueAction,
@@ -306,14 +306,14 @@ fn play_video(app: &UltraFastApp, video: VideoItem, cx: &mut Context<UltraFastAp
     );
 }
 
-/// What every song row and card on Home is drawn with.
+/// What every recommended song is drawn with.
 #[derive(Clone, Copy)]
-struct SongStyle<'a> {
-    palette: &'a RytmThemePalette,
-    glass: Option<GlassMode>,
-    scale: f32,
-    locale: Locale,
-    hide_label: &'static str,
+pub(super) struct SongStyle<'a> {
+    pub palette: &'a RytmThemePalette,
+    pub glass: Option<GlassMode>,
+    pub scale: f32,
+    pub locale: Locale,
+    pub hide_label: &'static str,
 }
 
 /// How a song stands with the player, with its live meter while it plays.
@@ -389,6 +389,87 @@ fn like_label(locale: Locale, liked: bool) -> &'static str {
     }
 }
 
+/// The small buttons of a recommended song. Every page keeps their order: play next, add to the
+/// end of the queue, like, hide.
+pub(super) fn song_actions(
+    page: &'static str,
+    idx: usize,
+    track: &Rc<Track>,
+    style: SongStyle<'_>,
+    cx: &Context<UltraFastApp>,
+) -> Div {
+    let palette = style.palette;
+    let accent = rgb(palette.accent);
+    let fg = rgb(palette.foreground);
+    let fg_muted = rgb(palette.muted_text);
+    let bg_well = rgb(palette.well);
+    let chip_hover = style.glass.map_or(bg_well, |_| bg_well.alpha(0.6));
+    let id = |name: &str| ElementId::Name(format!("{page}-{name}-{idx}").into());
+    let queue_chip = |name: &str, action: QueueAction| {
+        let track = track.clone();
+        song_action(
+            id(name),
+            action.glyph(),
+            action.label(style.locale),
+            24.0,
+            cx,
+            move |app, cx| queue_track(app, (*track).clone(), action, cx),
+        )
+        .text_color(fg_muted)
+        .hover(move |s| s.bg(chip_hover).text_color(fg))
+    };
+    let like_chip = {
+        let liked = track.is_liked;
+        let track = track.clone();
+        song_action(
+            id("like"),
+            IconName::Heart,
+            like_label(style.locale, liked),
+            24.0,
+            cx,
+            move |app, cx| toggle_like(app, (*track).clone(), cx),
+        )
+        .text_color(if liked { accent } else { fg_muted })
+        .hover(move |s| s.bg(chip_hover).text_color(accent))
+    };
+    div()
+        .flex()
+        .items_center()
+        .child(queue_chip("next", QueueAction::PlayNext))
+        .child(queue_chip("queue", QueueAction::AddToEnd))
+        .child(like_chip)
+        .children(
+            recommendations::hide_button(id("hide"), track, style.hide_label, 12.0, cx).map(
+                |hide| {
+                    hide.size(px(24.0))
+                        .rounded(px(5.0))
+                        .text_color(fg_muted)
+                        .hover(move |s| s.bg(chip_hover).text_color(fg))
+                },
+            ),
+        )
+}
+
+/// Lays a song's buttons over its text instead of beside it, so the title keeps the whole width
+/// until the pointer asks for them. The caller places the result.
+pub(super) fn over_the_text(actions: Div, group: &'static str, style: SongStyle<'_>) -> Div {
+    div()
+        .absolute()
+        .flex()
+        .items_center()
+        .opacity(0.0)
+        .group_hover(group, |s| s.opacity(1.0))
+        .child(actions.gap_0p5().p(px(2.0)).rounded(px(7.0)).map(|bar| {
+            match style.glass {
+                Some(mode) => bar
+                    .border_1()
+                    .border_color(glass::edge(mode))
+                    .bg(glass::surface(style.palette, mode, Surface::Overlay)),
+                None => bar.bg(rgb(style.palette.hover)),
+            }
+        }))
+}
+
 /// The line under a song's title: what the player will do with the song, then who made it.
 fn song_meta(mark: Option<&'static str>, detail: String, strong: Rgba, quiet: Rgba) -> Div {
     div()
@@ -431,14 +512,13 @@ fn render_quick_pick_row(
         glass,
         scale,
         locale,
-        hide_label,
+        ..
     } = style;
     let session = state.standing.session();
     let is_current = session.is_some();
     let accent = rgb(palette.accent);
     let bg_panel = rgb(palette.panel);
     let bg_well = rgb(palette.well);
-    let chip_hover = glass.map_or(bg_well, |_| bg_well.alpha(0.6));
     let bg_hover = rgb(palette.hover);
     let border = rgb(palette.border);
     let fg = rgb(palette.foreground);
@@ -447,75 +527,18 @@ fn render_quick_pick_row(
     let (_, r_thumb) = card_radii(palette);
 
     let art = sized_cover_url(&track.thumbnail_url, 40.0, scale);
-    let liked = track.is_liked;
     let title = track.title.clone();
     let detail = song_line(&[&track.artist, &format_duration(track.duration_ms)]);
-    let hide = recommendations::hide_button(("home-qp-hide", idx), &track, hide_label, 12.0, cx);
     let track = Rc::new(track);
 
-    let queue_chip = |id: &'static str, action: QueueAction| {
-        let track = track.clone();
-        song_action(
-            (id, idx),
-            action.glyph(),
-            action.label(locale),
-            24.0,
-            cx,
-            move |app, cx| queue_track(app, (*track).clone(), action, cx),
-        )
-        .text_color(fg_muted)
-        .hover(move |s| s.bg(chip_hover).text_color(fg))
-    };
-    let like_chip = {
-        let track = track.clone();
-        song_action(
-            ("home-qp-like", idx),
-            IconName::Heart,
-            like_label(locale, liked),
-            24.0,
-            cx,
-            move |app, cx| toggle_like(app, (*track).clone(), cx),
-        )
-        .text_color(if liked { accent } else { fg_muted })
-        .hover(move |s| s.bg(chip_hover).text_color(accent))
-    };
-    let actions = div()
-        .flex()
-        .items_center()
-        .child(queue_chip("home-qp-next", QueueAction::PlayNext))
-        .child(queue_chip("home-qp-queue", QueueAction::AddToEnd))
-        .child(like_chip)
-        .when_some(hide, |chips, hide| {
-            chips.child(
-                hide.size(px(24.0))
-                    .rounded(px(5.0))
-                    .text_color(fg_muted)
-                    .hover(move |s| s.bg(chip_hover).text_color(fg)),
-            )
-        });
+    let actions = song_actions("home-qp", idx, &track, style, cx);
     let actions = if portrait {
         actions.absolute().right(px(8.0)).bottom(px(4.0)).gap_2()
     } else {
-        // Over the row instead of beside the text, so the title keeps the whole row until
-        // the pointer asks for the actions.
-        div()
-            .absolute()
+        over_the_text(actions, "home-qp-row", style)
             .top_0()
             .bottom_0()
             .right(px(6.0))
-            .flex()
-            .items_center()
-            .opacity(0.0)
-            .group_hover("home-qp-row", |s| s.opacity(1.0))
-            .child(actions.gap_0p5().p(px(2.0)).rounded(px(7.0)).map(|bar| {
-                match glass {
-                    Some(mode) => bar
-                        .border_1()
-                        .border_color(glass::edge(mode))
-                        .bg(glass::surface(palette, mode, Surface::Overlay)),
-                    None => bar.bg(bg_hover),
-                }
-            }))
     };
 
     let t_play = track.clone();

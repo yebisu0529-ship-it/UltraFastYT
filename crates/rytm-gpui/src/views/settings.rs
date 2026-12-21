@@ -546,14 +546,6 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
                     cx,
                     |config, value| config.ui_density = value.into(),
                 ))
-                .child(toggle(
-                    "tray-hibernate",
-                    app.store.t("Hibernate in tray", "トレイ格納時に休止"),
-                    app.store.config.tray_hibernate_webview,
-                    app,
-                    cx,
-                    |config| config.tray_hibernate_webview = !config.tray_hibernate_webview,
-                ))
                 .child(waveform_fx_control(app, cx)),
             cx,
         ))
@@ -699,14 +691,17 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                                 .gap_1()
                                 .child(
                                     app.store
-                                        .t("Sync video with native audio", "ネイティブ音声と映像を同期"),
+                                        .t("Keep video and sound in sync", "映像と音をそろえる"),
                                 )
-                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
-                                    app.store.t(
-                                        "Always enabled in the native GPUI shell; browser muxed mode applies only to --web / --legacy-webview.",
-                                        "ネイティブ GPUI シェルでは常に有効です（ブラウザ多重化は --web / --legacy-webview 専用）。",
-                                    ),
-                                )),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(app.store.t(
+                                            "Always on in this app.",
+                                            "このアプリではいつもオンです。",
+                                        )),
+                                ),
                         )
                         .child(
                             div()
@@ -788,7 +783,7 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                     "labs-talk-translate",
                     app.store.t(
                         "Talk-style Live Translate (Local PLaMo)",
-                        "Talk風Live翻訳 (ローカル PLaMo)",
+                        "トーク風のライブ翻訳（この PC の PLaMo を使用）",
                     ),
                     config.talk_translate.enabled,
                     app,
@@ -797,8 +792,7 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                 ))
                 .child(toggle(
                     "labs-talk-easy-ja",
-                    app.store
-                        .t("Easy Japanese rewrite", "やさしい日本語で翻訳"),
+                    app.store.t("Easy Japanese rewrite", "やさしい日本語で翻訳"),
                     config.talk_translate.easy_japanese,
                     app,
                     cx,
@@ -808,7 +802,7 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                 ))
                 .child(choices(
                     "labs-talk-theme",
-                    app.store.t("Talk theme", "Talkテーマ"),
+                    app.store.t("Talk theme", "トークの配色"),
                     &config.talk_translate.theme,
                     &[
                         ("light", app.store.t("Light", "ライト")),
@@ -821,7 +815,7 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                     "labs-chord-chart",
                     app.store.t(
                         "Chord Chart (Local SheetSage2)",
-                        "コード譜自動採譜 (ローカル SheetSage2)",
+                        "コード譜を自動で作る（SheetSage2 を使用）",
                     ),
                     config.sheetsage.enabled,
                     app,
