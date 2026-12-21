@@ -289,11 +289,11 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
         }
     }
 
-    // Single-instance guard: acquire atomic OS lock per data_dir first. When
-    // another process holds the lock, retry forwarding `Show` up to 5 seconds
-    // while waiting for the primary's IPC listener to initialize (or reclaim if
-    // the exiting primary just released its lock). `--web` servers may run
-    // alongside an existing desktop instance.
+    let initial_axis = args.resolve_initial_axis(default_axis);
+    let cinema_launch = args.cinema_launch_command(initial_axis);
+    let launch_request = cinema_launch.as_ref().unwrap_or(&InstanceCommand::Show);
+
+    // A primary still starting up can hold the lock before its IPC listener is ready.
     let mut _instance_guard: Option<InstanceGuard> = None;
     if !args.web {
         let mut lock_contended = false;
@@ -312,10 +312,9 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
         if guard.is_none() && lock_contended {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                match runtime.block_on(forward_command(&data_dir, &InstanceCommand::Show)) {
-                    Ok(reply) if reply.ok => {
-                        tracing::info!("forwarded show to existing instance");
-                        return Ok(());
+                match runtime.block_on(forward_command(&data_dir, launch_request)) {
+                    Ok(reply) if reply.ok || cinema_launch.is_some() => {
+                        return reply.ok.then_some(()).ok_or(reply.message);
                     }
                     _ => {}
                 }
@@ -335,10 +334,9 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
                 );
             }
         } else if guard.is_none() {
-            match runtime.block_on(forward_command(&data_dir, &InstanceCommand::Show)) {
-                Ok(reply) if reply.ok => {
-                    tracing::info!("forwarded show to existing instance");
-                    return Ok(());
+            match runtime.block_on(forward_command(&data_dir, launch_request)) {
+                Ok(reply) if reply.ok || cinema_launch.is_some() => {
+                    return reply.ok.then_some(()).ok_or(reply.message);
                 }
                 _ => {}
             }
@@ -367,7 +365,6 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
         }
     }
 
-    let initial_axis = args.resolve_initial_axis(default_axis);
     let config_manager = resolve_config_manager(args.portable, &data_dir);
     let backend = LiveBackend::new_with_portable(
         config_manager,
@@ -426,6 +423,7 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
                     ticker_handle,
                     config,
                     args.portable,
+                    cinema_launch,
                 )
             }
         }

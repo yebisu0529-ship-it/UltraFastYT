@@ -1,10 +1,8 @@
 //! Backend abstraction for `rytm-server`.
 //!
 //! [`RytmBackend`] is a single async trait covering every operation of the API contract in
-//! `docs/API_CONTRACT.md`. The HTTP layer in this crate speaks only to this trait, which is
-//! what lets `rytm-server` compile and test 100% independently during Wave 1 (with
-//! [`crate::MockBackend`]) while Wave 2 implements the trait over `rytm_innertube`,
-//! `rytm_audio`, `rytm_db` and `rytm_services`.
+//! `docs/API_CONTRACT.md`. The HTTP layer depends on this trait, so its tests can run
+//! with an in-memory backend.
 //!
 //! All methods take owned parameters and return boxed futures (no `async-trait` dependency),
 //! so implementors only ever need `Send + Sync + 'static` state.

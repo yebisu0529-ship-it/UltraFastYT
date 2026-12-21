@@ -49,7 +49,7 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
 - `GET /api/music/cloud/history` -> `{ "tracks": Vec<Track> }`
 
 ## Health, Settings & Audio Output
-- `GET /api/health` -> `{ "ok": true, "version": "0.1.0", "ram_mb": f32, "rustyoutube_compiled": true, "youtube_axis_enabled": true, "axis": "music", "audio_engine": "rust-cpal-symphonia", "can_switch_audio_engine": false }`
+- `GET /api/health` -> `{ "ok": true, "version": "0.1.0-alpha.1", "ram_mb": f32, "rustyoutube_compiled": true, "youtube_axis_enabled": true, "axis": "music", "audio_engine": "rust-cpal-symphonia", "can_switch_audio_engine": false }`. The version comes from the running build.
   - Only the legacy WebView shell can change playback engine at runtime. Browser-only and GPUI sessions keep their active engine when saving unrelated preferences.
 - `POST /api/system/logs/open` -> `{ "ok": true }`. Shows the folder with the log files (`logs/ultrafastyt.log` and up to four older ones, 2 MB each) in the file manager. Tokens, cookies, and the login and query of web addresses are removed before a line is written.
 - `GET /api/settings` -> `<AppConfig>`
@@ -82,8 +82,8 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
     - `ui_density: String` (`#[serde(default = "default_ui_density")]`, `"compact" | "standard" | "comfortable"`, default `"standard"`)
     - `custom_theme: CustomThemeConfig` (`#[serde(default)]`)
       - `enabled: bool` (default `false`)
-      - `wallpaper_source: Option<String>` (default `null`; `"local"`, `"memory"`, local file path, `https://...` URL, or `data:...` URI)
-      - `wallpaper_alpha: f32` (default `0.35`, `0.0..=1.0`)
+      - `wallpaper_source: Option<String>` (default `null`; `"local"` for a saved upload or an HTTP(S) image URL). The wallpaper upload endpoint refuses direct local file paths.
+      - `wallpaper_alpha: f32` (default `0.48`, `0.0..=1.0`)
       - `wallpaper_blur_px: f32` (default `0.0`)
       - `wallpaper_fit: String` (default `"cover"`)
       - `surface_alpha: f32` (default `0.84`)
@@ -274,6 +274,7 @@ Endpoints:
 - `POST /api/ai/test` -> runs a non-billing live connection probe for the currently configured AI provider (refreshing expired OAuth tokens when a `refresh_token` is present, and strictly redacting any stored API key or OAuth secret from error messages) -> `{ "ok": bool, "provider": String, "model": String, "latency_ms": u64, "status_code": Option<u16>, "models": Vec<String>, "message": String }`
 - `GET /api/ai/ollama/models?base_url=...` (optional `base_url`; enforces strict loopback SSRF guard allowing only `http`/`https` with host `127.0.0.1`, `localhost`, or `[::1]` and returns `400 Bad Request` otherwise) -> probes `{origin}/api/tags` with a 2.5s timeout (`no_proxy`) -> `{ "ok": true, "reachable": bool, "base_url": String, "models": Vec<String>, "message": String }`
 - `POST /api/ui/command` (body UI action JSON `{ "type": "snapshot" | "click" | "type" | "select" | "scroll" | "navigate" | "wait", ... }` or `{ "action": { ... } }`; `snapshot` supports `maxElements` in `1..=500`, `click`/`type`/`select` accept `ref` (`data-ai-ref`) or `selector` / `matchText`, `scroll` accepts `deltaY` / `target` / `to`, `navigate` accepts `view` / `axis`, `wait` accepts `ms` in `0..=5000`) -> emits `WsEvent::UiCommand { request_id, action }` -> `{ "ok": bool, "request_id": String, "dispatched"?: bool, "action"?: Value, "result"?: Value, "error"?: Option<String>, "snapshot"?: Value }`
+  - `type`, `select`, and `scroll` require a connected Web renderer (`--web` or `--legacy-webview`).
 - `POST /api/ui/command-result` (body `{ "request_id": Option<String>, "ok": bool, "result": Option<Value>, "error"?: Option<String>, "snapshot"?: Value }`) -> `{ "ok": true }`
 
 ## Model Context Protocol (MCP)

@@ -74,10 +74,7 @@ pub struct CliArgs {
     #[arg(long, global = true)]
     pub json: bool,
 
-    /// Optional track title, artist, or YouTube URL to play on launch.
-    ///
-    /// Accepted for the documented `ryt [QUERY_OR_URL]` launch form; `run_app`
-    /// consumes this field in a follow-up wave, until then it is parsed only.
+    /// YouTube search phrase or video URL to play when launching Cinema.
     #[arg(value_name = "QUERY_OR_URL")]
     pub target: Option<String>,
 
@@ -399,6 +396,16 @@ impl CliArgs {
         }
 
         requested
+    }
+
+    pub(crate) fn cinema_launch_command(&self, initial_axis: AppAxis) -> Option<InstanceCommand> {
+        if initial_axis != AppAxis::YouTube || self.web || self.legacy_webview {
+            return None;
+        }
+        let query = self.target.as_deref()?.trim();
+        (!query.is_empty()).then(|| InstanceCommand::Yt {
+            query: Some(query.to_owned()),
+        })
     }
 }
 
@@ -1700,6 +1707,21 @@ mod tests {
         let bare = CliArgs::try_parse_from(["ryt"]).expect("bare ryt");
         assert!(bare.target.is_none());
         assert!(bare.command.is_none());
+    }
+
+    #[cfg(feature = "rustyoutube")]
+    #[test]
+    fn cinema_launch_forwards_the_query_or_timestamped_url() {
+        for target in ["artist title", "https://youtu.be/dQw4w9WgXcQ?t=32"] {
+            let args = CliArgs::try_parse_from(["ryt", "--youtube", target]).unwrap();
+            let axis = args.resolve_initial_axis(AppAxis::Music);
+            assert!(matches!(
+                args.cinema_launch_command(axis),
+                Some(InstanceCommand::Yt { query: Some(query) }) if query == target
+            ));
+        }
+        let bare = CliArgs::try_parse_from(["ryt", "--youtube"]).unwrap();
+        assert!(bare.cinema_launch_command(AppAxis::YouTube).is_none());
     }
 
     #[test]

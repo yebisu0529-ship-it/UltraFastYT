@@ -421,6 +421,7 @@ pub fn run_native_desktop(
     ticker_handle: JoinHandle<()>,
     config: DesktopConfig,
     portable: bool,
+    cinema_launch: Option<InstanceCommand>,
 ) -> Result<(), String> {
     use rytm_gpui::{GpuiDesktopConfig, GpuiSignal, WindowAction};
     use tokio::sync::mpsc;
@@ -494,7 +495,7 @@ pub fn run_native_desktop(
     let drop_runtime = rt_handle.clone();
     let result = rytm_gpui::run_gpui_desktop(
         GpuiDesktopConfig {
-            runtime: rt_handle,
+            runtime: rt_handle.clone(),
             server_state: server_state.clone(),
             data_dir: config.data_dir.clone(),
             local_base_url: local_base_url.clone(),
@@ -529,6 +530,8 @@ pub fn run_native_desktop(
             let data_dir = config.data_dir.clone();
             let print_url = config.print_url;
             let info = info.clone();
+            let startup_backend = backend.clone();
+            let startup_state = server_state.clone();
             move || {
                 if let Err(error) = write_instance_info(&data_dir, &info) {
                     tracing::warn!(%error, "failed to write instance.json");
@@ -536,6 +539,18 @@ pub fn run_native_desktop(
                 if print_url {
                     println!("{local_base_url}/?token={token}");
                     let _ = std::io::stdout().flush();
+                }
+                if let Some(command) = cinema_launch {
+                    rt_handle.spawn(async move {
+                        let reply =
+                            dispatch_instance_command(&startup_backend, &None, command).await;
+                        if !reply.ok {
+                            startup_state.ws.send(WsEvent::Toast {
+                                level: "error".to_string(),
+                                message: reply.message,
+                            });
+                        }
+                    });
                 }
             }
         },

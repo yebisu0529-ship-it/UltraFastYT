@@ -17,7 +17,7 @@ use rytm_core::copilot::{
 use rytm_core::i18n::Locale;
 use rytm_core::{
     AppAxis, AppConfig, ApprovePlaylistProposalRequest, PlaybackSnapshot, ProposePlaylistRequest,
-    QueueState, TalkTranslateRequest, UpdateStatus, WsEvent,
+    QueueState, TalkTranslateRequest, UpdateStatus,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -2010,18 +2010,6 @@ fn serve_asset(state: &ServerState, path: &str) -> Response {
         }
         None => (StatusCode::NOT_FOUND, "asset not found").into_response(),
     }
-}
-
-// ---------------------------------------------------------------------------------------
-// Broadcast helper used by integrators (kept here so route semantics live in one place)
-// ---------------------------------------------------------------------------------------
-
-/// Push a toast event through the server's WebSocket hub (mirrors `WsEvent::Toast`).
-pub fn broadcast_toast(state: &ServerState, level: &str, message: &str) {
-    state.ws.send(WsEvent::Toast {
-        level: level.to_string(),
-        message: message.to_string(),
-    });
 }
 
 // ---------------------------------------------------------------------------------------

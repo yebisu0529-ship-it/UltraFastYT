@@ -7,13 +7,13 @@ license.workspace = true
 [features]
 default = ["rustyoutube"]
 rustyoutube = ["rytm-core/rustyoutube"]
+test-support = ["dep:chrono", "dep:uuid"]
 
 [dependencies]
 rytm-core.workspace = true
-chrono.workspace = true
+chrono = { workspace = true, optional = true }
 tokio.workspace = true
 axum.workspace = true
-tower.workspace = true
 tower-http.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -24,8 +24,13 @@ parking_lot.workspace = true
 futures-util.workspace = true
 bytes.workspace = true
 mime_guess.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, optional = true }
 urlencoding.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+tower.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

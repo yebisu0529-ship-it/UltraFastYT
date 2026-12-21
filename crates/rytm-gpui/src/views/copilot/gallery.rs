@@ -892,6 +892,33 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn picks_feature_one_track_match_and_leave_dock_actions_in_playback() {
+        let picks = items(None, Locale::Ja, true, "");
+        assert_eq!(
+            picks
+                .iter()
+                .filter(|item| super::super::TRACK_MATCHES
+                    .iter()
+                    .any(|(id, _, _)| *id == item.id))
+                .count(),
+            1
+        );
+        let playback = items(Some(Group::Playback), Locale::Ja, true, "");
+        for id in [
+            "loop_off",
+            "rate_normal",
+            "rate_fast",
+            "sleep_off",
+            "sleep_end",
+            "sleep_15",
+        ] {
+            assert!(!picks.iter().any(|item| item.id == id));
+            assert!(playback.iter().any(|item| item.id == id));
+        }
+    }
+
     #[test]
     fn playback_cards_use_the_catalog_and_resolve_only_once_by_offer_id() {
         let message = |id: &str, action: &str| AiUiMessage {

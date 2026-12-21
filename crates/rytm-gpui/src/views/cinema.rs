@@ -4757,7 +4757,7 @@ fn context_rows(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> Vec<gpui::Any
     for (index, action) in CONTEXT_ACTIONS.into_iter().enumerate() {
         let label = match action {
             Loop => s.t("Loop", "ループ再生"),
-            Mini => s.t("Miniplayer", "ミニプレーヤー"),
+            Mini => s.tr(Text::MiniPlayer),
             Link => s.t("Copy video URL", "動画の URL をコピー"),
             TimedLink => s.t(
                 "Copy video URL at current time",
@@ -5109,7 +5109,7 @@ fn controls(
                 size,
                 "yt-mini",
                 IconName::Minimize2,
-                store.t("Miniplayer", "ミニプレーヤー"),
+                store.tr(Text::MiniPlayer),
                 Some("I"),
                 None,
             )

@@ -852,7 +852,7 @@ test("Japanese labels cover the new controls", async () => {
   const page = openPage({ locale: "ja" });
   const video = await page.watch();
   assert.equal(page.$("ytAutoplayBtn").title, "自動再生はオンです");
-  assert.equal(page.$("ytMiniplayerBtn").title, "ミニプレーヤー (I)");
+  assert.equal(page.$("ytMiniplayerBtn").title, "ミニプレイヤー (I)");
   page.click(video);
   assert.equal(text(page, "ytBezelLabel"), "一時停止");
   page.$("ytSettingsBtn").click();

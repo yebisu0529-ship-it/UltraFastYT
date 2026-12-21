@@ -631,7 +631,7 @@
       }
       if (this.haloFailed) return null;
       const fx = this.readFxMode(wave);
-      if (wave?.playing === false || fx === "off" || this.isReducedMotion()) {
+      if (fx === "off" || this.isReducedMotion()) {
         this.resetCoverHalo();
         return null;
       }
@@ -641,13 +641,18 @@
         return null;
       }
 
-      if (!this.coverHalo) this.coverHalo = new api.CoverHalo();
+      const paused = wave?.playing === false;
+      if (paused) this.haloIgnoreThrough = this.lastSpectrumAt;
+      if (!this.coverHalo) {
+        if (paused) return null;
+        this.coverHalo = new api.CoverHalo();
+      }
       const halo = this.coverHalo;
       const dt = this.haloLastAt ? (now - this.haloLastAt) / 1000 : 0;
       this.haloLastAt = now;
 
       const feel = this.haloFeel;
-      const fft = this.lastSpectrumAt > this.haloIgnoreThrough
+      const fft = !paused && this.lastSpectrumAt > this.haloIgnoreThrough
         && now - this.lastSpectrumAt < api.TUNING.idleAfterMs;
       const mapped = wave?.playing && wave.map;
       const scale = fx === "subtle" ? 0.45 : 1;

@@ -4284,8 +4284,8 @@
 
     const localCards = localLists.map((pl) => {
       const thumb = pl.cover_url || pl.tracks?.[0]?.thumbnail_url || RYTM.svgArt("#4b32b8", "#e59a50", "PL");
-      const trackCount = (pl.tracks || []).length;
-      const subText = `${trackCount} tracks${pl.description ? ` · ${pl.description}` : ""}`;
+      const count = (pl.tracks || []).length;
+      const subText = `${trackCount(count)}${pl.description ? ` · ${pl.description}` : ""}`;
       const playLabel = `${t("play_now")}: ${pl.name}`;
       return `
         <div class="playlist-home-card" data-home-pl-open="${escapeAttr(pl.id)}" data-home-pl-kind="local" style="cursor:default">

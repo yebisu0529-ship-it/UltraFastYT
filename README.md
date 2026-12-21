@@ -39,6 +39,7 @@ Pick a task in AI Copilot. Run 44 actions on-device, including EQ suggestions ba
 - **Playback options** · Sleep Timer with smooth fade-out, drag-and-drop for local audio files, and repeat cycling (`off -> all -> one`).
 - **Track transitions** · Gapless playback and equal-power crossfade.
 - **Resume music** · The app saves the queue, track, playback position, volume, and mute setting on this device. After restart, press **Resume** on Home or `Space` to pick up where you left off. Playback stays stopped until you choose to resume.
+- **Continuous playback** · When your queue runs out, similar songs follow. The queue marks where the added songs begin. Turn off Autoplay in the queue to stop when your picks end.
 - **Fine volume control** · Hover over the volume slider in the music dock or video player to see the percentage. Each mouse wheel notch changes the volume by 1%. Scrolling keeps a muted player silent.
 - **Find in queue** · Press `Ctrl+F` to filter by title, artist, or album. Track numbers and playback order stay the same. Use `↑` and `↓` to choose a match, `Enter` to play it, or `Esc` to clear the filter.
 - **Share a moment** · Paste a YouTube or YouTube Music link into `Ctrl+K`, choose music or video, and press `Enter`. A link ending in `?t=1m23s` starts at 1 minute 23 seconds. The YouTube search field also accepts timestamped links. Press `Ctrl+Shift+C` to copy a link to the current moment in a streamed track or video.
@@ -82,7 +83,9 @@ In a small native window, open Lyrics Stage with `L` to put lyrics first. Select
 - **Discovery Lab** · `Unheard Radar`, `New Artists Only`, `Taste Bridge`, 8 mood pills, and one-click **Dive Into Unknown**.
 - **Popular Mixes** · Unheard percentage badges and a 60s TTL feed cache.
 - **Explore & Global Charts** · `Top Tracks`, trending music videos, and genres.
-- **Home and library** · Quick Picks, Featured Playlists, and local/cloud playlists.
+- **Home and library** · Home uses what you’ve listened to on this device to suggest songs to revisit and music by similar artists. Switch between Local and YT Music in the library.
+- **Artists and albums** · Find both in Music search or open a name from a song. Artist pages list popular songs and releases. Album pages let you play, shuffle, queue, or save the album to a playlist.
+- **Track menu** · Right-click a song or choose `…` to play it next, add it to the queue or a playlist, start radio, like it, open its artist or album, or copy its link.
 - **Official YouTube Music sign-in** · Isolated `--auth-window` sign-in subprocess from `accounts.google.com` to `music.youtube.com`, with Google `AccountChooser` for switching accounts.
 - **Session and library** · Windows DPAPI stores `session.dpapi` (protected by a cross-process lock). `SAPISIDHASH` authenticates Cloud Library access (**Liked**, **Playlists**, **History**) and two-way like sync.
 - **Premium filtering** · `is_premium` determines account tier. Signed-out and non-Premium sessions automatically filter Premium-only and unplayable items.
@@ -95,7 +98,7 @@ In a small native window, open Lyrics Stage with `L` to put lyrics first. Select
 - **20 themes** · Choose a base palette such as `studio-noir` (default), `kyoto-washi` or `aurora-glass`.
 - **Glass mode** · Choose Clear Glass or Dark Glass from the theme menu or Settings. Off restores your base palette. The app draws the light effects locally and respects reduced motion.
 - **Appearance** · `ui_density` supports `compact`, `standard`, and `comfortable`. Legacy theme IDs migrate automatically. `album_art_adaptive_tint` is opt-in.
-- **Custom & Wallpaper** · `CustomThemeConfig` supports translucent wallpapers via URL/path or upload (up to 15 MiB at `/api/theme/wallpaper`).
+- **Custom & Wallpaper** · Choose a local image or enter an image URL for your wallpaper.
 - **Wallpaper controls** · Blur, panel opacity, hex color overrides, custom CSS, and JSON import/export.
 - **Offline cache** · SQLite WAL and LRU caching for streams and artwork.
 - **Command Palette** · Open with `Ctrl+K` or `/` to play from a URL timestamp or manage the queue, repeat, account, and themes.
@@ -103,7 +106,9 @@ In a small native window, open Lyrics Stage with `L` to put lyrics first. Select
 - **Console attach** · `--help`, `--version`, `--web`, `--print-url`, and commands such as `play`, `pause`, `next`, `prev`, `status`, `search`, and `yt` attach to the parent console. Shims are `rytm.cmd` and `ryt.cmd`.
 - **Single instance** · Relaunching focuses the existing window. Separate `--web` servers can run alongside it.
 - **Desktop controls** · SMTC media controls, system tray, global hotkeys, Discord RPC, and a 360x112 Mini-Player.
-- **Tray hibernation & footprint** · The 58.3 MiB single native binary settles at **127.4 MB** RAM on Music Home with **0** WebView2 child processes (vs. **454.8 MB** across host + 6 child processes under `--legacy-webview`), and tray hibernation releases heavy UI surfaces while native audio continues.
+- **Tray hibernation** · When the app rests in the tray, it can release UI caches while audio keeps playing.
+- **First launch** · The native app opens without a setup dialog. A card on Home explains the sound settings and asks before enabling exclusive output.
+- **Logs** · The app keeps recent logs in `logs/ultrafastyt.log` and its rotated copies. Open the log folder from **Settings → Updates & help**.
 
 ### AI Copilot (`Ctrl+J`) and MCP
 
@@ -304,7 +309,7 @@ The first command builds both axes. The second builds Music only.
 | `rytm ai --samples --lang en` | Browse the English catalog, even when the player is closed |
 | `rytm ai --sample focus_25` | Draft a mix up to 25 minutes long |
 | `rytm ai <PROMPT>...` | Run a natural-language task via the built-in AI assistant |
-| `ryt [QUERY_OR_URL]` | Launch the YouTube cinema directly |
+| `ryt [QUERY_OR_URL]` | Open YouTube Cinema. Supply a video URL or a search phrase in quotes to play a result. |
 
 <details>
 <summary>Extended CLI and automation</summary>
@@ -326,9 +331,9 @@ The first command builds both axes. The second builds Music only.
 | `rytm axis <music\|youtube>` | Switch the active application axis |
 | `rytm ui snapshot [--max-elements <N>]` | Capture an interactive DOM snapshot with numeric `data-ai-ref` IDs |
 | `rytm ui click [--ref <N>] [--selector <CSS>]` | Click a visible UI element by `ref` or CSS selector |
-| `rytm ui type [--ref <N>] [--selector <CSS>] <TEXT> [--submit]` | Type text into an input element (optionally submitting) |
-| `rytm ui select [--ref <N>] [--selector <CSS>] <VALUE>` | Choose an option in a `<select>` element |
-| `rytm ui scroll [--delta-y <PX>] [--selector <CSS>]` | Scroll the active view or target container vertically |
+| `rytm ui type [--ref <N>] [--selector <CSS>] <TEXT> [--submit]` | Type text and optionally submit it (Web renderer) |
+| `rytm ui select [--ref <N>] [--selector <CSS>] <VALUE>` | Choose an option in a `<select>` element (Web renderer) |
+| `rytm ui scroll [--delta-y <PX>] [--selector <CSS>]` | Scroll the active view or specified container (Web renderer) |
 | `rytm ui navigate [--view <VIEW>] [--axis <music\|youtube>]` | Navigate to a UI view and/or switch the active axis |
 
 </details>
@@ -343,6 +348,7 @@ In the native macOS app, use `Cmd` in place of `Ctrl` for search, Copilot, the q
 | `Ctrl+K` or `/` | Command Palette |
 | `Ctrl+F` | Find in queue |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous search filter (native) |
+| `Alt+←` / `Alt+→`, mouse Back / Forward buttons | Previous / next page (native). `Cmd+[` / `Cmd+]` also work on macOS. |
 | `Shift+P` / `Shift+N` | Previous / next track (Music) |
 | `Ctrl+Shift+G` | Cycle glass mode (Standard → Clear Glass → Dark Glass) |
 | `Ctrl+Shift+C` | Copy link at current playback time |
