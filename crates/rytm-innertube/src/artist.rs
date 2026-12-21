@@ -172,6 +172,11 @@ impl MusicClient {
             // Signed-out and free accounts cannot play Premium-only / greyed-out songs.
             let locked = locked_video_ids(&root);
             page.top_tracks.retain(|t| !locked.contains(&t.id));
+            for shelf in &mut page.shelves {
+                shelf.items.retain(
+                    |card| !matches!(card, CatalogCard::Track(t) if locked.contains(&t.id)),
+                );
+            }
         }
         Ok(page)
     }

@@ -1548,12 +1548,7 @@ pub fn parse_playlist_response(root: &Value, playlist_id: &str) -> RemotePlaylis
     out.title = header.get("title").map(runs_text).unwrap_or_default();
     out.author = playlist_owner(header);
     out.description = playlist_description(root, header).filter(|s| !s.is_empty());
-    out.cover_url = header
-        .get("thumbnail")
-        .and_then(best_thumbnail_url)
-        .or_else(|| {
-            walk(header, &["thumbnail", "musicThumbnailRenderer"]).and_then(best_thumbnail_url)
-        });
+    out.cover_url = best_thumbnail_url(header);
     out
 }
 

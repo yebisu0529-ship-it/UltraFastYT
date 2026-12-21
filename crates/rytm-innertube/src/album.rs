@@ -82,15 +82,7 @@ pub fn parse_album_page(root: &Value, id: &str) -> Option<ParsedAlbum> {
             .pointer("/description/musicDescriptionShelfRenderer/description")
             .map(runs_text)
             .filter(|d| !d.is_empty()),
-        thumbnail_url: header
-            .get("thumbnail")
-            .and_then(best_thumbnail_url)
-            .or_else(|| {
-                header
-                    .pointer("/thumbnail/musicThumbnailRenderer")
-                    .and_then(best_thumbnail_url)
-            })
-            .unwrap_or_default(),
+        thumbnail_url: best_thumbnail_url(header).unwrap_or_default(),
         playlist_id: album_playlist_id(root, header),
         tracks: Vec::new(),
     };
@@ -330,6 +322,7 @@ mod tests {
         assert_eq!(album.year.as_deref(), Some("2017年"));
         assert_eq!(album.release_kind.as_deref(), Some("アルバム"));
         assert!(album.description.is_some());
+        assert!(!album.thumbnail_url.is_empty());
         assert_eq!(
             album.playlist_id.as_deref(),
             Some("OLAK5uy_lsxmNNuF91TkS_BbZgZRhbRB4Zz-Yoaiw")
