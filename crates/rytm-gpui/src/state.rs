@@ -64,6 +64,42 @@ pub enum LibraryTab {
     Cache,
 }
 
+/// Where a library page reads from. A choice made on one page holds for the others until the
+/// app closes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LibrarySource {
+    #[default]
+    Device,
+    YouTubeMusic,
+}
+
+impl LibraryTab {
+    /// `None` for the pages that exist on this device only.
+    pub fn source(self) -> Option<LibrarySource> {
+        match self {
+            Self::Liked | Self::Playlists | Self::History => Some(LibrarySource::Device),
+            Self::CloudLiked | Self::CloudPlaylists | Self::CloudHistory => {
+                Some(LibrarySource::YouTubeMusic)
+            }
+            Self::Stats | Self::Cache => None,
+        }
+    }
+
+    /// The same page, read from `source`.
+    pub fn from_source(self, source: LibrarySource) -> Self {
+        let on_device = source == LibrarySource::Device;
+        match self {
+            Self::Liked | Self::CloudLiked if on_device => Self::Liked,
+            Self::Liked | Self::CloudLiked => Self::CloudLiked,
+            Self::Playlists | Self::CloudPlaylists if on_device => Self::Playlists,
+            Self::Playlists | Self::CloudPlaylists => Self::CloudPlaylists,
+            Self::History | Self::CloudHistory if on_device => Self::History,
+            Self::History | Self::CloudHistory => Self::CloudHistory,
+            Self::Stats | Self::Cache => self,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     #[default]
@@ -746,6 +782,7 @@ pub struct AppStore {
     pub spectrum_peaks: [f32; 64],
     pub spectrum_smooth: [f32; 64],
     pub library_tab: LibraryTab,
+    pub library_source: LibrarySource,
     pub settings_tab: SettingsTab,
     pub copilot_tab: CopilotTab,
     pub theme_popover_open: bool,
@@ -928,6 +965,7 @@ impl AppStore {
             spectrum_peaks: [0.0; 64],
             spectrum_smooth: [0.0; 64],
             library_tab: LibraryTab::Liked,
+            library_source: LibrarySource::Device,
             settings_tab: SettingsTab::General,
             copilot_tab: CopilotTab::Samples,
             theme_popover_open: false,
@@ -1090,6 +1128,13 @@ impl AppStore {
             || self.cinema_search_status == YtSearchStatus::Loading
             || self.lyrics_loading_for.is_some()
             || self.ai_busy
+    }
+
+    /// Shows a library page. The other pages then open with the same source.
+    pub(crate) fn show_library_tab(&mut self, tab: LibraryTab) {
+        self.library_source = tab.source().unwrap_or(self.library_source);
+        self.library_tab = tab;
+        self.music_view = MusicView::Library;
     }
 
     pub fn close_popovers(&mut self) {

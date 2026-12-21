@@ -27,7 +27,7 @@ use crate::{
     http_client::track_cover_url,
     i18n::Text,
     icons::{IconName, icon},
-    state::{AppStore, IndexedWaveform, LibraryTab, MusicView, WaveformFrameSample},
+    state::{AppStore, IndexedWaveform, LibrarySource, LibraryTab, MusicView, WaveformFrameSample},
     theme::{RytmThemePalette, mix_accent, theme},
 };
 
@@ -1747,6 +1747,57 @@ fn cloud(app: &UltraFastApp, ui: &Entity<LibraryUi>, window: &Window, cx: &mut A
     }
 }
 
+/// Chooses where the library is read from. Both sides are tab stops, so it works by keyboard.
+fn source_switch(
+    app: &UltraFastApp,
+    tab: LibraryTab,
+    source: LibrarySource,
+    cx: &AppCx<'_>,
+) -> Div {
+    let palette = app.active_palette();
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_0p5()
+        .p_0p5()
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(rgb(palette.well).alpha(0.78))
+        .children(
+            [
+                (
+                    LibrarySource::Device,
+                    app.store.t("Local", "端末"),
+                    app.store
+                        .t("Library on this device", "この端末のライブラリ"),
+                ),
+                (
+                    LibrarySource::YouTubeMusic,
+                    "YT Music",
+                    app.store
+                        .t("Your YouTube Music library", "YouTube Music のライブラリ"),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (side, label, hint))| {
+                let selected = side == source;
+                action(("library-source", index), label)
+                    .selected(selected)
+                    .toggled(selected)
+                    .when(selected, |side| side.text_color(rgb(palette.accent)))
+                    .tooltip(hint)
+                    .accessibility_label(hint)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.store.confirm_delete_playlist_id = None;
+                        app.dispatch(ControlAction::LibraryTab(tab.from_source(side)), window, cx);
+                    }))
+            }),
+        )
+}
+
 #[derive(Default)]
 struct CacheClear {
     confirm: bool,
@@ -1927,21 +1978,12 @@ pub fn render(
     });
     refresh(app, &ui, cx);
     let tab = app.store.library_tab;
-    let (title, sources) = match tab {
-        LibraryTab::Liked | LibraryTab::CloudLiked => (
-            app.store.tr(Text::Liked),
-            Some([LibraryTab::Liked, LibraryTab::CloudLiked]),
-        ),
-        LibraryTab::Playlists | LibraryTab::CloudPlaylists => (
-            app.store.tr(Text::Playlists),
-            Some([LibraryTab::Playlists, LibraryTab::CloudPlaylists]),
-        ),
-        LibraryTab::History | LibraryTab::CloudHistory => (
-            app.store.tr(Text::History),
-            Some([LibraryTab::History, LibraryTab::CloudHistory]),
-        ),
-        LibraryTab::Stats => (app.store.t("Stats", "再生統計"), None),
-        LibraryTab::Cache => (app.store.t("Audio cache", "音声キャッシュ"), None),
+    let title = match tab {
+        LibraryTab::Liked | LibraryTab::CloudLiked => app.store.tr(Text::Liked),
+        LibraryTab::Playlists | LibraryTab::CloudPlaylists => app.store.tr(Text::Playlists),
+        LibraryTab::History | LibraryTab::CloudHistory => app.store.tr(Text::History),
+        LibraryTab::Stats => app.store.t("Stats", "再生統計"),
+        LibraryTab::Cache => app.store.t("Audio cache", "音声キャッシュ"),
     };
     let refresh_label = app.store.t("Refresh", "更新");
     let border = cx.theme().border;
@@ -2036,29 +2078,8 @@ pub fn render(
                         .text_color(rgb(palette.foreground))
                         .child(title),
                 )
-                .when_some(sources, |row, sources| {
-                    row.child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .rounded_md()
-                            .p_0p5()
-                            .bg(rgb(palette.well).alpha(0.78))
-                            .children(sources.into_iter().enumerate().map(|(index, entry)| {
-                                let label = if index == 0 {
-                                    app.store.t("Local", "端末")
-                                } else {
-                                    "YT Music"
-                                };
-                                action(("library-source", index), label)
-                                    .selected(entry == tab)
-                                    .on_click(cx.listener(move |app, _, window, cx| {
-                                        app.store.confirm_delete_playlist_id = None;
-                                        app.dispatch(ControlAction::LibraryTab(entry), window, cx);
-                                    }))
-                            })),
-                    )
+                .when_some(tab.source(), |row, source| {
+                    row.child(source_switch(app, tab, source, cx))
                 })
                 .child(
                     Button::new("library-refresh")

@@ -12,18 +12,180 @@ use crate::{
     glass::{self, Surface},
     i18n::{Locale, Text},
     icons::{IconName, icon},
-    state::{IndexedWaveform, LibraryTab, MusicView, WaveformFrameSample, YtView},
+    state::{
+        AppStore, IndexedWaveform, LibrarySource, LibraryTab, MusicView, WaveformFrameSample,
+        YtView,
+    },
     theme::{RytmThemePalette, control_fills, glow, selected_fill},
 };
 
 pub const SIDEBAR_WIDTH: f32 = 224.0;
 const RAIL_WIDTH: f32 = 44.0;
+/// A window lower than this cannot show every entry at full height.
+const SHORT_BELOW: f32 = 660.0;
 
 pub(crate) fn width_for(viewport_width: f32) -> f32 {
     if viewport_width < 640.0 {
         RAIL_WIDTH
     } else {
         SIDEBAR_WIDTH
+    }
+}
+
+type Pair = (&'static str, &'static str);
+
+const fn both(text: Text) -> Pair {
+    (text.in_locale(Locale::En), text.in_locale(Locale::Ja))
+}
+
+struct NavEntry {
+    id: &'static str,
+    label: Pair,
+    icon: IconName,
+    /// A library page is listed as it is on this device. It opens from the source in use.
+    target: ControlAction,
+}
+
+struct NavGroup {
+    heading: Pair,
+    entries: &'static [NavEntry],
+}
+
+const MUSIC_NAV: &[NavGroup] = &[
+    NavGroup {
+        heading: ("LISTEN", "聴く"),
+        entries: &[
+            NavEntry {
+                id: "nav-music-home",
+                label: both(Text::Home),
+                icon: IconName::House,
+                target: ControlAction::Music(MusicView::Home),
+            },
+            NavEntry {
+                id: "nav-music-explore",
+                label: both(Text::Explore),
+                icon: IconName::Compass,
+                target: ControlAction::Music(MusicView::Explore),
+            },
+            NavEntry {
+                id: "nav-music-discover",
+                label: both(Text::Discover),
+                icon: IconName::Sparkles,
+                target: ControlAction::Music(MusicView::Discover),
+            },
+        ],
+    },
+    NavGroup {
+        heading: ("STUDIO", "スタジオ"),
+        entries: &[
+            NavEntry {
+                id: "nav-music-stage",
+                label: both(Text::Stage),
+                icon: IconName::Disc3,
+                target: ControlAction::Music(MusicView::Stage),
+            },
+            NavEntry {
+                id: "nav-music-eq",
+                label: ("EQ Studio", "EQ スタジオ"),
+                icon: IconName::SlidersHorizontal,
+                target: ControlAction::Music(MusicView::Eq),
+            },
+        ],
+    },
+    NavGroup {
+        heading: ("LIBRARY", "ライブラリ"),
+        entries: &[
+            NavEntry {
+                id: "nav-lib-liked",
+                label: both(Text::Liked),
+                icon: IconName::Heart,
+                target: ControlAction::LibraryTab(LibraryTab::Liked),
+            },
+            NavEntry {
+                id: "nav-lib-playlists",
+                label: both(Text::Playlists),
+                icon: IconName::ListMusic,
+                target: ControlAction::LibraryTab(LibraryTab::Playlists),
+            },
+            NavEntry {
+                id: "nav-lib-history",
+                label: both(Text::History),
+                icon: IconName::Clock,
+                target: ControlAction::LibraryTab(LibraryTab::History),
+            },
+            NavEntry {
+                id: "nav-lib-stats",
+                label: ("Stats", "再生統計"),
+                icon: IconName::ChartBar,
+                target: ControlAction::LibraryTab(LibraryTab::Stats),
+            },
+        ],
+    },
+];
+
+const YOUTUBE_NAV: &[NavGroup] = &[NavGroup {
+    heading: ("YOUTUBE", "YOUTUBE"),
+    entries: &[
+        NavEntry {
+            id: "nav-yt-home",
+            label: both(Text::Home),
+            icon: IconName::House,
+            target: ControlAction::YouTube(YtView::Home),
+        },
+        NavEntry {
+            id: "nav-yt-subs",
+            label: both(Text::Subscriptions),
+            icon: IconName::Layers,
+            target: ControlAction::YouTube(YtView::Subscriptions),
+        },
+        NavEntry {
+            id: "nav-yt-watch-later",
+            label: both(Text::WatchLater),
+            icon: IconName::Clock,
+            target: ControlAction::YouTube(YtView::WatchLater),
+        },
+        NavEntry {
+            id: "nav-yt-cinema",
+            label: both(Text::Cinema),
+            icon: IconName::Clapperboard,
+            target: ControlAction::YouTube(YtView::Cinema),
+        },
+        NavEntry {
+            id: "nav-yt-search",
+            label: both(Text::Search),
+            icon: IconName::Search,
+            target: ControlAction::YouTube(YtView::Search),
+        },
+    ],
+}];
+
+fn nav_groups(axis: AppAxis) -> &'static [NavGroup] {
+    match axis {
+        AppAxis::Music => MUSIC_NAV,
+        AppAxis::YouTube => YOUTUBE_NAV,
+    }
+}
+
+impl NavEntry {
+    fn action(&self, store: &AppStore) -> ControlAction {
+        match self.target {
+            ControlAction::LibraryTab(tab) => {
+                ControlAction::LibraryTab(tab.from_source(store.library_source))
+            }
+            target => target,
+        }
+    }
+
+    fn is_open(&self, store: &AppStore) -> bool {
+        match self.target {
+            ControlAction::Music(view) => store.music_view == view,
+            ControlAction::YouTube(view) => store.yt_view == view,
+            ControlAction::LibraryTab(tab) => {
+                store.music_view == MusicView::Library
+                    && store.library_tab.from_source(LibrarySource::Device) == tab
+            }
+            _ => false,
+        }
     }
 }
 
@@ -155,44 +317,22 @@ fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     app.active_palette()
 }
 
-fn section_header(
-    compact: bool,
-    label: &'static str,
-    fg_muted: gpui::Rgba,
-    dot_color: Option<gpui::Rgba>,
-) -> impl IntoElement {
+fn section_header(compact: bool, label: &'static str, fg_muted: gpui::Rgba) -> impl IntoElement {
     if compact {
-        return div()
-            .h(px(1.0))
-            .mx_1()
-            .mb_1()
-            .bg(dot_color.unwrap_or(fg_muted.alpha(0.25)));
+        return div().h(px(1.0)).mx_1().mb_1().bg(fg_muted.alpha(0.25));
     }
     div()
         .px_2p5()
         .pb_1()
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(fg_muted)
-                .child(label),
-        )
-        .when_some(dot_color, |row, color| {
-            row.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color))
-        })
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg_muted)
+        .child(label)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn nav_item(
-    id: &'static str,
-    label: &'static str,
-    ic: IconName,
-    active: bool,
-    action: ControlAction,
+    entry: &NavEntry,
+    store: &AppStore,
     trailing: Option<AnyElement>,
     style: NavStyle<'_>,
     cx: &Context<UltraFastApp>,
@@ -203,6 +343,9 @@ fn nav_item(
         compact,
         row_px,
     } = style;
+    let label = store.t(entry.label.0, entry.label.1);
+    let active = entry.is_open(store);
+    let action = entry.action(store);
     let accent = rgb(palette.accent);
     let accent2 = rgb(palette.secondary_accent);
     let fg = rgb(palette.foreground);
@@ -222,7 +365,7 @@ fn nav_item(
     };
 
     div()
-        .id(id)
+        .id(entry.id)
         .key_context(SHORTCUT_CONTEXT)
         .relative()
         .h(px(row_px))
@@ -268,7 +411,7 @@ fn nav_item(
             )
         })
         .child(
-            icon(ic)
+            icon(entry.icon)
                 .size(px(15.0))
                 .flex_shrink_0()
                 .text_color(if active { accent } else { fg_muted }),
@@ -297,24 +440,20 @@ pub fn render(
     let radius = px(palette.radius.max(5) as f32);
 
     let axis = app.store.axis;
-    let music_view = app.store.music_view;
-    let yt_view = app.store.yt_view;
-    let lib_tab = app.store.library_tab;
-    let signed_in = app.store.account.signed_in;
     let diag_open = app.store.diagnostics_expanded;
     let is_playing = app.store.playback.status == PlaybackStatus::Playing;
     let has_active_track = app.store.playback.current_track.is_some();
 
     let width = width_for(window.viewport_size().width.into());
     let compact = width == RAIL_WIDTH;
-    let short = f32::from(window.viewport_size().height) < 798.0;
+    let short = f32::from(window.viewport_size().height) < SHORT_BELOW;
     let nav_style = NavStyle {
         palette: &palette,
         glass_mode,
         compact,
         row_px: if short { 30.0 } else { 34.0 },
     };
-    let stage_trailing = (!compact && axis == AppAxis::Music && has_active_track).then(|| {
+    let mut stage_trailing = (!compact && axis == AppAxis::Music && has_active_track).then(|| {
         waveform::render_micro_bars_el(
             "sidebar-stage-micro-bars",
             16.0,
@@ -325,12 +464,6 @@ pub fn render(
             palette,
         )
     });
-
-    let discover_heading = app.store.t("LISTEN", "聴く");
-    let studio_heading = app.store.t("STUDIO", "スタジオ");
-    let library_heading = app.store.t("LIBRARY", "ライブラリ");
-    let cloud_heading = app.store.t("YT MUSIC CLOUD", "クラウド");
-    let yt_heading = "YOUTUBE";
 
     let nav_scroll = div()
         .id("sidebar-nav-scroll")
@@ -350,229 +483,20 @@ pub fn render(
         } else {
             16.0
         }))
-        .map(|col| match axis {
-            AppAxis::Music => col
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_none()
-                        .gap(px(if short { 1.0 } else { 2.0 }))
-                        .child(section_header(compact, discover_heading, fg_muted, None))
-                        .child(nav_item(
-                            "nav-music-home",
-                            app.store.tr(Text::Home),
-                            IconName::House,
-                            music_view == MusicView::Home,
-                            ControlAction::Music(MusicView::Home),
-                            None,
-                            nav_style,
-                            cx,
-                        ))
-                        .child(nav_item(
-                            "nav-music-explore",
-                            app.store.tr(Text::Explore),
-                            IconName::Compass,
-                            music_view == MusicView::Explore,
-                            ControlAction::Music(MusicView::Explore),
-                            None,
-                            nav_style,
-                            cx,
-                        ))
-                        .child(nav_item(
-                            "nav-music-discover",
-                            app.store.tr(Text::Discover),
-                            IconName::Sparkles,
-                            music_view == MusicView::Discover,
-                            ControlAction::Music(MusicView::Discover),
-                            None,
-                            nav_style,
-                            cx,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_none()
-                        .gap(px(if short { 1.0 } else { 2.0 }))
-                        .child(section_header(compact, studio_heading, fg_muted, None))
-                        .child(nav_item(
-                            "nav-music-stage",
-                            app.store.tr(Text::Stage),
-                            IconName::Disc3,
-                            music_view == MusicView::Stage,
-                            ControlAction::Music(MusicView::Stage),
-                            stage_trailing,
-                            nav_style,
-                            cx,
-                        ))
-                        .child(nav_item(
-                            "nav-music-eq",
-                            app.store.t("EQ Studio", "EQ スタジオ"),
-                            IconName::SlidersHorizontal,
-                            music_view == MusicView::Eq,
-                            ControlAction::Music(MusicView::Eq),
-                            None,
-                            nav_style,
-                            cx,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_none()
-                        .gap(px(if short { 1.0 } else { 2.0 }))
-                        .child(section_header(compact, library_heading, fg_muted, None))
-                        .child(nav_item(
-                            "nav-lib-liked",
-                            app.store.tr(Text::Liked),
-                            IconName::Heart,
-                            music_view == MusicView::Library && lib_tab == LibraryTab::Liked,
-                            ControlAction::LibraryTab(LibraryTab::Liked),
-                            None,
-                            nav_style,
-                            cx,
-                        ))
-                        .child(nav_item(
-                            "nav-lib-playlists",
-                            app.store.tr(Text::Playlists),
-                            IconName::ListMusic,
-                            music_view == MusicView::Library && lib_tab == LibraryTab::Playlists,
-                            ControlAction::LibraryTab(LibraryTab::Playlists),
-                            None,
-                            nav_style,
-                            cx,
-                        ))
-                        .child(nav_item(
-                            "nav-lib-history",
-                            app.store.tr(Text::History),
-                            IconName::Clock,
-                            music_view == MusicView::Library && lib_tab == LibraryTab::History,
-                            ControlAction::LibraryTab(LibraryTab::History),
-                            None,
-                            nav_style,
-                            cx,
-                        ))
-                        .child(nav_item(
-                            "nav-lib-stats",
-                            app.store.t("Stats", "再生統計"),
-                            IconName::ChartBar,
-                            music_view == MusicView::Library && lib_tab == LibraryTab::Stats,
-                            ControlAction::LibraryTab(LibraryTab::Stats),
-                            None,
-                            nav_style,
-                            cx,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_none()
-                        .gap(px(if short { 1.0 } else { 2.0 }))
-                        .child(section_header(
-                            compact,
-                            cloud_heading,
-                            fg_muted,
-                            Some(if signed_in {
-                                accent2
-                            } else {
-                                fg_muted.alpha(0.45)
-                            }),
-                        ))
-                        .child(nav_item(
-                            "nav-cloud-liked",
-                            app.store.t("Cloud Liked", "クラウド高評価"),
-                            IconName::Cloud,
-                            music_view == MusicView::Library && lib_tab == LibraryTab::CloudLiked,
-                            ControlAction::LibraryTab(LibraryTab::CloudLiked),
-                            None,
-                            nav_style,
-                            cx,
-                        ))
-                        .child(nav_item(
-                            "nav-cloud-playlists",
-                            app.store.t("Cloud Playlists", "クラウドプレイリスト"),
-                            IconName::Layers,
-                            music_view == MusicView::Library
-                                && lib_tab == LibraryTab::CloudPlaylists,
-                            ControlAction::LibraryTab(LibraryTab::CloudPlaylists),
-                            None,
-                            nav_style,
-                            cx,
-                        ))
-                        .child(nav_item(
-                            "nav-cloud-history",
-                            app.store.t("Cloud History", "クラウド再生履歴"),
-                            IconName::Clock,
-                            music_view == MusicView::Library && lib_tab == LibraryTab::CloudHistory,
-                            ControlAction::LibraryTab(LibraryTab::CloudHistory),
-                            None,
-                            nav_style,
-                            cx,
-                        )),
-                ),
-            AppAxis::YouTube => col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .gap(px(if short { 1.0 } else { 2.0 }))
-                    .child(section_header(compact, yt_heading, fg_muted, None))
-                    .child(nav_item(
-                        "nav-yt-home",
-                        app.store.tr(Text::Home),
-                        IconName::House,
-                        yt_view == YtView::Home,
-                        ControlAction::YouTube(YtView::Home),
-                        None,
-                        nav_style,
-                        cx,
-                    ))
-                    .child(nav_item(
-                        "nav-yt-subs",
-                        app.store.tr(Text::Subscriptions),
-                        IconName::Layers,
-                        yt_view == YtView::Subscriptions,
-                        ControlAction::YouTube(YtView::Subscriptions),
-                        None,
-                        nav_style,
-                        cx,
-                    ))
-                    .child(nav_item(
-                        "nav-yt-watch-later",
-                        app.store.tr(Text::WatchLater),
-                        IconName::Clock,
-                        yt_view == YtView::WatchLater,
-                        ControlAction::YouTube(YtView::WatchLater),
-                        None,
-                        nav_style,
-                        cx,
-                    ))
-                    .child(nav_item(
-                        "nav-yt-cinema",
-                        app.store.tr(Text::Cinema),
-                        IconName::Clapperboard,
-                        yt_view == YtView::Cinema,
-                        ControlAction::YouTube(YtView::Cinema),
-                        None,
-                        nav_style,
-                        cx,
-                    ))
-                    .child(nav_item(
-                        "nav-yt-search",
-                        app.store.tr(Text::Search),
-                        IconName::Search,
-                        yt_view == YtView::Search,
-                        ControlAction::YouTube(YtView::Search),
-                        None,
-                        nav_style,
-                        cx,
-                    )),
-            ),
-        });
+        .children(nav_groups(axis).iter().map(|group| {
+            let heading = app.store.t(group.heading.0, group.heading.1);
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(px(if short { 1.0 } else { 2.0 }))
+                .child(section_header(compact, heading, fg_muted))
+                .children(group.entries.iter().map(|entry| {
+                    let is_stage = entry.target == ControlAction::Music(MusicView::Stage);
+                    let trailing = stage_trailing.take_if(|_| is_stage);
+                    nav_item(entry, &app.store, trailing, nav_style, cx)
+                }))
+        }));
 
     let (root_bg, root_edge) = if glass_mode == GlassMode::Off {
         (Background::from(bg_elevated), border)
@@ -1026,6 +950,65 @@ mod tests {
         assert!(360.0 - width_for(360.0) >= 300.0);
         assert_eq!(width_for(639.0), 44.0);
         assert_eq!(width_for(640.0), SIDEBAR_WIDTH);
+    }
+
+    fn entry(id: &str) -> &'static NavEntry {
+        nav_groups(AppAxis::Music)
+            .iter()
+            .flat_map(|group| group.entries)
+            .find(|entry| entry.id == id)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_music_sidebar_names_every_page_once_and_has_no_cloud_copy_of_the_library() {
+        let ids = |group: &NavGroup| group.entries.iter().map(|entry| entry.id).collect();
+        let groups: Vec<Vec<&str>> = nav_groups(AppAxis::Music).iter().map(ids).collect();
+        assert_eq!(
+            groups,
+            [
+                vec!["nav-music-home", "nav-music-explore", "nav-music-discover"],
+                vec!["nav-music-stage", "nav-music-eq"],
+                vec![
+                    "nav-lib-liked",
+                    "nav-lib-playlists",
+                    "nav-lib-history",
+                    "nav-lib-stats"
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn the_library_keeps_the_source_picked_on_any_of_its_pages() {
+        let (_runtime, mut store) = crate::state::tests::test_store();
+        let opens = |id: &str, store: &AppStore| entry(id).action(store);
+        assert_eq!(
+            opens("nav-lib-history", &store),
+            ControlAction::LibraryTab(LibraryTab::History)
+        );
+
+        store.show_library_tab(LibraryTab::CloudPlaylists);
+        assert!(entry("nav-lib-playlists").is_open(&store));
+        assert!(!entry("nav-lib-liked").is_open(&store));
+        assert_eq!(
+            opens("nav-lib-liked", &store),
+            ControlAction::LibraryTab(LibraryTab::CloudLiked)
+        );
+
+        store.show_library_tab(LibraryTab::Stats);
+        assert!(entry("nav-lib-stats").is_open(&store));
+        assert_eq!(
+            opens("nav-lib-history", &store),
+            ControlAction::LibraryTab(LibraryTab::CloudHistory)
+        );
+
+        store.show_library_tab(LibraryTab::History);
+        assert!(entry("nav-lib-history").is_open(&store));
+        assert_eq!(
+            opens("nav-lib-playlists", &store),
+            ControlAction::LibraryTab(LibraryTab::Playlists)
+        );
     }
 
     fn mk_waveform(
