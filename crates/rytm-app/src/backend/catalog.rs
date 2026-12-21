@@ -396,13 +396,13 @@ mod tests {
             (
                 "\"browseId\":\"MPREb_kvF2OjEx8UG\"",
                 fixture(include_str!(
-                    "../../rytm-innertube/fixtures/album_en_many_artists.json"
+                    "../../../rytm-innertube/fixtures/album_en_many_artists.json"
                 )),
             ),
             (
                 "\"browseId\":\"VLOLAK5uy_kJsSu1D3gBJdjd3XSMD2Fl1gzBdzgJuLQ\"",
                 fixture(include_str!(
-                    "../../rytm-innertube/fixtures/album_en_as_vlolak_playlist.json"
+                    "../../../rytm-innertube/fixtures/album_en_as_vlolak_playlist.json"
                 )),
             ),
         ]
@@ -413,12 +413,12 @@ mod tests {
             (
                 "\"params\":\"EgWKAQIgAQ%3D%3D\"",
                 fixture(include_str!(
-                    "../../rytm-innertube/fixtures/search_filter_artists_en.json"
+                    "../../../rytm-innertube/fixtures/search_filter_artists_en.json"
                 )),
             ),
             (
                 "\"browseId\":\"UCprAFmT0C6O4X0ToEXpeFTQ\"",
-                fixture(include_str!("../../rytm-innertube/fixtures/artist_en.json")),
+                fixture(include_str!("../../../rytm-innertube/fixtures/artist_en.json")),
             ),
         ]
     }

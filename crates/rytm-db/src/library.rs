@@ -2,7 +2,6 @@
 //! stats, lyrics and SponsorBlock caches, YouTube subscriptions, watch later,
 //! queue snapshots and the audio cache index.
 
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,17 +12,17 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use rytm_core::{
-    ArtistCount, ChannelSubscription, DailyListenCount, ListeningStats, LyricsBundle, MediaSource,
-    Playlist, QueueState, SponsorSegment, Track, TrackCount, VideoItem,
+    ChannelSubscription, LyricsBundle, MediaSource, Playlist, QueueState, SponsorSegment, Track,
+    VideoItem,
 };
 
 use crate::error::{DbError, Result};
 use crate::schema;
 
+mod history;
 mod recommendations;
 
-/// How many entries `listening_stats` keeps in its ranked lists.
-const TOP_LIST_LIMIT: usize = 10;
+pub use history::{HeardPlay, KnownMusic};
 
 /// Positions below this are too trivial to persist as resume points: a video
 /// watched for less than the first 5 s restarts from the beginning.
@@ -496,167 +495,6 @@ impl LibraryDb {
             .get_playlist(id)?
             .ok_or_else(|| DbError::PlaylistNotFound(id.to_string()))?;
         Ok(serde_json::to_string_pretty(&playlist)?)
-    }
-
-    // ----------------------------------------------------------- history
-
-    /// Records one play event for the track.
-    pub fn record_play(&self, track: &Track, listen_ms: u64) -> Result<()> {
-        let conn = self.conn.lock();
-        let track_json = serde_json::to_string(track)?;
-        conn.execute(
-            "INSERT INTO play_history (track_id, track_json, played_at, listen_ms)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                track.id,
-                track_json,
-                now_iso(),
-                i64::try_from(listen_ms).unwrap_or(i64::MAX)
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Updates `listen_ms` in place on the single highest-`seq` `play_history`
-    /// row when `row.track_id == track_id && row.listen_ms == 0`. Returns
-    /// `Ok(true)` if the row was updated, `Ok(false)` otherwise.
-    pub fn update_latest_play_listen_ms(&self, track_id: &str, listen_ms: u64) -> Result<bool> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let latest: Option<(i64, String, i64)> = tx
-            .query_row(
-                "SELECT seq, track_id, listen_ms
-                 FROM play_history
-                 ORDER BY seq DESC
-                 LIMIT 1",
-                params![],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-
-        let Some((seq, latest_track_id, current_listen_ms)) = latest else {
-            return Ok(false);
-        };
-        if latest_track_id != track_id || current_listen_ms != 0 {
-            return Ok(false);
-        }
-
-        let updated = tx.execute(
-            "UPDATE play_history SET listen_ms = ?2 WHERE seq = ?1",
-            params![seq, i64::try_from(listen_ms).unwrap_or(i64::MAX)],
-        )?;
-        tx.commit()?;
-        Ok(updated > 0)
-    }
-
-    /// Lists the most recent plays, newest first.
-    pub fn list_history(&self, limit: usize) -> Result<Vec<Track>> {
-        self.with_reader(|conn| {
-            let mut stmt =
-                conn.prepare("SELECT track_json FROM play_history ORDER BY seq DESC LIMIT ?1")?;
-            let rows = stmt
-                .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
-                    row.get::<_, String>(0)
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-
-            let mut tracks = Vec::with_capacity(rows.len());
-            for json in rows {
-                tracks.push(serde_json::from_str(&json)?);
-            }
-            hydrate_flags(conn, &mut tracks)?;
-            Ok(tracks)
-        })
-    }
-
-    /// Aggregates the play history into totals, top artists, top tracks and
-    /// per-day counts.
-    pub fn listening_stats(&self) -> Result<ListeningStats> {
-        self.with_reader(|conn| {
-            let (total_plays, total_listen_ms): (i64, i64) = conn.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(listen_ms), 0) FROM play_history",
-                params![],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-
-            // Grouping by `track_id` collapses every play of the same media; the
-            // stored JSON carries the same track on each of its rows.
-            let mut stmt = conn.prepare(
-                "SELECT track_json, COUNT(*) AS play_count, SUM(listen_ms) AS total_ms
-                 FROM play_history
-                 GROUP BY track_id",
-            )?;
-            let grouped = stmt
-                .query_map(params![], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-
-            let mut artist_totals: HashMap<String, (u64, u64)> = HashMap::new();
-            let mut top_tracks: Vec<TrackCount> = Vec::new();
-            for (json, play_count, listen_ms) in grouped {
-                let track: Track = serde_json::from_str(&json)?;
-                let play_count = play_count.max(0) as u64;
-                let listen_ms = listen_ms.max(0) as u64;
-                let entry = artist_totals.entry(track.artist.clone()).or_default();
-                entry.0 += play_count;
-                entry.1 += listen_ms;
-                top_tracks.push(TrackCount { track, play_count });
-            }
-
-            let mut top_artists: Vec<ArtistCount> = artist_totals
-                .into_iter()
-                .map(|(artist, (play_count, total_ms))| ArtistCount {
-                    artist,
-                    play_count,
-                    total_ms,
-                })
-                .collect();
-            top_artists.sort_by(|a, b| {
-                b.play_count
-                    .cmp(&a.play_count)
-                    .then(b.total_ms.cmp(&a.total_ms))
-                    .then(a.artist.cmp(&b.artist))
-            });
-            top_artists.truncate(TOP_LIST_LIMIT);
-            top_tracks.sort_by(|a, b| {
-                b.play_count
-                    .cmp(&a.play_count)
-                    .then(a.track.id.cmp(&b.track.id))
-            });
-            top_tracks.truncate(TOP_LIST_LIMIT);
-
-            // All timestamps are RFC 3339 UTC, so the first ten characters are the
-            // calendar date.
-            let mut daily_stmt = conn.prepare(
-                "SELECT substr(played_at, 1, 10) AS day, COUNT(*) AS play_count,
-                        COALESCE(SUM(listen_ms), 0) AS total_ms
-                 FROM play_history
-                 GROUP BY day
-                 ORDER BY day ASC",
-            )?;
-            let daily_counts = daily_stmt
-                .query_map(params![], |row| {
-                    Ok(DailyListenCount {
-                        date: row.get(0)?,
-                        play_count: row.get::<_, i64>(1)?.max(0) as u64,
-                        total_ms: row.get::<_, i64>(2)?.max(0) as u64,
-                    })
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-
-            Ok(ListeningStats {
-                total_plays: total_plays.max(0) as u64,
-                total_listen_ms: total_listen_ms.max(0) as u64,
-                top_artists,
-                top_tracks,
-                daily_counts,
-            })
-        })
     }
 
     // ------------------------------------------------- lyrics / sponsorblock
@@ -1301,51 +1139,6 @@ impl LibraryDb {
         Ok(removed > 0)
     }
 
-    /// Collects what the user already knows, powering unheard-music discovery:
-    /// every liked track id plus the track ids and lowercased artist names of
-    /// the most recent `history_limit` plays. Liked artists are always part of
-    /// the result regardless of the limit.
-    pub fn known_track_ids_and_artists(
-        &self,
-        history_limit: usize,
-    ) -> Result<(HashSet<String>, HashSet<String>)> {
-        self.with_reader(|conn| {
-            let mut track_ids = HashSet::new();
-            let mut artists = HashSet::new();
-
-            let mut liked_stmt = conn.prepare("SELECT id, artist FROM liked_tracks")?;
-            let liked = liked_stmt
-                .query_map(params![], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            for (id, artist) in liked {
-                track_ids.insert(id);
-                if !artist.is_empty() {
-                    artists.insert(artist.to_lowercase());
-                }
-            }
-
-            let mut history_stmt =
-                conn.prepare("SELECT track_json FROM play_history ORDER BY seq DESC LIMIT ?1")?;
-            let rows = history_stmt
-                .query_map(
-                    params![i64::try_from(history_limit).unwrap_or(i64::MAX)],
-                    |row| row.get::<_, String>(0),
-                )?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            for json in rows {
-                let played: Track = serde_json::from_str(&json)?;
-                track_ids.insert(played.id);
-                if !played.artist.is_empty() {
-                    artists.insert(played.artist.to_lowercase());
-                }
-            }
-
-            Ok((track_ids, artists))
-        })
-    }
-
     fn video_progress_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<VideoProgress> {
         Ok(VideoProgress {
             video_id: row.get(0)?,
@@ -1914,105 +1707,6 @@ mod tests {
     }
 
     #[test]
-    fn record_play_and_list_history() -> Result<()> {
-        let db = LibraryDb::open_in_memory()?;
-        let a = track("a", "Alpha", "Artist A");
-        let b = track("b", "Beta", "Artist B");
-
-        db.record_play(&a, 1_000)?;
-        db.record_play(&a, 2_000)?;
-        db.record_play(&b, 3_000)?;
-
-        let history = db.list_history(10)?;
-        assert_eq!(
-            history.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
-            vec!["b", "a", "a"]
-        );
-        assert_eq!(history[0], b); // full payload survives the JSON round trip
-
-        let limited = db.list_history(2)?;
-        assert_eq!(
-            limited.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
-            vec!["b", "a"]
-        );
-
-        assert!(db.list_history(0)?.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn update_latest_play_listen_ms_only_updates_zero_latest_matching_track() -> Result<()> {
-        let db = LibraryDb::open_in_memory()?;
-        let a = track("a", "Alpha", "Artist A");
-        let b = track("b", "Beta", "Artist B");
-
-        // Empty history -> false.
-        assert!(!db.update_latest_play_listen_ms("a", 45_000)?);
-
-        // Latest row matches `a` with listen_ms == 0 -> updates in place.
-        db.record_play(&a, 0)?;
-        assert!(db.update_latest_play_listen_ms("a", 45_000)?);
-        assert_eq!(db.listening_stats()?.total_listen_ms, 45_000);
-
-        // Latest row now has non-zero listen_ms -> subsequent update returns false.
-        assert!(!db.update_latest_play_listen_ms("a", 90_000)?);
-        assert_eq!(db.listening_stats()?.total_listen_ms, 45_000);
-
-        // Different latest track leaves older zero-ms row untouched.
-        db.record_play(&a, 0)?;
-        db.record_play(&b, 0)?;
-        assert!(!db.update_latest_play_listen_ms("a", 12_000)?);
-        assert!(db.update_latest_play_listen_ms("b", 15_000)?);
-        assert_eq!(db.listening_stats()?.total_listen_ms, 60_000);
-        Ok(())
-    }
-
-    #[test]
-    fn listening_stats_aggregates_everything() -> Result<()> {
-        let db = LibraryDb::open_in_memory()?;
-        let a = track("a", "Alpha", "Artist A");
-        let b = track("b", "Beta", "Artist B");
-
-        db.record_play(&a, 180_000)?;
-        db.record_play(&a, 60_000)?;
-        db.record_play(&b, 120_000)?;
-
-        let stats = db.listening_stats()?;
-        assert_eq!(stats.total_plays, 3);
-        assert_eq!(stats.total_listen_ms, 360_000);
-
-        assert_eq!(stats.top_artists.len(), 2);
-        assert_eq!(stats.top_artists[0].artist, "Artist A");
-        assert_eq!(stats.top_artists[0].play_count, 2);
-        assert_eq!(stats.top_artists[0].total_ms, 240_000);
-        assert_eq!(stats.top_artists[1].artist, "Artist B");
-
-        assert_eq!(stats.top_tracks.len(), 2);
-        assert_eq!(stats.top_tracks[0].track.id, "a");
-        assert_eq!(stats.top_tracks[0].play_count, 2);
-        assert_eq!(stats.top_tracks[1].play_count, 1);
-
-        assert!(!stats.daily_counts.is_empty());
-        assert_eq!(
-            stats.daily_counts.iter().map(|d| d.play_count).sum::<u64>(),
-            3
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn listening_stats_empty_history_is_zeroed() -> Result<()> {
-        let db = LibraryDb::open_in_memory()?;
-        let stats = db.listening_stats()?;
-        assert_eq!(stats.total_plays, 0);
-        assert_eq!(stats.total_listen_ms, 0);
-        assert!(stats.top_artists.is_empty());
-        assert!(stats.top_tracks.is_empty());
-        assert!(stats.daily_counts.is_empty());
-        Ok(())
-    }
-
-    #[test]
     fn lyrics_cache_round_trip() -> Result<()> {
         let db = LibraryDb::open_in_memory()?;
         let bundle = LyricsBundle {
@@ -2297,7 +1991,7 @@ mod tests {
             let db = LibraryDb::open(&db_path)?;
             db.toggle_like(&track("t1", "One", "A"))?;
             db.create_playlist("Mix", None, vec![track("t2", "Two", "B")])?;
-            db.record_play(&track("t2", "Two", "B"), 5_000)?;
+            db.record_listen(&track("t2", "Two", "B"), 5_000)?;
             db.put_cached_lyrics(&LyricsBundle {
                 track_id: "t1".to_string(),
                 synced: false,
@@ -2490,42 +2184,6 @@ mod tests {
     }
 
     #[test]
-    fn known_track_ids_and_artists_collect_likes_and_history() -> Result<()> {
-        let db = LibraryDb::open_in_memory()?;
-
-        // liked tracks are known even with zero history
-        db.toggle_like(&track("L1", "Liked One", "Mixed Case Artist"))?;
-        db.toggle_like(&track("L2", "Liked Two", "other artist"))?;
-
-        let (ids, artists) = db.known_track_ids_and_artists(0)?;
-        assert!(ids.contains("L1") && ids.contains("L2"));
-        assert!(artists.contains("mixed case artist"));
-        assert!(artists.contains("other artist"));
-        assert_eq!(ids.len(), 2);
-        assert_eq!(artists.len(), 2);
-
-        // history plays add to both sets
-        db.record_play(&track("H1", "Played One", "History Artist"), 1_000)?;
-        db.record_play(&track("H2", "Played Two", "history artist"), 1_000)?;
-        db.record_play(&track("H3", "Played Three", "Third Artist"), 1_000)?;
-
-        let (ids, artists) = db.known_track_ids_and_artists(10)?;
-        assert!(ids.contains("H1") && ids.contains("H2") && ids.contains("H3"));
-        assert_eq!(ids.len(), 5);
-        assert!(artists.contains("history artist")); // case-folded across sources
-        assert!(artists.contains("third artist"));
-        assert_eq!(artists.len(), 4);
-
-        // the limit keeps only the newest plays
-        let (ids, artists) = db.known_track_ids_and_artists(2)?;
-        assert!(ids.contains("H2") && ids.contains("H3"));
-        assert!(!ids.contains("H1"));
-        assert_eq!(ids.len(), 4);
-        assert_eq!(artists.len(), 4);
-        Ok(())
-    }
-
-    #[test]
     fn lyrics_offset_defaults_none_and_upserts_positive_and_negative() -> Result<()> {
         let db = LibraryDb::open_in_memory()?;
         assert_eq!(db.get_lyrics_offset("t1")?, None);
@@ -2558,7 +2216,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = LibraryDb::open(&dir.path().join("library.db"))?;
         db.toggle_like(&track("W1", "WAL Song", "WAL Artist"))?;
-        db.record_play(&track("W1", "WAL Song", "WAL Artist"), 12_000)?;
+        db.record_listen(&track("W1", "WAL Song", "WAL Artist"), 12_000)?;
 
         let writer_guard = db.conn.lock();
         let handles: Vec<_> = (0..4)

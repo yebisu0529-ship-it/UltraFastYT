@@ -220,7 +220,11 @@ impl MockBackend {
                     ..AppConfig::default()
                 },
                 account: AccountStatus::default(),
-                player: rytm_core::state::PlayerEngineState::new(1),
+                player: {
+                    let mut player = rytm_core::state::PlayerEngineState::new(1);
+                    player.set_autoplay_radio(true);
+                    player
+                },
                 snapshot: PlaybackSnapshot::default(),
                 liked: Vec::new(),
                 hidden_recommendations: Vec::new(),
@@ -564,11 +568,14 @@ fn apply_enqueue(inner: &mut Inner, request: EnqueueRequest) {
         inner.player.set_repeat(repeat);
     }
     if let Some(autoplay) = request.autoplay_radio {
-        inner.player.set_autoplay_radio(autoplay);
+        apply_autoplay(inner, autoplay);
     }
     if !request.tracks.is_empty() {
         if request.play_now == Some(true) {
-            if let Some(track) = inner.player.replace_queue(request.tracks, 0) {
+            let start = request
+                .start_index
+                .unwrap_or_else(|| inner.player.opening_index(request.tracks.len()));
+            if let Some(track) = inner.player.replace_queue(request.tracks, start) {
                 inner.player.set_status(PlaybackStatus::Playing);
                 inner.history.push(track);
             }
@@ -578,6 +585,12 @@ fn apply_enqueue(inner: &mut Inner, request: EnqueueRequest) {
             }
         }
     }
+    inner.sync_snapshot();
+}
+
+fn apply_autoplay(inner: &mut Inner, on: bool) {
+    inner.config.autoplay_radio = on;
+    inner.player.set_autoplay_radio(on);
     inner.sync_snapshot();
 }
 
@@ -1125,6 +1138,19 @@ impl RytmBackend for MockBackend {
                     .any(|item| item.id == t.id)
             });
             Ok(home)
+        })
+    }
+
+    fn music_home_personal(&self) -> BoxedFut<'_, BackendResult<Vec<MusicHomeSection>>> {
+        Box::pin(async move {
+            let items = self.inner.lock().history.clone();
+            Ok((!items.is_empty())
+                .then(|| MusicHomeSection {
+                    title: "Listen again".to_string(),
+                    items,
+                })
+                .into_iter()
+                .collect())
         })
     }
 
@@ -2256,6 +2282,34 @@ impl RytmBackend for MockBackend {
         Box::pin(async move {
             let snapshot = self.with_inner(|inner| {
                 apply_enqueue(inner, request);
+                inner.snapshot.clone()
+            });
+            self.emit_state(&snapshot);
+            Ok(snapshot.queue)
+        })
+    }
+
+    fn start_radio(&self, track: Track) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let snapshot = self.with_inner(|inner| {
+                let similar = Self::seed_tracks();
+                let similar = similar.into_iter().filter(|seed| seed.id != track.id);
+                let similar = similar.collect();
+                inner.history.push(track.clone());
+                inner.player.replace_queue(vec![track], 0);
+                inner.player.append_radio(similar);
+                inner.player.set_status(PlaybackStatus::Playing);
+                inner.sync_snapshot()
+            });
+            self.emit_state(&snapshot);
+            Ok(snapshot)
+        })
+    }
+
+    fn set_autoplay(&self, on: bool) -> BoxedFut<'_, BackendResult<QueueState>> {
+        Box::pin(async move {
+            let snapshot = self.with_inner(|inner| {
+                apply_autoplay(inner, on);
                 inner.snapshot.clone()
             });
             self.emit_state(&snapshot);

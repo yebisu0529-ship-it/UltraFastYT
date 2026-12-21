@@ -3,6 +3,7 @@
 //! `UltraFastYT`, and `ryt` executables.
 
 pub mod ai_agent;
+pub mod applog;
 pub mod assets;
 pub mod backend;
 pub mod cli;
@@ -24,7 +25,6 @@ use rytm_win::ipc::{
 };
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::Notify;
-use tracing_subscriber::EnvFilter;
 
 use crate::assets::static_assets_provider;
 use crate::backend::{resolve_config_manager, resolve_data_dir, LiveBackend};
@@ -124,7 +124,7 @@ pub fn attach_parent_console_if_needed() {
 
 /// Entry point shared by the `rytm` and `ryt` binaries.
 pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
-    init_tracing();
+    applog::init();
 
     let data_dir = resolve_data_dir(args.portable);
     if args.auth_window {
@@ -352,6 +352,9 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
         );
     }
 
+    applog::open(&data_dir, args.web);
+    tracing::info!(version = updater::current_version(), "UltraFastYT starts");
+
     // Both desktop and `--web` share `data_dir/auth_exports`: always enforce
     // private ACLs on startup and sweep only jars whose creating PID exited.
     let auth_exports = data_dir.join("auth_exports");
@@ -375,6 +378,7 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
     )?;
 
     let token = uuid::Uuid::new_v4().simple().to_string();
+    applog::hide(&token);
     let server_state = ServerState::new(Arc::new(backend.clone()), token)
         .with_static_assets(static_assets_provider())
         .with_allowed_upstream_url(backend.config_snapshot().invidious_url.as_deref());
@@ -602,16 +606,6 @@ async fn wait_for_shutdown_signal(shutdown_wait: Arc<Notify>) {
             tracing::info!("received IPC quit; shutting down rytm web server");
         }
     }
-}
-
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,wry=warn,tao=warn,hyper=warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
 }
 
 #[cfg(test)]

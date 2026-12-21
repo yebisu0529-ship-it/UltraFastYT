@@ -313,10 +313,7 @@
           await this.hooks.startRadio(track);
           return;
         }
-        const res = await RYTM.api.getMusicRadio(track.id);
-        const tracks = [track, ...(res.tracks || []).filter((tr) => tr.id !== track.id)];
-        await RYTM.api.updateQueue({ tracks, play_now: true, autoplay_radio: true });
-        const snap = await RYTM.api.getPlayerState();
+        const snap = await RYTM.api.startRadio(track);
         if (snap && typeof this.hooks.onSnapshot === "function") {
           this.hooks.onSnapshot(snap);
         }
@@ -333,7 +330,7 @@
           await this.hooks.playTracks(tracks);
           return;
         }
-        await RYTM.api.updateQueue({ tracks, play_now: true, autoplay_radio: true });
+        await RYTM.api.updateQueue({ tracks, play_now: true });
         const snap = await RYTM.api.getPlayerState();
         if (snap && typeof this.hooks.onSnapshot === "function") {
           this.hooks.onSnapshot(snap);

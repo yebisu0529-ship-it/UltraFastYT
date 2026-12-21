@@ -6,9 +6,9 @@
 
 use std::collections::HashSet;
 
-use rytm_core::{MusicHomeData, MusicHomeSection, Track};
+use rytm_core::{MusicHomeData, MusicHomeSection, recording::RecordingKey};
 
-use crate::{state::AppStore, views::stage::queue_filter::fold};
+use crate::state::AppStore;
 
 /// Songs a shelf shows at most.
 pub(super) const SHELF_SONGS: usize = 12;
@@ -16,46 +16,6 @@ pub(super) const SHELF_SONGS: usize = 12;
 pub(super) const QUICK_PICKS: usize = 16;
 /// What a shelf needs once its repeats are gone.
 const NEW_SONGS_FOR_A_SHELF: usize = 5;
-
-/// One recording under any of its uploads: the title without brackets, spaces and signs, and the
-/// lead artist.
-fn recording(track: &Track) -> (String, String) {
-    let mut depth = 0_usize;
-    let bare: String = track
-        .title
-        .chars()
-        .filter(|c| match c {
-            '(' | '（' | '[' | '［' | '【' => {
-                depth += 1;
-                false
-            }
-            ')' | '）' | ']' | '］' | '】' => {
-                depth = depth.saturating_sub(1);
-                false
-            }
-            _ => depth == 0,
-        })
-        .collect();
-    let key =
-        |text: &str| -> String { fold(text).chars().filter(|c| c.is_alphanumeric()).collect() };
-    let title = Some(key(&bare))
-        .filter(|title| !title.is_empty())
-        .unwrap_or_else(|| track.title.clone());
-    (title, key(lead_artist(track)))
-}
-
-fn lead_artist(track: &Track) -> &str {
-    if let Some(first) = track.artists.first() {
-        return &first.name;
-    }
-    let credit = track.artist.as_str();
-    let end = ["、", ",", "&", " feat", " ft", "×", " - Topic"]
-        .into_iter()
-        .filter_map(|mark| credit.find(mark))
-        .min()
-        .unwrap_or(credit.len());
-    credit[..end].trim()
-}
 
 fn drop_repeats(home: &mut MusicHomeData, personal: &[MusicHomeSection]) {
     let mut shown: HashSet<_> = home
@@ -67,17 +27,17 @@ fn drop_repeats(home: &mut MusicHomeData, personal: &[MusicHomeSection]) {
                 .iter()
                 .flat_map(|shelf| shelf.items.iter().take(SHELF_SONGS)),
         )
-        .map(recording)
+        .map(RecordingKey::of)
         .collect();
     home.sections.retain_mut(|shelf| {
         let songs = shelf.items.len();
         shelf
             .items
-            .retain(|track| !shown.contains(&recording(track)));
+            .retain(|track| !shown.contains(&RecordingKey::of(track)));
         let new = shelf.items.len();
         let brings_news = new >= NEW_SONGS_FOR_A_SHELF || (new > 0 && new == songs);
         if brings_news {
-            shown.extend(shelf.items.iter().take(SHELF_SONGS).map(recording));
+            shown.extend(shelf.items.iter().take(SHELF_SONGS).map(RecordingKey::of));
         }
         brings_news
     });
@@ -105,7 +65,7 @@ pub(super) fn take_personal(store: &mut AppStore, shelves: Vec<MusicHomeSection>
 
 #[cfg(test)]
 mod tests {
-    use rytm_core::ArtistRef;
+    use rytm_core::Track;
 
     use super::*;
     use crate::{state::tests::test_store, views::recommendations::hide_target};
@@ -200,31 +160,5 @@ mod tests {
         store.apply_ws_event(hide(true));
         take_feed(&mut store, MusicHomeData::default());
         assert_eq!(count(&store), 1);
-    }
-
-    #[test]
-    fn uploads_of_one_recording_count_as_the_same_song() {
-        let same = |a: &Track, b: &Track| recording(a) == recording(b);
-        let original = song("踊り子", "Vaundy");
-        assert!(same(
-            &original,
-            &song("踊り子 (Official Video)", "Vaundy - Topic")
-        ));
-        assert!(same(&original, &song("踊り子【MV】", "ＶＡＵＮＤＹ")));
-        assert!(same(
-            &song("Bling-Bang-Bang-Born", "Creepy Nuts"),
-            &song("Bling Bang Bang Born", "Creepy Nuts feat. X")
-        ));
-        assert!(!same(&original, &song("踊り子", "Aimer")));
-        assert!(!same(&song("(1)", "A"), &song("(2)", "A")));
-
-        let credited = Track {
-            artists: vec![ArtistRef {
-                name: "Tyler, The Creator".into(),
-                id: None,
-            }],
-            ..song("EARFQUAKE", "Tyler, The Creator")
-        };
-        assert!(!same(&credited, &song("EARFQUAKE", "Tyler")));
     }
 }

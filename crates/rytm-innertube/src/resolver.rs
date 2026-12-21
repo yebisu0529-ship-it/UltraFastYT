@@ -106,6 +106,7 @@ enum FlightError {
     HttpStatus(u16),
     TimedOut(String),
     NoStream(String),
+    Unreachable(String),
 }
 
 impl FlightError {
@@ -118,6 +119,8 @@ impl FlightError {
             // to nest it ("no playable stream found for no playable stream
             // found for …") for every follower of the flight.
             InnerTubeError::NoStream(inner) => Self::NoStream(inner.clone()),
+            InnerTubeError::Unreachable(inner) => Self::Unreachable(inner.clone()),
+            other if other.is_unreachable() => Self::Unreachable(other.to_string()),
             other => Self::NoStream(other.to_string()),
         }
     }
@@ -127,6 +130,7 @@ impl FlightError {
             Self::HttpStatus(code) => InnerTubeError::HttpStatus(code),
             Self::TimedOut(msg) => InnerTubeError::TimedOut(msg),
             Self::NoStream(msg) => InnerTubeError::NoStream(msg),
+            Self::Unreachable(msg) => InnerTubeError::Unreachable(msg),
         }
     }
 }
@@ -141,13 +145,19 @@ fn tier_error_text(e: &InnerTubeError) -> String {
     }
 }
 
-/// Combine two tier failures into one concise, single-wrapped `NoStream`.
+/// Combine two tier failures into one concise, single-wrapped `NoStream`. When YouTube did not
+/// answer, yt-dlp could not reach it either, and the result stays a connection failure.
 fn combine_tier_errors(first: &InnerTubeError, second: &InnerTubeError) -> InnerTubeError {
-    InnerTubeError::no_stream(format!(
+    let detail = format!(
         "{}; yt-dlp: {}",
         tier_error_text(first),
         tier_error_text(second),
-    ))
+    );
+    if first.is_unreachable() {
+        InnerTubeError::Unreachable(detail)
+    } else {
+        InnerTubeError::no_stream(detail)
+    }
 }
 
 /// True when a playability failure names Music Premium / membership gating
@@ -711,6 +721,10 @@ impl StreamResolver {
                             error = %e,
                             "innertube catalog tier failed"
                         );
+                        // Without a connection yt-dlp fails too, only seconds later.
+                        if matches!(&e, InnerTubeError::Network(error) if error.is_connect()) {
+                            return Err(e);
+                        }
                         e
                     }
                 };
@@ -3223,6 +3237,37 @@ mod tests {
             assert_eq!(t.await.unwrap().unwrap(), 42);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_outage_is_never_reported_as_a_missing_video() {
+        // Nothing listens on the port, so the request fails the way it does without a network.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let refused = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        let ytdlp = InnerTubeError::YtDlpFailed {
+            code: Some(1),
+            stderr: "ERROR: [youtube] abc: Unable to download API page".into(),
+        };
+        let combined = combine_tier_errors(&InnerTubeError::Network(refused), &ytdlp);
+        assert!(combined.is_unreachable(), "{combined}");
+        // Callers that waited for the same request hear the same thing.
+        assert!(FlightError::from_err(&combined).into_err().is_unreachable());
+        for (status, unreachable) in [(503, true), (429, true), (403, false), (404, false)] {
+            let shared = FlightError::from_err(&InnerTubeError::HttpStatus(status)).into_err();
+            assert_eq!(shared.is_unreachable(), unreachable, "HTTP {status}");
+        }
+        let gone = InnerTubeError::NoStream("abc (UNPLAYABLE)".into());
+        assert!(!combine_tier_errors(&gone, &ytdlp).is_unreachable());
     }
 
     #[test]

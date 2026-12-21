@@ -160,6 +160,18 @@ impl AudioCacheManager {
         Some((path, entry.mime_type))
     }
 
+    /// Drops one entry together with its file, for a download that turned out broken.
+    pub fn evict(&self, id: &str) -> Result<()> {
+        let _guard = self.lock.lock();
+        if let Some(entry) = self.db.cache_entry(id)? {
+            if is_safe_cache_filename(&entry.file_name) {
+                remove_cache_file(&self.cache_dir.join(&entry.file_name))?;
+            }
+            self.db.cache_remove(id)?;
+        }
+        Ok(())
+    }
+
     /// Browsing must not keep unplayed tracks in the LRU or hold a reader during file I/O.
     pub fn annotate_tracks(&self, tracks: &mut [rytm_core::Track]) -> Result<()> {
         let files = self.db.browse_track_flags(tracks)?;

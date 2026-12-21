@@ -52,7 +52,7 @@ fn seed(backend: &LiveBackend) {
     let mut b = track("b", 150_000);
     let mut c = track("c", 360_000);
     c.artist = "Clouds".into();
-    backend.inner.db.record_play(&a, 60_000).unwrap();
+    backend.inner.db.record_listen(&a, 60_000).unwrap();
     backend.inner.db.toggle_like(&b).unwrap();
     b.is_liked = true;
     let mut state = backend.inner.player.write();

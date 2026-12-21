@@ -37,6 +37,11 @@ impl WsBroadcaster {
         let _ = self.tx.send(event);
     }
 
+    /// Whether anybody would receive an event sent now.
+    pub fn has_listeners(&self) -> bool {
+        self.tx.receiver_count() > 0
+    }
+
     /// Subscribe a new session (or test observer).
     pub fn subscribe(&self) -> broadcast::Receiver<WsEvent> {
         self.tx.subscribe()

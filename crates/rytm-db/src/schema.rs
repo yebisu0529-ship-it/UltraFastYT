@@ -7,7 +7,7 @@ use rusqlite::{Connection, ErrorCode};
 use crate::error::Result;
 
 /// Schema generation recorded in `PRAGMA user_version` after a successful migration.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// Every table and index, created only when missing so re-opening is a no-op.
 const MIGRATION_SQL: &str = "
@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS play_history (
     track_id   TEXT NOT NULL,
     track_json TEXT NOT NULL,
     played_at  TEXT NOT NULL,
-    listen_ms  INTEGER NOT NULL
+    listen_ms  INTEGER NOT NULL,
+    counted    INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS lyrics_cache (
@@ -220,7 +221,13 @@ fn migrate_with_version_writer(
         committed: false,
     };
     conn.execute_batch(MIGRATION_SQL)?;
-    ensure_liked_tracks_local_path(conn)?;
+    if !has_column(conn, "liked_tracks", "local_path")? {
+        conn.execute_batch("ALTER TABLE liked_tracks ADD COLUMN local_path TEXT;")?;
+    }
+    // A new database already has the column; only a table from before v7 needs sorting out.
+    if !has_column(conn, "play_history", "counted")? {
+        conn.execute_batch(include_str!("play_history_v7.sql"))?;
+    }
     write_version(conn)?;
     conn.execute_batch("COMMIT;")?;
     guard.committed = true;
@@ -236,17 +243,12 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     })
 }
 
-fn ensure_liked_tracks_local_path(conn: &Connection) -> Result<()> {
-    let mut stmt = conn.prepare("PRAGMA table_info(liked_tracks)")?;
-    let has_local_path = stmt
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<std::result::Result<Vec<_>, _>>()?
-        .iter()
-        .any(|name| name == "local_path");
-    if !has_local_path {
-        conn.execute_batch("ALTER TABLE liked_tracks ADD COLUMN local_path TEXT;")?;
-    }
-    Ok(())
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        [table, column],
+        |row| row.get(0),
+    )?)
 }
 
 #[cfg(test)]
@@ -448,7 +450,6 @@ mod tests {
         let after_version: i64 =
             conn.query_row("PRAGMA user_version", params![], |row| row.get(0))?;
         assert_eq!(after_version, SCHEMA_VERSION);
-        assert_eq!(after_version, 6);
         let count: i64 =
             conn.query_row("SELECT count(*) FROM hidden_recommendations", [], |r| {
                 r.get(0)
@@ -493,6 +494,98 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(cached_lyrics, "{\"track_id\":\"v2-track\"}");
+        Ok(())
+    }
+
+    /// Builds a history the way v6 wrote it: a row at every start, `listen_ms` filled in with
+    /// the position when the song ended, or left at 0.
+    fn v6_history(rows: &[(&str, &str, i64)]) -> Result<Connection> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE play_history (
+                seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+                track_id   TEXT NOT NULL,
+                track_json TEXT NOT NULL,
+                played_at  TEXT NOT NULL,
+                listen_ms  INTEGER NOT NULL
+            );
+            CREATE TABLE queue_snapshot (id TEXT PRIMARY KEY, queue_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE queue_resume (
+                id TEXT PRIMARY KEY, queue_index INTEGER NOT NULL,
+                track_id TEXT NOT NULL, position_ms INTEGER NOT NULL
+            );
+            INSERT INTO queue_resume VALUES ('active', 0, 'last', 90000);
+            PRAGMA user_version = 6;",
+        )?;
+        for (track, time, listen_ms) in rows {
+            conn.execute(
+                "INSERT INTO play_history (track_id, track_json, played_at, listen_ms) VALUES (?1, '{}', ?2, ?3)",
+                params![track, format!("2026-12-01T{time}+00:00"), listen_ms],
+            )?;
+        }
+        Ok(conn)
+    }
+
+    #[test]
+    fn upgrading_the_history_keeps_every_row_and_counts_only_real_listens() -> Result<()> {
+        let rows = [
+            ("heard", "10:00:00", 180_000),
+            // Three starts in a row that never played, then a skip.
+            ("broken", "10:03:00", 0),
+            ("broken", "10:03:02", 0),
+            ("broken", "10:03:04", 0),
+            ("skipped", "10:03:06", 2_000),
+            // Heard for two minutes, but the length was never written down.
+            ("unwritten", "10:03:08", 0),
+            // Started twice; only the second start played.
+            ("retried", "10:05:08", 0),
+            ("retried", "10:05:10", 150_000),
+            // Resumed near its end: the position says 3 minutes, the clock says 20 seconds.
+            ("resumed", "10:07:40", 180_000),
+            ("last", "10:08:00", 0),
+        ];
+        let conn = v6_history(&rows)?;
+        migrate(&conn)?;
+        let read = |sql: &str| -> Result<Vec<(String, i64, bool)>> {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        let sorted_out = [
+            ("heard", 180_000, true),
+            ("broken", 0, false),
+            ("broken", 0, false),
+            ("broken", 0, false),
+            ("skipped", 2_000, false),
+            ("unwritten", 0, true),
+            ("retried", 0, false),
+            ("retried", 150_000, true),
+            ("resumed", 20_000, true),
+            ("last", 90_000, true),
+        ];
+        let expected: Vec<_> = sorted_out
+            .iter()
+            .map(|(track, ms, counted)| ((*track).to_owned(), *ms, *counted))
+            .collect();
+        let history = "SELECT track_id, listen_ms, counted FROM play_history ORDER BY seq";
+        let migrated = read(history)?;
+        for (row, wanted) in migrated.iter().zip(&expected) {
+            assert_eq!(row.0, wanted.0);
+            assert_eq!(row.2, wanted.2, "{}", row.0);
+            assert!((row.1 - wanted.1).abs() <= 1, "{}: {} ms", row.0, row.1);
+        }
+        assert_eq!(migrated.len(), rows.len());
+
+        let before: Vec<_> = rows
+            .iter()
+            .map(|(track, _, ms)| ((*track).to_owned(), *ms, true))
+            .collect();
+        let backup = "SELECT track_id, listen_ms, 1 FROM play_history_v6 ORDER BY seq";
+        assert_eq!(read(backup)?, before, "the old rows are still there");
+
+        // Opening it again changes nothing.
+        migrate(&conn)?;
+        assert_eq!(read(history)?, migrated);
         Ok(())
     }
 

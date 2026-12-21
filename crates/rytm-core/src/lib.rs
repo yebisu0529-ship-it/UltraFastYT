@@ -7,13 +7,17 @@
 //! * [`palette`] — perceptual cover-art palette extraction (Oklab/Oklch).
 //! * [`config`] — `config.toml` loading/saving (`ConfigManager`).
 //! * [`i18n`] — locale detection and core localized labels.
+//! * [`listening`] — what counts as having listened to a song.
+//! * [`recording`] — tells whether two uploads are the same recording.
 
 pub mod chord_chart;
 pub mod config;
 pub mod copilot;
 pub mod hardware;
 pub mod i18n;
+pub mod listening;
 pub mod palette;
+pub mod recording;
 pub mod request_policy;
 pub mod signal;
 pub mod state;

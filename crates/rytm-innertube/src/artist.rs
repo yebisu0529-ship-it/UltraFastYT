@@ -1,6 +1,6 @@
 //! Artist and channel pages, and the pages behind their shelves.
 
-use icu_normalizer::ComposingNormalizerBorrowed;
+use rytm_core::recording::name_key;
 use rytm_core::{ArtistPage, ArtistShelf, CatalogCard, CatalogMore};
 use serde_json::{Value, json};
 
@@ -140,29 +140,6 @@ fn button_playlist(header: &Value, button: &str) -> Option<String> {
         .pointer("/buttonRenderer/navigationEndpoint")
         .and_then(cards::watch_playlist_id)
         .map(str::to_string)
-}
-
-/// What two spellings of one artist name share: full-width letters, case, spacing,
-/// punctuation and bracketed parts do not count.
-fn name_key(name: &str) -> String {
-    let folded = ComposingNormalizerBorrowed::new_nfkc()
-        .normalize(cards::strip_topic(name))
-        .to_lowercase();
-    let mut depth = 0u32;
-    let mut key = String::new();
-    for c in folded.chars() {
-        match c {
-            '(' | '[' | '【' => depth += 1,
-            ')' | ']' | '】' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && c.is_alphanumeric() => key.push(c),
-            _ => {}
-        }
-    }
-    // A name that is all brackets or symbols is compared as written.
-    if key.is_empty() {
-        return folded.split_whitespace().collect();
-    }
-    key
 }
 
 impl MusicClient {

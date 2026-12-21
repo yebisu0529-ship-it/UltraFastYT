@@ -8,7 +8,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use rytm_core::{ApplyHardwareSetupRequest, HardwareDiagnosis};
 use rytm_core::copilot::{
@@ -68,6 +68,7 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         .route("/api/music/cloud/history", get(music_cloud_history))
         // Music axis
         .route("/api/music/home", get(music_home))
+        .route("/api/music/home/personal", get(music_home_personal))
         .route(
             "/api/music/hidden",
             get(hidden_recommendations).put(set_recommendation_hidden),
@@ -149,6 +150,8 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         .route("/api/player/ab-loop", post(player_ab_loop))
         .route("/api/player/prefetch", post(player_prefetch))
         .route("/api/player/video-ended", post(player_video_ended))
+        .route("/api/player/autoplay", put(player_autoplay))
+        .route("/api/player/radio", post(player_radio))
         .route(
             "/api/player/sleep-timer",
             get(player_sleep_timer).post(player_set_sleep_timer),
@@ -205,6 +208,7 @@ pub fn api_router() -> Router<Arc<ServerState>> {
             axum::routing::put(set_lyrics_instrumental),
         )
         .route("/api/tracks/{id}/chord-chart", get(get_track_chord_chart))
+        .route("/api/system/logs/open", post(open_log_folder))
         .route("/api/system/hardware", get(hardware_diagnosis))
         .route("/api/system/hardware/apply", post(apply_hardware_setup))
         .route("/api/sheetsage/status", get(sheetsage_status))
@@ -341,10 +345,18 @@ async fn get_settings(
     Ok(Json(state.backend.get_config().await?))
 }
 
+/// A key the client leaves out keeps its saved value.
 async fn put_settings(
     State(state): State<Arc<ServerState>>,
-    Json(config): Json<AppConfig>,
+    Json(changes): Json<serde_json::Map<String, Value>>,
 ) -> Result<Json<AppConfig>, BackendError> {
+    let invalid = |error| BackendError::bad_request(format!("invalid settings: {error}"));
+    let saved = state.backend.get_config().await?;
+    let mut merged = serde_json::to_value(saved).map_err(invalid)?;
+    if let Some(settings) = merged.as_object_mut() {
+        settings.extend(changes);
+    }
+    let config = serde_json::from_value(merged).map_err(invalid)?;
     Ok(Json(state.backend.update_config(config).await?))
 }
 
@@ -498,6 +510,13 @@ async fn music_home(
 struct RecommendationVisibility {
     track: rytm_core::HiddenRecommendation,
     hidden: bool,
+}
+
+async fn music_home_personal(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Value>, BackendError> {
+    let sections = state.backend.music_home_personal().await?;
+    Ok(Json(json!({ "sections": sections })))
 }
 
 async fn hidden_recommendations(
@@ -1216,6 +1235,25 @@ async fn player_play_next(
     Ok(Json(state.backend.play_next(body.track).await?))
 }
 
+async fn player_radio(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<PlayNextBody>,
+) -> Result<Json<PlaybackSnapshot>, BackendError> {
+    Ok(Json(state.backend.start_radio(body.track).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct AutoplayBody {
+    on: bool,
+}
+
+async fn player_autoplay(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<AutoplayBody>,
+) -> Result<Json<QueueState>, BackendError> {
+    Ok(Json(state.backend.set_autoplay(body.on).await?))
+}
+
 async fn player_queue(
     State(state): State<Arc<ServerState>>,
 ) -> Result<Json<QueueState>, BackendError> {
@@ -1563,6 +1601,13 @@ async fn get_track_chord_chart(
         .track_chord_chart(id, params.transcribe.unwrap_or_default())
         .await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(chart)).into_response())
+}
+
+async fn open_log_folder(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Value>, BackendError> {
+    state.backend.open_log_folder().await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn hardware_diagnosis(
@@ -2367,6 +2412,70 @@ mod route_tests {
             assert_eq!(status, StatusCode::OK);
             assert_eq!(json_of(&bytes), json!({ "ok": true, "cancelled": false }));
         }
+    }
+
+    #[tokio::test]
+    async fn settings_left_out_of_an_update_keep_their_saved_value() {
+        let app = app();
+        let update = |changes: Value| json_req("PUT", "/api/settings", &changes);
+        let changes = json!({ "locale": "ja", "cache_max_mb": 512 });
+        let (status, _, _) = call(&app, update(changes)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, bytes) = call(&app, update(json!({ "theme": "oled-ink" }))).await;
+        assert_eq!(status, StatusCode::OK);
+        let saved = json_of(&bytes);
+        assert_eq!(saved["locale"], "ja");
+        assert_eq!(saved["cache_max_mb"], 512);
+        assert_eq!(saved["theme"], "oled-ink");
+
+        let (status, _, _) = call(&app, update(json!({ "cache_max_mb": "lots" }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn radio_and_autoplay_routes_keep_the_two_parts_of_the_queue_apart() {
+        let app = app();
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/player/queue",
+                &json!({
+                    "tracks": [track_json("a"), track_json("b"), track_json("c")],
+                    "play_now": true,
+                    "start_index": 1,
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["current_index"], 1);
+
+        let radio = json_req(
+            "POST",
+            "/api/player/radio",
+            &json!({ "track": track_json("x") }),
+        );
+        let (status, _, bytes) = call(&app, radio).await;
+        assert_eq!(status, StatusCode::OK);
+        let snapshot = json_of(&bytes);
+        assert_eq!(snapshot["current_track"]["id"], "x");
+        assert_eq!(snapshot["queue"]["radio_from"], 1);
+        assert!(snapshot["queue"]["items"].as_array().unwrap().len() > 1);
+
+        let off = json_req("PUT", "/api/player/autoplay", &json!({ "on": false }));
+        let (status, _, bytes) = call(&app, off).await;
+        assert_eq!(status, StatusCode::OK);
+        let queue = json_of(&bytes);
+        assert_eq!(queue["autoplay_radio"], false);
+        assert_eq!(queue["items"].as_array().unwrap().len(), 1);
+        assert_eq!(queue["radio_from"], Value::Null);
+        let (_, _, bytes) = call(&app, req("GET", "/api/settings")).await;
+        assert_eq!(json_of(&bytes)["autoplay_radio"], false);
+
+        let (status, _, bytes) = call(&app, req("GET", "/api/music/home/personal")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["sections"][0]["items"][0]["id"], "b");
     }
 
     #[tokio::test]

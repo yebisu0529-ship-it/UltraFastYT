@@ -51,8 +51,9 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
 ## Health, Settings & Audio Output
 - `GET /api/health` -> `{ "ok": true, "version": "0.1.0", "ram_mb": f32, "rustyoutube_compiled": true, "youtube_axis_enabled": true, "axis": "music", "audio_engine": "rust-cpal-symphonia", "can_switch_audio_engine": false }`
   - Only the legacy WebView shell can change playback engine at runtime. Browser-only and GPUI sessions keep their active engine when saving unrelated preferences.
+- `POST /api/system/logs/open` -> `{ "ok": true }`. Shows the folder with the log files (`logs/ultrafastyt.log` and up to four older ones, 2 MB each) in the file manager. Tokens, cookies, and the login and query of web addresses are removed before a line is written.
 - `GET /api/settings` -> `<AppConfig>`
-- `PUT /api/settings` (body `<AppConfig>`) -> `<AppConfig>` (normalizes legacy theme IDs `obsidian-vinyl`/`kyoto-paper`/`oled-pure`/`phosphor-studio` to their canonical IDs while allowing custom strings to round-trip, and applies live `audio_output_device` / `wasapi_exclusive` / `eq` changes)
+- `PUT /api/settings` (body `<AppConfig>`; keys you leave out keep their saved value, `400` for a value of the wrong type) -> `<AppConfig>` (normalizes legacy theme IDs `obsidian-vinyl`/`kyoto-paper`/`oled-pure`/`phosphor-studio` to their canonical IDs while allowing custom strings to round-trip, and applies live `audio_output_device` / `wasapi_exclusive` / `eq` changes)
   - `AppConfig` fields:
     - `locale: String` (default `"auto"`)
     - `theme: String` (default `"studio-noir"`)
@@ -71,7 +72,8 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
     - `tray_hibernate_webview: bool` (default `true`)
     - `cache_max_mb: u64` (default `2048`)
     - `eq: EqSettings` (`enabled`, `preset`, `bands_db`, `loudness_norm`, `crossfade_secs`, `bass_boost`, `pure_direct`, `true_peak_limiter`, `auto_headroom`, `crossfeed`)
-    - `hide_shorts: bool` (`#[serde(default = "default_true")]`, default `true`)
+    - `hide_shorts: bool` (default `true`)
+    - `autoplay_radio: bool` (default `true`): whether similar music follows when the queue runs out. `QueueState.autoplay_radio` mirrors it.
     - `album_art_adaptive_tint: bool` (`#[serde(default)]`, default `false`)
     - `audio_output_device: Option<String>` (default `null`). A blank ID or `"default"` (case-insensitive) resolves to `null` and follows system output changes. Other IDs select a specific device.
     - `wasapi_exclusive: bool` (`#[serde(default)]`, default `false`)
@@ -106,6 +108,7 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
 
 ## Music Axis
 - `GET /api/music/home` -> `<MusicHomeData>`
+- `GET /api/music/home/personal` -> `{ "sections": Vec<MusicHomeSection> }`. Shelves made from what was heard on this device, best first; empty before the first counted plays. Ask for it after the feed and show it when it arrives. The answer is kept for the local day.
 - `GET /api/music/hidden` returns an array of `{id, title, artist}`, most recently hidden first.
 - `PUT /api/music/hidden` accepts `{"track":{"id":"AbCd0123-_Z","title":"Song","artist":"Artist"},"hidden":true}` and returns `{"ok":true}`. Use `hidden:false` with the same ID to restore it. Titles and artists are optional display labels, each limited to 512 characters. The case-sensitive track ID accepts 1–256 ASCII letters, digits, hyphens, underscores, dots or colons. Requests are idempotent. The local library filters Quick Picks, song shelves and individual discovery suggestions on this device. Search, charts, saved tracks, playlists, history, the queue and the YouTube account are unaffected.
 - `GET /api/music/charts?country=JP` -> `<MusicChartsData>`
@@ -169,6 +172,8 @@ Return `403 Forbidden` `{ "error": "youtube_axis_disabled" }` if `!youtube_axis_
 Endpoints:
 - `GET /api/player/state` -> `<PlaybackSnapshot>`
 - `POST /api/player/play` (body `{ "track": Option<Track>, "video": Option<VideoItem>, "video_id": Option<String>, "axis": Option<AppAxis>, "position_ms": Option<u64>, "append_queue": Option<bool> }`) -> `<PlaybackSnapshot>`
+  - A single track becomes the current one right after the track that was playing. Tracks the listener queued stay next, the radio tail is replaced by one that follows the new pick.
+  - While YouTube cannot be reached, the player reports `loading`, keeps the track and its position, and goes on by itself once the connection is back.
 - `POST /api/player/pause` -> `<PlaybackSnapshot>`
 - `POST /api/player/resume` -> `<PlaybackSnapshot>`
 - `POST /api/player/next` -> `<PlaybackSnapshot>`
@@ -183,15 +188,20 @@ Endpoints:
 - `POST /api/player/sleep-timer` takes `{ "mode": String, "minutes": Option<u32> }` and returns `SleepTimerStatus`. Countdown modes default to 30 minutes, cap the duration at 480 minutes, and turn the timer off for zero.
 - `POST /api/player/play-file` (body `{ "path": String }`) -> `<PlaybackSnapshot>`
   - During browser playback, this explicitly opened local file may be streamed through `GET /api/stream/audio/:id` while it is the current music track in this server session. The server checks the canonical path, supports byte ranges and uses `Cache-Control: no-store`. A stale or unknown `local:` ID returns `404` without a remote lookup. Opening the file in native mode also authorizes a later browser handoff during this session. The server does not serve the file while native playback owns the output.
-- `GET /api/player/queue` -> `<QueueState>` (`{ "revision": u64, "items": Vec<Track>, "current_index": Option<usize>, "shuffle": bool, "repeat": RepeatMode, "autoplay_radio": bool }`)
+- `GET /api/player/queue` -> `<QueueState>` (`{ "revision": u64, "items": Vec<Track>, "current_index": Option<usize>, "shuffle": bool, "repeat": RepeatMode, "autoplay_radio": bool, "radio_from": Option<usize> }`)
+  - `radio_from` is where the radio tail starts: items from there on were added by the app because the queue was about to run out. It is absent while the listener chose everything. With shuffle on, the radio plays after the listener's tracks, in the order of the list.
+  - `autoplay_radio` mirrors the saved preference (`AppConfig.autoplay_radio`, on by default).
   - `RepeatMode`: `"off" | "all" | "one"` (default `"off"`; `"one"` repeats the current track on automatic end-of-track while explicit `POST /api/player/next` still advances past the focused track and wraps at end)
-- `POST /api/player/queue` (body `{ "tracks": Vec<Track>, "play_now": Option<bool>, "shuffle": Option<bool>, "repeat": Option<RepeatMode>, "autoplay_radio": Option<bool> }`) -> `<QueueState>`
-  - When `play_now` is `true` and `tracks` is non-empty, replaces the entire queue with `tracks` and starts playing from index `0`; when `false` or omitted, appends `tracks` to the existing queue.
+- `POST /api/player/queue` (body `{ "tracks": Vec<Track>, "play_now": Option<bool>, "start_index": Option<usize>, "shuffle": Option<bool>, "repeat": Option<RepeatMode>, "autoplay_radio": Option<bool> }`) -> `<QueueState>`
+  - When `play_now` is `true` and `tracks` is non-empty, replaces the entire queue with `tracks` and starts at `start_index`; the tracks before it stay in the queue as already passed. Without `start_index` it starts at the first track, or at a random one with shuffle on. When `play_now` is `false` or omitted, adds `tracks` behind everything the listener chose and in front of the radio.
+  - `autoplay_radio` changes the saved preference, like `PUT /api/player/autoplay`. Leave it out when starting music.
+- `PUT /api/player/autoplay` (body `{ "on": bool }`) -> `<QueueState>`. Saves whether similar music follows the queue. Switching it off drops the radio tracks still to come.
+- `POST /api/player/radio` (body `{ "track": Track }`) -> `<PlaybackSnapshot>`. Replaces the queue with the track, plays it and fills the radio tail from it, also with autoplay off. The tail arrives with a later `state` event.
 - `POST /api/player/queue/jump` (body `{ "index": usize, "revision": Option<u64> }`) -> `<PlaybackSnapshot>`
 - `PUT /api/player/queue` (body `{ "from_index": usize, "to_index": usize, "revision": Option<u64> }`) -> `<QueueState>`
 - `DELETE /api/player/queue` -> clears every queued item and sets `current_index` to `null` (idempotent; preserves `shuffle`, `repeat`, `autoplay_radio`) -> `<QueueState>`
 - `DELETE /api/player/queue/:index?revision=N` -> `<QueueState>`
-- `POST /api/player/queue/undo` (body `{ "revision": u64 }`) restores the most recent single removal at its original position and shuffle slot. Supply the revision returned by the removal. The player keeps its current playhead. A later queue edit, an earlier undo or a server restart invalidates this operation.
+- `POST /api/player/queue/undo` (body `{ "revision": u64 }`) restores the most recent single removal at its original position and shuffle slot. Supply the revision returned by the removal. The player keeps its current playhead. A later queue edit, an earlier undo or a server restart invalidates this operation. Radio tracks the app adds in the meantime do not.
   - Jump, reorder and remove use zero-based indices. Send the revision of the displayed queue to reject stale edits, even for duplicate track IDs. Omitting it preserves the legacy behavior. On `400` with `queue_changed`, fetch the queue again.
 - `POST /api/handoff` (body `{ "to_axis": AppAxis, "media_id": Option<String>, "position_ms": Option<u64> }`) -> `<PlaybackSnapshot>` (omitting `position_ms` during a same-ID `Music <-> YouTube` switch preserves the running native audio clock, queue, and A-B loop with zero restart)
 
@@ -208,8 +218,8 @@ Endpoints:
 - `DELETE /api/library/playlists/{id}/tracks/{track_id}` -> removes the track with `track_id` from playlist `id` and returns updated `<Playlist>` (`404 Not Found` if playlist or track is missing)
 - `DELETE /api/library/playlists/:id` -> `{ "ok": true }`
 - `GET /api/library/playlists/:id/export?format=m3u8|json` -> text/m3u8 or json download
-- `GET /api/library/history` -> `{ "tracks": Vec<Track> }`
-- `GET /api/library/stats` -> `<ListeningStats>`
+- `GET /api/library/history` -> `{ "tracks": Vec<Track> }`. Songs heard for at least 5 seconds, newest first, each recording at most once per local day.
+- `GET /api/library/stats` -> `<ListeningStats>`. Counts plays: 30 seconds heard, or half of a track shorter than a minute. Only time with moving audio is heard time; pauses and seeks add nothing. Uploads of the same recording count together, and a song with guests counts for its lead artist.
 - `GET /api/library/cache` -> `<CacheSummary>`
 - `DELETE /api/library/cache` -> `<CacheSummary>`
 - `GET /api/tracks/:id/waveform` returns a `WaveformUpdate` or `null` with `Cache-Control: no-store`. Version 2 `peaks` represent contrast-scaled energy in each time bin. Aggregate visible intervals by time-weighted RMS. `covered_ms` limits the analyzed region. For jumps, take sections whose `start_ms` is strictly before the known playback duration and the active A–B loop end. Use chorus starts when available, otherwise use drop starts. `peak_drop_ms` and `climax_ms` are optional effect cues.

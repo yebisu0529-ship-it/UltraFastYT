@@ -4,14 +4,18 @@
 //! (`%APPDATA%\RustYouTubeMusic` via [`dirs::config_dir`], or a
 //! `rytm-portable` folder beside the executable when portable mode is on)
 //! and reads/writes `config.toml` with the `toml` crate. Missing files load
-//! as [`AppConfig::default`]; malformed files surface as
-//! [`ConfigError::Parse`] from [`ConfigManager::load`], while
-//! [`ConfigManager::load_or_default`] tolerates them and falls back to the
-//! defaults.
+//! as [`AppConfig::default`]. [`ConfigManager::load`] reports a malformed file
+//! as [`ConfigError::Parse`]; [`ConfigManager::load_or_default`] and
+//! [`ConfigManager::open`] keep every value in it that can still be read.
 
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde::Deserialize as _;
+use toml::{Table, Value};
 
 use crate::types::{AppConfig, CinemaPreferences, CustomThemeConfig, EqSettings};
 
@@ -21,6 +25,8 @@ pub const APP_DIR_NAME: &str = "RustYouTubeMusic";
 pub const PORTABLE_DIR_NAME: &str = "rytm-portable";
 /// File name of the configuration document.
 pub const CONFIG_FILE_NAME: &str = "config.toml";
+/// Where a document that could not be read in full is kept.
+pub const BROKEN_CONFIG_FILE_NAME: &str = "config.toml.bad";
 
 /// Everything that can go wrong while loading or saving the configuration.
 #[derive(Debug, thiserror::Error)]
@@ -40,10 +46,24 @@ pub enum ConfigError {
     Parse(#[from] toml::de::Error),
 }
 
+/// What the listener has to know about their saved settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigProblem {
+    /// The file was damaged. These values are back at their defaults, everything
+    /// else was kept, and the file as it was is still there under
+    /// [`BROKEN_CONFIG_FILE_NAME`].
+    Repaired { lost: Vec<String> },
+    /// The file could not be opened or put aside. Nothing is saved in this
+    /// session, so it stays as it is.
+    NotSaving,
+}
+
 /// Resolves and owns the configuration directory and its `config.toml`.
 #[derive(Debug, Clone)]
 pub struct ConfigManager {
     config_dir: PathBuf,
+    /// Set when saving would destroy settings nobody has read.
+    read_only: Arc<AtomicBool>,
 }
 
 impl ConfigManager {
@@ -59,6 +79,7 @@ impl ConfigManager {
     pub fn from_dir(config_dir: impl Into<PathBuf>) -> Self {
         Self {
             config_dir: config_dir.into(),
+            read_only: Arc::default(),
         }
     }
 
@@ -86,23 +107,87 @@ impl ConfigManager {
         Ok(config)
     }
 
-    /// Load the configuration, falling back to [`AppConfig::default`] (with
-    /// a `tracing` warning) on any error.
+    /// Load what can be read of the configuration and fill the rest with
+    /// defaults. Leaves the file alone.
     pub fn load_or_default(&self) -> AppConfig {
-        self.load().unwrap_or_else(|error| {
-            tracing::warn!(
-                %error,
-                path = %self.config_path().display(),
-                "failed to load config; falling back to defaults"
-            );
-            AppConfig::default()
-        })
+        self.read_tolerantly().map_or_else(
+            |error| {
+                tracing::warn!(%error, path = %self.config_path().display(), "config is not readable");
+                AppConfig::default()
+            },
+            |(config, _)| config,
+        )
+    }
+
+    /// Load the configuration for a session that will also save it.
+    ///
+    /// A damaged file is put aside once and replaced by what could be read of
+    /// it. When that is not possible, [`Self::save`] does nothing from here on:
+    /// the next save would otherwise wipe settings nobody has seen.
+    pub fn open(&self) -> (AppConfig, Option<ConfigProblem>) {
+        let (config, lost) = match self.read_tolerantly() {
+            Ok((config, None)) => return (config, None),
+            Ok((config, Some(lost))) => (config, lost),
+            Err(error) => {
+                tracing::error!(%error, path = %self.config_path().display(), "config is not readable");
+                self.read_only.store(true, Ordering::Release);
+                return (AppConfig::default(), Some(ConfigProblem::NotSaving));
+            }
+        };
+        tracing::warn!(?lost, "config was damaged; kept what could be read");
+        let broken = self.config_dir.join(BROKEN_CONFIG_FILE_NAME);
+        let replaced = std::fs::copy(self.config_path(), broken)
+            .map_err(ConfigError::from)
+            .and_then(|_| self.save(&config));
+        if let Err(error) = replaced {
+            tracing::error!(%error, "could not put the damaged config aside");
+            self.read_only.store(true, Ordering::Release);
+            return (config, Some(ConfigProblem::NotSaving));
+        }
+        (config, Some(ConfigProblem::Repaired { lost }))
+    }
+
+    /// The configuration, and the names of the values that were lost when the
+    /// file was damaged.
+    fn read_tolerantly(&self) -> std::io::Result<(AppConfig, Option<Vec<String>>)> {
+        let path = self.config_path();
+        let mut tries = 0;
+        let bytes = loop {
+            match std::fs::read(&path) {
+                Ok(bytes) => break bytes,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Ok((AppConfig::default(), None));
+                }
+                // Backup and virus scanners hold a file for a moment.
+                Err(_) if tries < 4 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.trim_start_matches('\u{feff}');
+        let (mut config, lost) = match toml::from_str(text) {
+            Ok(config) => (config, None),
+            Err(error) => {
+                tracing::warn!(%error, "config does not parse as a whole");
+                let (config, lost) = salvage(text);
+                (config, Some(lost))
+            }
+        };
+        sanitize_config(&mut config);
+        Ok((config, lost))
     }
 
     /// Create the configuration directory if needed and atomically write
     /// `config.toml`. `Option` fields set to `None` are omitted from the
     /// document, so the output always parses back losslessly.
     pub fn save(&self, config: &AppConfig) -> Result<(), ConfigError> {
+        if self.read_only.load(Ordering::Acquire) {
+            tracing::debug!("settings are not saved in this session");
+            return Ok(());
+        }
         std::fs::create_dir_all(&self.config_dir)?;
         let mut normalized = config.clone();
         sanitize_config(&mut normalized);
@@ -110,6 +195,109 @@ impl ConfigManager {
         write_atomic(&self.config_path(), text.as_bytes(), rename_with_av_retry)?;
         Ok(())
     }
+}
+
+/// Keeps every value of a damaged document that can still be read. Returns the
+/// names of the others.
+fn salvage(text: &str) -> (AppConfig, Vec<String>) {
+    let mut lost = Vec::new();
+    let mut kept = Table::try_from(AppConfig::default()).expect("the defaults serialize");
+    let found = text
+        .parse::<Table>()
+        .unwrap_or_else(|_| read_statements(text, &kept, &mut lost));
+    adopt(&mut kept, &mut Vec::new(), found, &mut lost);
+    let config = AppConfig::deserialize(kept).expect("every value was tried");
+    (config, lost)
+}
+
+/// Takes over the values that fit the configuration. Of a table that does not
+/// fit as a whole, the entries that do.
+fn adopt(kept: &mut Table, path: &mut Vec<String>, found: Table, lost: &mut Vec<String>) {
+    for (key, value) in found {
+        let mut attempt = kept.clone();
+        table_at(&mut attempt, path).insert(key.clone(), value.clone());
+        path.push(key);
+        if AppConfig::deserialize(attempt.clone()).is_ok() {
+            *kept = attempt;
+        } else if let Value::Table(entries) = value {
+            adopt(kept, path, entries, lost);
+        } else {
+            lost.push(path.join("."));
+        }
+        path.pop();
+    }
+}
+
+/// The table at `path`, created where it is missing.
+fn table_at<'a>(root: &'a mut Table, path: &[String]) -> &'a mut Table {
+    path.iter().fold(root, |table, key| {
+        let entry = table
+            .entry(key.clone())
+            .or_insert_with(|| Value::Table(Table::new()));
+        if !entry.is_table() {
+            *entry = Value::Table(Table::new());
+        }
+        entry.as_table_mut().expect("made a table above")
+    })
+}
+
+/// Reads a document that is not valid TOML one statement at a time and skips
+/// the ones it cannot read.
+fn read_statements(text: &str, known: &Table, lost: &mut Vec<String>) -> Table {
+    let mut found = Table::new();
+    // `None` below a heading that names no known section: its values have no home.
+    let mut section = Some(Vec::new());
+    for statement in split_statements(text) {
+        let name = statement
+            .split(['=', '\n'])
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if name.starts_with('[') {
+            let heading = name.split('#').next().unwrap_or_default();
+            let heading = heading.trim().trim_matches(['[', ']', ' ', '"']);
+            section = known
+                .get(heading)
+                .is_some_and(Value::is_table)
+                .then(|| vec![heading.to_owned()]);
+        } else if let Some(section) = &section {
+            match statement.parse::<Table>() {
+                Ok(values) => table_at(&mut found, section).extend(values),
+                Err(_) => {
+                    let mut path = section.clone();
+                    path.push(name.to_owned());
+                    lost.push(path.join("."));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Splits a document where a heading or a `key =` starts a line. Lines in
+/// between belong to the statement above them: a list, or a long text.
+fn split_statements(text: &str) -> Vec<String> {
+    let starts_statement = |line: &str| {
+        let line = line.trim_start();
+        let is_key = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '"');
+        let after_key = line.trim_start_matches(is_key);
+        let has_key = after_key.len() < line.len() && after_key.trim_start().starts_with('=');
+        let heading = line.strip_prefix('[').and_then(|rest| rest.chars().next());
+        has_key || heading.is_some_and(|first| first.is_ascii_alphabetic() || first == '[')
+    };
+    let mut statements: Vec<String> = Vec::new();
+    let mut in_long_text = false;
+    for line in text.lines() {
+        if !in_long_text && starts_statement(line) || statements.is_empty() {
+            statements.push(String::new());
+        }
+        let quotes = line.matches("\"\"\"").count() + line.matches("'''").count();
+        in_long_text ^= quotes % 2 == 1;
+        let statement = statements.last_mut().expect("pushed above");
+        statement.push_str(line);
+        statement.push('\n');
+    }
+    statements
 }
 
 pub fn normalize_output_device(id: Option<&str>) -> Option<&str> {
@@ -272,7 +460,7 @@ pub fn resolve_config_dir(portable: bool) -> Result<PathBuf, ConfigError> {
 mod tests {
     use super::*;
     use crate::types::{
-        normalize_theme_id, CustomThemeConfig, EqSettings, WaveformFxMode, CANONICAL_THEMES,
+        CANONICAL_THEMES, CustomThemeConfig, EqSettings, WaveformFxMode, normalize_theme_id,
     };
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -522,7 +710,10 @@ bass_boost = 0.0
         assert_eq!(reloaded.stage.focus_lyrics, LyricsDisplayMode::ChordChart);
         assert!(reloaded.sheetsage.enabled);
         assert_eq!(reloaded.sheetsage.threads, 32);
-        assert_eq!(reloaded.sheetsage.endpoint, crate::DEFAULT_SHEETSAGE_ENDPOINT);
+        assert_eq!(
+            reloaded.sheetsage.endpoint,
+            crate::DEFAULT_SHEETSAGE_ENDPOINT
+        );
         std::fs::remove_file(manager.config_path()).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
@@ -581,6 +772,136 @@ bass_boost = 0.0
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A listener's own settings: none of these values is a default.
+    fn personal_config() -> AppConfig {
+        let mut config = sample_config();
+        config.glass_mode = crate::GlassMode::Dark;
+        config.waveform_fx_mode = WaveformFxMode::Subtle;
+        config.stage.font_scale = 1.25;
+        config.window_placement.width = Some(1_500.0);
+        config.autoplay_radio = false;
+        config.sponsorblock_video_categories = vec!["intro".into(), "outro".into()];
+        config.custom_theme.custom_css = Some("a {\ntheme = 1\n[data-x] {}\n}\n".into());
+        config
+    }
+
+    #[test]
+    fn a_damaged_file_loses_only_the_values_that_cannot_be_read() {
+        let saved = toml::to_string_pretty(&personal_config()).unwrap();
+        let with = |old: &str, new: &str| {
+            assert!(saved.contains(old), "{old}\n{saved}");
+            saved.replacen(old, new, 1)
+        };
+        type Change = fn(&mut AppConfig);
+        let nothing: Change = |_| {};
+        let cases: Vec<(&str, String, &[&str], Change)> = vec![
+            (
+                "one value of the wrong type",
+                with("cache_max_mb = 4096", "cache_max_mb = \"lots\""),
+                &["cache_max_mb"],
+                |c| c.cache_max_mb = 2048,
+            ),
+            (
+                "a wrong value inside a section",
+                with("crossfade_secs = 4.5", "crossfade_secs = \"soft\""),
+                &["eq.crossfade_secs"],
+                |c| c.eq.crossfade_secs = 0.0,
+            ),
+            (
+                "a list that is too short",
+                with("    0.5,\n]", "]"),
+                &["eq.bands_db"],
+                |c| c.eq.bands_db = [0.0; 10],
+            ),
+            (
+                "a missing quote",
+                with("theme = \"studio-noir\"", "theme = \"studio-noir"),
+                &["theme"],
+                nothing,
+            ),
+            (
+                "a list that never closes",
+                with("    \"outro\",\n]", "    \"outro\","),
+                &["sponsorblock_video_categories"],
+                |c| {
+                    c.sponsorblock_video_categories =
+                        AppConfig::default().sponsorblock_video_categories
+                },
+            ),
+            (
+                "a heading that never closes",
+                with("[stage]", "[stage"),
+                &[],
+                nothing,
+            ),
+            (
+                "a line that was typed twice",
+                with("locale = \"ja\"", "locale = \"en\"\nlocale = \"ja\""),
+                &[],
+                nothing,
+            ),
+        ];
+        for (what, text, lost, change) in cases {
+            let dir = temp_dir("damaged");
+            let manager = ConfigManager::from_dir(&dir);
+            std::fs::write(manager.config_path(), &text).unwrap();
+            assert!(
+                manager.load().is_err(),
+                "{what}: the file is meant to be broken"
+            );
+            let mut expected = personal_config();
+            change(&mut expected);
+
+            let (config, problem) = manager.open();
+            assert_eq!(config, expected, "{what}");
+            let lost = lost.iter().map(|name| (*name).to_owned()).collect();
+            assert_eq!(problem, Some(ConfigProblem::Repaired { lost }), "{what}");
+            let kept_aside = std::fs::read_to_string(dir.join(BROKEN_CONFIG_FILE_NAME)).unwrap();
+            assert_eq!(kept_aside, text, "{what}");
+            // The next start finds nothing to repair, and the backup stays.
+            assert_eq!(manager.open(), (expected, None), "{what}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn missing_and_unknown_settings_are_no_damage() {
+        let dir = temp_dir("partial");
+        let manager = ConfigManager::from_dir(&dir);
+        std::fs::write(
+            manager.config_path(),
+            "locale = \"ja\"\nfrom_the_future = 3\nwaveform_fx_mode = \"sparkles\"\n[eq]\nbass_boost = 2.0\n",
+        )
+        .unwrap();
+        let (config, problem) = manager.open();
+        assert_eq!(problem, None);
+        let expected = AppConfig {
+            locale: "ja".into(),
+            eq: EqSettings {
+                bass_boost: 2.0,
+                ..EqSettings::default()
+            },
+            ..AppConfig::default()
+        };
+        assert_eq!(config, expected);
+        assert!(!dir.join(BROKEN_CONFIG_FILE_NAME).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_opened_is_never_overwritten() {
+        let dir = temp_dir("unreadable");
+        let manager = ConfigManager::from_dir(&dir);
+        // A folder in place of the file fails to open for everyone, administrators included.
+        std::fs::create_dir(manager.config_path()).unwrap();
+        let (config, problem) = manager.open();
+        assert_eq!(config, AppConfig::default());
+        assert_eq!(problem, Some(ConfigProblem::NotSaving));
+        manager.save(&personal_config()).unwrap();
+        assert!(manager.config_path().is_dir(), "left as it was");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn save_creates_missing_directory() {
         let dir = temp_dir("nested");
@@ -598,7 +919,10 @@ bass_boost = 0.0
             PathBuf::from("C:\\somewhere").join(CONFIG_FILE_NAME)
         );
         let portable = resolve_config_dir(true).expect("portable dir");
-        assert_eq!(portable.file_name().and_then(|name| name.to_str()), Some(PORTABLE_DIR_NAME));
+        assert_eq!(
+            portable.file_name().and_then(|name| name.to_str()),
+            Some(PORTABLE_DIR_NAME)
+        );
         // Non-portable resolution must at least decide without error on
         // Windows (APPDATA always exists there).
         let normal = resolve_config_dir(false).expect("normal dir");
@@ -733,7 +1057,12 @@ surface_alpha = -inf
     fn clamps_idle_unload_without_enabling_a_disabled_timeout() {
         let mut config = AppConfig::default();
         for (raw, expected) in [
-            (0, 0), (1, 60), (59, 60), (61, 61), (86_400, 86_400), (u32::MAX, 86_400),
+            (0, 0),
+            (1, 60),
+            (59, 60),
+            (61, 61),
+            (86_400, 86_400),
+            (u32::MAX, 86_400),
         ] {
             config.sheetsage.idle_unload_secs = raw;
             sanitize_config(&mut config);

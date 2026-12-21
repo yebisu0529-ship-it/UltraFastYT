@@ -202,7 +202,8 @@ impl LiveBackend {
             queue_copy::preview(&player.snapshot.queue.items)
         } else {
             let liked = self.inner.db.list_liked().map_err(map_db_err)?;
-            let history = self.inner.db.list_history(200).map_err(map_db_err)?;
+            let plays = self.inner.db.recent_plays(200).map_err(map_db_err)?;
+            let history: Vec<_> = plays.into_iter().map(|play| play.track).collect();
             let (current, queue) = {
                 let player = self.inner.player.read();
                 let snap = &player.snapshot;
