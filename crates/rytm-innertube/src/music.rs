@@ -1966,6 +1966,11 @@ pub(crate) fn is_noise_meta_token(token: &str) -> bool {
         || t.contains("億 回")
         || t.contains("回視聴")
         || t.contains("回再生")
+        // A live stream shows how many people are there instead of a play count.
+        || t.ends_with("人が視聴中")
+        || t.ends_with("人が待機中")
+        || lower.ends_with(" watching")
+        || lower.ends_with(" waiting")
 }
 
 fn artist_from_play_accessibility(v: &Value, title: &str) -> String {

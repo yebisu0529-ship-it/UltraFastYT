@@ -582,17 +582,12 @@ pub fn render(
     let pos_ms = app.store.playback_position_ms();
     let dur_ms = pb.duration_ms;
     let buf_ms = pb.buffered_ms;
-    let buf_pct = if dur_ms > 0 {
-        ((buf_ms as f64 / dur_ms as f64) * 100.0).clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    let buf_ahead_s = buf_ms.saturating_sub(pos_ms) as f64 / 1000.0;
-    let buffer_label = if dur_ms > 0 {
-        format!("{buf_pct:.0}% (+{buf_ahead_s:.1}s)")
-    } else {
-        app.store.t("Idle", "待機中").to_string()
-    };
+    // The engine does not report every buffer, and "0 %" would look like a problem.
+    let buffer = (dur_ms > 0 && buf_ms > pos_ms).then(|| {
+        let share = (buf_ms as f64 / dur_ms as f64 * 100.0).min(100.0);
+        let ahead = (buf_ms - pos_ms) as f64 / 1000.0;
+        format!("{share:.0}% (+{ahead:.1}s)")
+    });
 
     let cache_use = if pb.cache_hit {
         app.store.t("In use", "使用中")
@@ -691,18 +686,6 @@ pub fn render(
                             .child(
                                 div()
                                     .text_color(fg_muted)
-                                    .child(app.store.t("Buffer", "バッファ")),
-                            )
-                            .child(div().text_color(accent2).child(buffer_label.clone())),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_color(fg_muted)
                                     .child(app.store.t("Cache", "キャッシュ")),
                             )
                             .child(
@@ -714,6 +697,7 @@ pub fn render(
                     .children(
                         [
                             (app.store.t("Format", "形式"), codec),
+                            (app.store.t("Buffer", "バッファ"), buffer),
                             ("LUFS", lufs_label),
                             (app.store.t("Memory", "メモリ"), memory),
                         ]

@@ -11425,8 +11425,12 @@ fn bundle_has_lyrics(bundle: &LyricsBundle) -> bool {
             .is_some_and(|p| !p.trim().is_empty())
 }
 
+/// Every source answered and none has lyrics for this song. Kept for a few days, so a song
+/// without lyrics is not searched for again at each play.
+const NO_LYRICS_FOUND: &str = "none";
+
 fn bundle_is_cacheable(bundle: &LyricsBundle) -> bool {
-    bundle.instrumental || bundle_has_lyrics(bundle)
+    bundle.instrumental || bundle_has_lyrics(bundle) || bundle.source == NO_LYRICS_FOUND
 }
 
 fn lyrics_cache_key(track_id: &str) -> String {
@@ -11547,6 +11551,9 @@ where
     let has_meta = !(title.trim().is_empty() && artist.trim().is_empty());
     let has_yt_id = !id.trim().is_empty() && !id.starts_with("local:");
 
+    // False once a source could not be asked: "nothing found" may then only mean "offline".
+    let mut everyone_answered = true;
+
     // Stage 1: YouTube Music native timed/plain lyrics (exact video_id cues).
     let mut yt_plain_fallback: Option<LyricsBundle> = None;
     if has_yt_id && has_yt_source {
@@ -11559,6 +11566,7 @@ where
             }
             Ok(_) => {}
             Err(err) => {
+                everyone_answered = false;
                 tracing::debug!(track_id = %id, error = %err, "ytmusic lyrics fetch failed");
             }
         }
@@ -11574,6 +11582,7 @@ where
         {
             Ok(b) => b,
             Err(err) => {
+                everyone_answered = false;
                 tracing::debug!(track_id = %id, error = %err, "lrclib lyrics fetch failed");
                 LyricsBundle::empty(id, "lrclib")
             }
@@ -11591,23 +11600,36 @@ where
         bundle = yt_plain;
     }
 
-    // Stage 4: Lyrics.ovh
-    if !bundle_has_lyrics(&bundle) && has_meta {
-        match lyrics_client.fetch_lyrics_ovh(id, title, artist).await {
+    // Stage 4: Lyrics.ovh, or else YouTube captions (WEBVTT). Both are slow to say no, so they
+    // are asked together.
+    if !bundle_has_lyrics(&bundle) {
+        let (ovh, captions) = tokio::join!(
+            async {
+                match has_meta {
+                    true => lyrics_client.fetch_lyrics_ovh(id, title, artist).await,
+                    false => Ok(None),
+                }
+            },
+            async {
+                match has_yt_id && has_yt_source {
+                    true => Some(fetch_captions_vtt().await),
+                    false => None,
+                }
+            },
+        );
+        match ovh {
             Ok(Some(ovh_bundle)) if bundle_has_lyrics(&ovh_bundle) => {
                 bundle = ovh_bundle;
             }
             Ok(_) => {}
             Err(err) => {
+                everyone_answered = false;
                 tracing::debug!(track_id = %id, error = %err, "lyrics.ovh fallback failed");
             }
         }
-    }
-
-    // Stage 5: YouTube Captions (WEBVTT)
-    if !bundle_has_lyrics(&bundle) && has_yt_id && has_yt_source {
-        match fetch_captions_vtt().await {
-            Ok(vtt) => {
+        match captions.filter(|_| !bundle_has_lyrics(&bundle)) {
+            None => {}
+            Some(Ok(vtt)) => {
                 let lines = rytm_services::lyrics::parse_vtt(&vtt);
                 if !lines.is_empty() {
                     let plain = lines
@@ -11625,12 +11647,15 @@ where
                     };
                 }
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 tracing::debug!(track_id = %id, error = %err, "youtube captions lyrics fallback failed");
             }
         }
     }
 
+    if has_meta && everyone_answered && !bundle.instrumental && !bundle_has_lyrics(&bundle) {
+        bundle = LyricsBundle::empty(id, NO_LYRICS_FOUND);
+    }
     bundle.sanitize();
     bundle
 }
@@ -15921,6 +15946,18 @@ mod tests {
         let db = LibraryDb::open_in_memory().expect("open memory db");
         db.put_cached_lyrics(&bundle).expect("cache ovh bundle");
         assert_eq!(db.get_cached_lyrics("vid-ovh-1").unwrap(), Some(bundle));
+
+        // Nobody has lyrics: the answer is worth keeping. A source that fails leaves it open.
+        let nothing = || vec![(404, String::new()), (200, "[]".to_string()), (200, "[]".to_string())];
+        let ovh_nothing = || vec![(404, String::new())];
+        for (lrclib, keep) in [(nothing(), true), (vec![(404, String::new()), (500, String::new())], false)] {
+            let client = LyricsClient::new(reqwest::Client::new())
+                .with_base_url(spawn_seq_http(lrclib).await)
+                .with_lyrics_ovh_base_url(spawn_seq_http(ovh_nothing()).await);
+            let bundle = resolve_lyrics_cascade(&client, None, "quiet", "Song", "Artist", 0, "en", true).await;
+            assert!(!bundle_has_lyrics(&bundle) && !bundle.instrumental);
+            assert_eq!(bundle_is_cacheable(&bundle), keep, "{bundle:?}");
+        }
     }
 
     #[tokio::test]

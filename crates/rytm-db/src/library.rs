@@ -516,8 +516,12 @@ impl LibraryDb {
         if bundle.source == "user:instrumental" {
             return Ok(Some(bundle));
         }
+        let found_nothing = bundle.lines.is_empty() && bundle.plain.is_none();
         let ttl = TimeDelta::days(if bundle.synced || bundle.instrumental {
             30
+        } else if found_nothing {
+            // New songs get their lyrics within days.
+            3
         } else {
             7
         });

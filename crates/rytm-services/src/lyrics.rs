@@ -21,7 +21,8 @@ const USER_AGENT_VALUE: &str = concat!("UltraFastYT/", env!("CARGO_PKG_VERSION")
 const GET_TIMEOUT: Duration = Duration::from_secs(6);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
 const TIMED_UPGRADE_TIMEOUT: Duration = Duration::from_secs(2);
-const LYRICS_OVH_TIMEOUT: Duration = Duration::from_secs(6);
+/// It answers with lyrics in about a second, but takes six or more to say it has none.
+const LYRICS_OVH_TIMEOUT: Duration = Duration::from_millis(2_500);
 const MAX_LYRICS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) async fn read_bounded_bytes(
@@ -1288,6 +1289,7 @@ impl LyricsClient {
                 tracing::debug!(status = %response.status(), "lyrics.ovh miss");
                 Ok(None)
             }
+            Err(err) if err.is_timeout() => Ok(None),
             Err(err) => {
                 tracing::warn!(error = %err, "lyrics.ovh transport failure");
                 Err(ServiceError::Http(err))

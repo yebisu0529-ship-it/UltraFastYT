@@ -373,3 +373,25 @@ pub(crate) fn next_page(list: &Value, items: &[Value]) -> Option<String> {
         .filter(|token| !token.is_empty())
         .map(str::to_string)
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn the_audience_of_a_live_stream_is_not_its_album() {
+        for audience in ["6407 人が視聴中", "6.4K watching"] {
+            let channel = json!({ "browseEndpoint": { "browseId": "UCSJ4gkVC6NrvII8umztf0Ow" } });
+            let card = json!({ "subtitle": { "runs": [
+                { "text": "Lofi Girl", "navigationEndpoint": channel },
+                { "text": " • " },
+                { "text": audience },
+            ] } });
+            let line = byline(&item_meta(&card));
+            assert_eq!(line.artist, "Lofi Girl");
+            assert_eq!(line.album, None);
+        }
+    }
+}
