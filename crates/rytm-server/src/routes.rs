@@ -68,6 +68,7 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         .route("/api/music/cloud/history", get(music_cloud_history))
         // Music axis
         .route("/api/music/home", get(music_home))
+        .route("/api/music/home/personal", get(music_home_personal))
         .route(
             "/api/music/hidden",
             get(hidden_recommendations).put(set_recommendation_hidden),
@@ -506,6 +507,13 @@ async fn music_home(
 struct RecommendationVisibility {
     track: rytm_core::HiddenRecommendation,
     hidden: bool,
+}
+
+async fn music_home_personal(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Value>, BackendError> {
+    let sections = state.backend.music_home_personal().await?;
+    Ok(Json(json!({ "sections": sections })))
 }
 
 async fn hidden_recommendations(
@@ -2431,6 +2439,10 @@ mod route_tests {
         assert_eq!(queue["radio_from"], Value::Null);
         let (_, _, bytes) = call(&app, req("GET", "/api/settings")).await;
         assert_eq!(json_of(&bytes)["autoplay_radio"], false);
+
+        let (status, _, bytes) = call(&app, req("GET", "/api/music/home/personal")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["sections"][0]["items"][0]["id"], "b");
     }
 
     #[tokio::test]

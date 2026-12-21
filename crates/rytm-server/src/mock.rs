@@ -1092,6 +1092,19 @@ impl RytmBackend for MockBackend {
         })
     }
 
+    fn music_home_personal(&self) -> BoxedFut<'_, BackendResult<Vec<MusicHomeSection>>> {
+        Box::pin(async move {
+            let items = self.inner.lock().history.clone();
+            Ok((!items.is_empty())
+                .then(|| MusicHomeSection {
+                    title: "Listen again".to_string(),
+                    items,
+                })
+                .into_iter()
+                .collect())
+        })
+    }
+
     fn hidden_recommendations(&self) -> BoxedFut<'_, BackendResult<Vec<HiddenRecommendation>>> {
         Box::pin(async move { Ok(self.inner.lock().hidden_recommendations.clone()) })
     }

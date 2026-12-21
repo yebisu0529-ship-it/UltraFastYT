@@ -61,6 +61,7 @@ mod copilot;
 mod failures;
 mod listening;
 mod output_changes;
+mod personal_home;
 mod youtube;
 
 use failures::PlayFailure;
@@ -567,6 +568,7 @@ struct LiveInner {
     recovery: Mutex<failures::Recovery>,
     autoplay: Mutex<autoplay::Autoplay>,
     listening: Mutex<listening::Listening>,
+    personal_home: tokio::sync::Mutex<personal_home::PersonalHome>,
     /// Waits for a client that can show it.
     config_problem: Mutex<Option<ConfigProblem>>,
     #[cfg(test)]
@@ -867,6 +869,7 @@ impl LiveBackend {
                 recovery: Mutex::default(),
                 autoplay: Mutex::default(),
                 listening: Mutex::default(),
+                personal_home: tokio::sync::Mutex::default(),
                 config_problem: Mutex::new(config_problem),
                 #[cfg(test)]
                 fake_youtube: Mutex::default(),
@@ -7086,6 +7089,10 @@ impl RytmBackend for LiveBackend {
 
     fn music_home(&self) -> BoxedFut<'_, BackendResult<MusicHomeData>> {
         Box::pin(async move { self.fetch_music_home_cached().await })
+    }
+
+    fn music_home_personal(&self) -> BoxedFut<'_, BackendResult<Vec<rytm_core::MusicHomeSection>>> {
+        Box::pin(self.personal_shelves())
     }
 
     fn hidden_recommendations(&self) -> BoxedFut<'_, BackendResult<Vec<HiddenRecommendation>>> {
