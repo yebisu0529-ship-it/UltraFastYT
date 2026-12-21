@@ -12,19 +12,19 @@ use gpui_component::{ActiveTheme, StyledExt, tooltip::Tooltip};
 use rytm_core::ListeningStats;
 
 use super::{
-    AppCx, listing,
+    AppCx,
     rows::{empty, is_loaded, pressable, pressable_cover},
 };
 use crate::{
     app::UltraFastApp,
     components::{
         names::artist_names,
-        track_menu::{TrackMenuExt as _, TrackPlace},
+        track_menu::{TrackMenuExt as _, TrackPlace, track_menu_button},
     },
     i18n::{Locale, Text},
     navigation,
     theme::{mix_accent, theme},
-    views::home::activate,
+    views::{facts, home::activate},
 };
 
 const ARTIST_GROUP: &str = "stats-artist";
@@ -35,7 +35,7 @@ const SIDE_BY_SIDE_FROM: f32 = 640.0;
 
 fn plays(locale: Locale, count: u64) -> String {
     match (locale, count) {
-        (Locale::Ja, _) => format!("{count} 回"),
+        (Locale::Ja, _) => format!("{count}回"),
         (Locale::En, 1) => "1 play".to_owned(),
         (Locale::En, _) => format!("{count} plays"),
     }
@@ -96,8 +96,10 @@ pub(super) fn page(app: &UltraFastApp, window: &Window, cx: &mut AppCx<'_>) -> D
             .child(div().text_sm().text_color(muted).child(label))
             .child(div().text_2xl().child(value))
     };
-    let heard = listing::length_words(stats.total_listen_ms, locale)
-        .unwrap_or_else(|| store.t("Nothing yet", "まだありません").to_owned());
+    let heard = match stats.total_listen_ms {
+        0 => store.t("Nothing yet", "まだありません").to_owned(),
+        ms => facts::play_time(ms, locale),
+    };
     let figures = div()
         .flex()
         .gap_3()
@@ -177,6 +179,13 @@ pub(super) fn page(app: &UltraFastApp, window: &Window, cx: &mut AppCx<'_>) -> D
                         }),
                 )
                 .child(count(plays(locale, row.play_count)))
+                .child(track_menu_button(
+                    ("stats-track-more", index),
+                    track,
+                    TrackPlace::List,
+                    app,
+                    cx,
+                ))
                 .track_menu(track, TrackPlace::List, app, cx)
         })
         .collect();
@@ -193,7 +202,7 @@ pub(super) fn page(app: &UltraFastApp, window: &Window, cx: &mut AppCx<'_>) -> D
                 .when(!side_by_side, |columns| columns.flex_col())
                 .gap_5()
                 .child(artists)
-                .child(column(store.t("Top tracks", "よく聴く楽曲")).children(songs)),
+                .child(column(store.t("Top songs", "よく聴く曲")).children(songs)),
         )
 }
 

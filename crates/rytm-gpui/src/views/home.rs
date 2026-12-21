@@ -32,9 +32,7 @@ use crate::{
 };
 
 use super::{
-    library::{
-        ActiveTrackPill, render_active_waveform_pill, resolve_active_track_pill, toggle_like,
-    },
+    library::{ActiveTrackPill, render_active_waveform_pill, resolve_active_track_pill, set_liked},
     recommendations,
 };
 
@@ -429,7 +427,7 @@ pub(super) fn song_actions(
             like_label(style.locale, liked),
             24.0,
             cx,
-            move |app, cx| toggle_like(app, (*track).clone(), cx),
+            move |app, cx| set_liked(app, (*track).clone(), !liked, cx),
         )
         .text_color(if liked { accent } else { fg_muted })
         .hover(move |s| s.bg(chip_hover).text_color(accent))
@@ -767,7 +765,7 @@ fn render_track_card(
             like_label(locale, liked),
             22.0,
             cx,
-            move |app, cx| toggle_like(app, (*track).clone(), cx),
+            move |app, cx| set_liked(app, (*track).clone(), !liked, cx),
         )
         .text_color(if liked { accent } else { fg_muted })
         .opacity(if liked { 1.0 } else { 0.0 })
@@ -2074,7 +2072,7 @@ pub fn render(
                             .flex_none()
                             .text_xs()
                             .text_color(fg_muted)
-                            .child(format!("{} {}", pick_count, app.store.t("tracks", "曲"))),
+                            .child(super::facts::song_count(pick_count, app.store.locale)),
                     ),
             )
             .child(

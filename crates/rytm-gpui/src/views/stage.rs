@@ -47,7 +47,7 @@ mod layout;
 mod lyric_rows;
 pub(crate) mod queue_filter;
 mod queue_panel;
-mod queue_rows;
+pub(crate) mod queue_rows;
 pub(crate) mod queue_undo;
 
 pub(crate) use queue_panel::{queue_heading, render_queue_drawer};
@@ -752,14 +752,8 @@ fn render_track(
                                     .accessibility_label(label)
                                     .tooltip(label)
                                     .on_click(cx.listener(move |app, _, _, cx| {
-                                        let track = track.clone();
-                                        app.run_backend(
-                                            move |backend| async move {
-                                                backend.toggle_like(track).await
-                                            },
-                                            |_, _, _| {},
-                                            cx,
-                                        );
+                                        let liked = !track.is_liked;
+                                        super::library::set_liked(app, track.clone(), liked, cx);
                                     })),
                             )
                             .child(more)

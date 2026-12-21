@@ -1273,7 +1273,7 @@ pub fn render(
                     let Some(track) = like_track.clone() else {
                         return;
                     };
-                    library::toggle_like(app, track, cx);
+                    library::set_liked(app, track, !is_liked, cx);
                 }))
                 .child(icon(IconName::Heart).size(px(14.0)))
                 .when(is_liked, |button| button.child(state_dot(accent)))

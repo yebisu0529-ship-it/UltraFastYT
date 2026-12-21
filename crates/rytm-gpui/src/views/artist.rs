@@ -11,7 +11,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
 };
 use rytm_core::{ArtistPage, Track};
-use rytm_server::{BackendError, EnqueueRequest};
+use rytm_server::{BackendError, BackendResult, EnqueueRequest, RytmBackend};
 
 use super::{
     catalog::{self, Lead, Look, Shape, SongRow},
@@ -136,45 +136,58 @@ fn actions(
     actions
 }
 
-/// Starts with the songs on screen, so there is no wait, and adds the rest of the list behind
-/// them. If the listener has changed the queue meanwhile, the rest stays out of it.
 fn play_popular(
     app: &UltraFastApp,
     songs: Vec<Track>,
     rest: Option<String>,
     cx: &mut Context<UltraFastApp>,
 ) {
+    let pick = app.store.server_state.backend.begin_pick();
     app.run_backend(
-        move |backend| async move {
-            let started = backend
-                .enqueue(EnqueueRequest {
-                    tracks: songs,
-                    play_now: Some(true),
-                    ..Default::default()
-                })
-                .await?;
-            let Some(list) = rest else {
-                return Ok(started);
-            };
-            let Ok(all) = backend.music_playlist(list).await else {
-                return Ok(started);
-            };
-            let queue = backend.get_queue().await?;
-            let tracks = songs_behind(&started.items, all.tracks);
-            if queue.revision != started.revision || tracks.is_empty() {
-                return Ok(queue);
-            }
-            backend
-                .enqueue(EnqueueRequest {
-                    tracks,
-                    play_now: Some(false),
-                    ..Default::default()
-                })
-                .await
-        },
-        |app, queue, _| app.store.playback.queue = queue,
+        move |backend| async move { start_popular(&*backend, pick, songs, rest).await },
+        |_, _, _| {},
         cx,
     );
+}
+
+/// Starts with the songs on screen, so there is no wait, and adds the rest of the list behind
+/// them. If the listener has picked something else or changed the queue meanwhile, the rest
+/// stays out of it.
+async fn start_popular(
+    backend: &dyn RytmBackend,
+    pick: u64,
+    songs: Vec<Track>,
+    rest: Option<String>,
+) -> BackendResult<()> {
+    let ids: Vec<_> = songs.iter().map(|track| track.id.clone()).collect();
+    let started = backend
+        .enqueue(EnqueueRequest {
+            tracks: songs,
+            play_now: Some(true),
+            pick: Some(pick),
+            ..Default::default()
+        })
+        .await?;
+    // After a later pick, the answer is the queue of that pick.
+    let ours = started.items.iter().map(|track| &track.id).eq(&ids);
+    let Some(list) = rest.filter(|_| ours) else {
+        return Ok(());
+    };
+    let Ok(all) = backend.music_playlist(list).await else {
+        return Ok(());
+    };
+    let tracks = songs_behind(&started.items, all.tracks);
+    let queue = backend.get_queue().await?;
+    if queue.revision == started.revision && !tracks.is_empty() {
+        backend
+            .enqueue(EnqueueRequest {
+                tracks,
+                play_now: Some(false),
+                ..Default::default()
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 fn songs_behind(started: &[Track], all: Vec<Track>) -> Vec<Track> {
@@ -191,22 +204,10 @@ fn play_radio(
 ) {
     waiting.update(cx, |waiting, _| *waiting = true);
     let (done, failed) = (waiting.downgrade(), waiting.downgrade());
+    let pick = app.store.server_state.backend.begin_pick();
     app.run_backend_with_err(
-        move |backend| async move {
-            let tracks = backend.music_radio(id).await?;
-            if tracks.is_empty() {
-                return Err(BackendError::not_found("no songs in this radio"));
-            }
-            backend
-                .enqueue(EnqueueRequest {
-                    tracks,
-                    play_now: Some(true),
-                    ..Default::default()
-                })
-                .await
-        },
-        move |app, queue, cx| {
-            app.store.playback.queue = queue;
+        move |backend| async move { start_radio(&*backend, pick, id).await },
+        move |_, (), cx| {
             let _ = done.update(cx, |waiting, _| *waiting = false);
         },
         move |_, cx| {
@@ -215,6 +216,22 @@ fn play_radio(
         cx,
     );
     cx.notify();
+}
+
+async fn start_radio(backend: &dyn RytmBackend, pick: u64, id: String) -> BackendResult<()> {
+    let tracks = backend.music_radio(id).await?;
+    if tracks.is_empty() {
+        return Err(BackendError::not_found("no songs in this radio"));
+    }
+    backend
+        .enqueue(EnqueueRequest {
+            tracks,
+            play_now: Some(true),
+            pick: Some(pick),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
 }
 
 fn songs(
@@ -355,14 +372,72 @@ fn no_music(name: &str, look: &Look, app: &UltraFastApp, cx: &Context<UltraFastA
 
 #[cfg(test)]
 mod tests {
+    use rytm_server::PlayRequest;
+
     use super::*;
+    use crate::state::tests::test_store;
+
+    fn song(id: &str) -> Track {
+        Track {
+            id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    async fn queued(backend: &dyn RytmBackend) -> Vec<String> {
+        let queue = backend.get_queue().await.unwrap();
+        queue.items.into_iter().map(|track| track.id).collect()
+    }
+
+    /// The listener plays one song right after the click that is still being answered.
+    async fn pick_another(backend: &dyn RytmBackend) {
+        let request = PlayRequest {
+            track: Some(song("mine")),
+            ..Default::default()
+        };
+        backend.play(request).await.unwrap();
+    }
+
+    #[test]
+    fn a_slow_radio_never_replaces_what_was_picked_since() {
+        let (runtime, store) = test_store();
+        let backend = &*store.server_state.backend;
+        runtime.block_on(async {
+            let click = backend.begin_pick();
+            pick_another(backend).await;
+            start_radio(backend, click, "artist".into()).await.unwrap();
+            assert_eq!(queued(backend).await, ["mine"]);
+
+            let click = backend.begin_pick();
+            start_radio(backend, click, "artist".into()).await.unwrap();
+            assert_eq!(queued(backend).await[0], "radio-artist-0");
+        });
+    }
+
+    #[test]
+    fn popular_songs_neither_replace_nor_join_what_was_picked_since() {
+        let (runtime, store) = test_store();
+        let backend = &*store.server_state.backend;
+        runtime.block_on(async {
+            let popular = || vec![song("a"), song("b")];
+            let rest = || Some("popular".to_owned());
+            let click = backend.begin_pick();
+            pick_another(backend).await;
+            let answer = start_popular(backend, click, popular(), rest());
+            answer.await.unwrap();
+            assert_eq!(queued(backend).await, ["mine"]);
+
+            let click = backend.begin_pick();
+            let answer = start_popular(backend, click, popular(), rest());
+            answer.await.unwrap();
+            let queue = queued(backend).await;
+            assert_eq!(queue[..2], ["a", "b"]);
+            assert!(queue.len() > 2, "the rest of the list follows");
+        });
+    }
 
     #[test]
     fn the_rest_of_the_list_follows_without_repeating_what_already_plays() {
-        let song = |id: &str| Track {
-            id: id.into(),
-            ..Default::default()
-        };
         let behind = songs_behind(
             &[song("a"), song("b")],
             vec![song("b"), song("c"), song("a"), song("d")],

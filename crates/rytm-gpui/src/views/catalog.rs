@@ -14,7 +14,7 @@ use gpui_component::{
 use rytm_core::{CatalogCard, GlassMode, PlaybackStatus, Track};
 
 use super::{
-    library::{render_active_waveform_pill, resolve_active_track_pill, toggle_like},
+    library::{render_active_waveform_pill, resolve_active_track_pill, set_liked},
     palette, stage,
 };
 use crate::{
@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// A list of songs wider than this is hard to read across.
-const SONGS_WIDTH: f32 = 1120.0;
+pub(super) const SONGS_WIDTH: f32 = 1120.0;
 /// About as wide as a card on Home.
 const CARD_WIDTH: f32 = 176.0;
 const CARD_PADDING: f32 = 10.0;
@@ -257,7 +257,7 @@ pub(super) fn subtitle(text: &str) -> String {
         .split('•')
         .map(str::trim)
         .filter(|fact| !fact.is_empty() && !KINDS.contains(fact))
-        .map(|fact| fact.replace("万 人", "万人"))
+        .map(|fact| fact.replace("万 人", "万人").replace(" 曲", "曲"))
         .collect();
     facts.join(" · ")
 }
@@ -601,7 +601,7 @@ fn like_button(
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |app, _, _, cx| {
             cx.stop_propagation();
-            toggle_like(app, track.clone(), cx);
+            set_liked(app, track.clone(), !liked, cx);
         }))
 }
 
@@ -979,7 +979,7 @@ mod tests {
             ("Artist • 27.8M monthly audience", "27.8M monthly audience"),
             (
                 "プレイリスト • YouTube Music • 47 曲",
-                "YouTube Music · 47 曲",
+                "YouTube Music · 47曲",
             ),
             ("アーティスト", ""),
         ] {

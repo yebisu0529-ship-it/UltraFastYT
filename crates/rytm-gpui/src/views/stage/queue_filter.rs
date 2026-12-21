@@ -27,9 +27,9 @@ use rytm_core::Track;
 use super::{active_palette, queue_panel::rows_of};
 use crate::{
     app::UltraFastApp,
-    i18n::Locale,
     icons::{IconName, icon},
     state::PlaybackCommand,
+    views::facts::{song_count, songs_among},
 };
 
 /// Keeps the title, artist and album parts of a search key apart. It is a control character, so
@@ -811,14 +811,11 @@ pub(super) fn frame(
 }
 
 fn status_text(app: &UltraFastApp, total: usize, shown: Option<usize>) -> String {
-    let japanese = matches!(app.store.locale, Locale::Ja);
-    match (shown, japanese) {
-        (None, true) => format!("全 {total} 曲"),
-        (None, false) => format!("{total} tracks"),
-        (Some(0), true) => "一致なし".to_owned(),
-        (Some(0), false) => "No matches".to_owned(),
-        (Some(shown), true) => format!("{total} 曲中 {shown} 件"),
-        (Some(shown), false) => format!("{shown} of {total}"),
+    let locale = app.store.locale;
+    match shown {
+        None => song_count(total, locale),
+        Some(0) => app.store.t("No matches", "一致なし").to_owned(),
+        Some(shown) => songs_among(shown, total, locale),
     }
 }
 

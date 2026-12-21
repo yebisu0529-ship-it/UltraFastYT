@@ -5,7 +5,8 @@
 
 use gpui::{
     AnyElement, Context, Div, ElementId, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    ParentElement, Pixels, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    canvas, div, prelude::FluentBuilder as _, px,
 };
 use rytm_core::{AlbumPage, ArtistRef, MediaSource, Track};
 
@@ -115,29 +116,121 @@ enum Part {
     Text(String),
 }
 
-/// The credited artists on one line. The text size and colour come from around it.
+/// A name as it stands in the line, behind what separates it from the one before.
+struct Word {
+    before: SharedString,
+    text: SharedString,
+    shown: AnyElement,
+}
+
+/// The credited artists on one line. The text size and colour come from around it. A line that is
+/// too long ends like a single text: names stay whole up to the one at the edge, which is cut.
 pub(crate) fn artist_names<'a>(
     id: impl Into<ElementId>,
     credit: impl Into<Credit<'a>>,
     cx: &Context<UltraFastApp>,
 ) -> Stateful<Div> {
-    div()
+    let mut words: Vec<Word> = Vec::new();
+    let mut before = SharedString::default();
+    for (index, part) in credit.into().parts().into_iter().enumerate() {
+        match part {
+            Part::Artist(artist) => words.push(Word {
+                before: std::mem::take(&mut before),
+                text: artist.name.clone().into(),
+                shown: artist_name(("artist", index), artist, cx),
+            }),
+            Part::Text(text) => before = text.into(),
+        }
+    }
+    if !before.is_empty() {
+        words.push(Word {
+            before: SharedString::default(),
+            text: before.clone(),
+            shown: div().truncate().child(before).into_any_element(),
+        });
+    }
+    let line = div()
         .id(id)
+        .relative()
         .min_w_0()
         .flex()
         .overflow_hidden()
-        .whitespace_nowrap()
+        .whitespace_nowrap();
+    if words.len() < 2 {
+        return line.children(words.into_iter().map(|word| word.shown));
+    }
+    let texts: Vec<_> = words
+        .iter()
+        .flat_map(|word| [word.before.clone(), word.text.clone()])
+        .map(|text| div().flex_none().child(text))
+        .collect();
+    // The unseen texts ask for the room of the whole line. What fits is laid out in the room
+    // the line then really has.
+    line.child(div().flex().flex_none().invisible().children(texts))
+        .child(
+            canvas(
+                move |bounds, window, cx| {
+                    let mut line = cut_line(words, bounds.size.width, window);
+                    line.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                    line
+                },
+                |_, mut line, window, cx| line.paint(window, cx),
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+}
+
+fn cut_line(words: Vec<Word>, room: Pixels, window: &Window) -> AnyElement {
+    let style = window.text_style();
+    let size = style.font_size.to_pixels(window.rem_size());
+    let width = |text: &SharedString| {
+        let run = style.to_run(text.len());
+        let system = window.text_system();
+        system.shape_line(text.clone(), size, &[run], None).width
+    };
+    let widths: Vec<_> = words
+        .iter()
+        .map(|word| (width(&word.before), width(&word.text)))
+        .collect();
+    // One wide letter and the "…".
+    let (whole, cut) = fit(&widths, room, size * 2.0);
+    div()
+        .flex()
         .children(
-            credit
-                .into()
-                .parts()
+            words
                 .into_iter()
+                .take(whole + usize::from(cut.is_some()))
                 .enumerate()
-                .map(|(index, part)| match part {
-                    Part::Artist(artist) => artist_name(("artist", index), artist, cx),
-                    Part::Text(text) => div().flex_none().child(text).into_any_element(),
+                .map(|(index, word)| {
+                    let cut = cut.filter(|_| index == whole);
+                    div().flex().flex_none().child(word.before).child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .when_some(cut, |name, room| name.w(room))
+                            .child(word.shown),
+                    )
                 }),
         )
+        .into_any_element()
+}
+
+/// How many words fit whole, and how much of the room the next one gets. `words` are the widths
+/// of what stands before each word and of the word itself. A word with less than `least` to show
+/// is left out together with what stands before it, unless it is the first.
+fn fit(words: &[(Pixels, Pixels)], room: Pixels, least: Pixels) -> (usize, Option<Pixels>) {
+    let mut left = room;
+    for (index, &(before, word)) in words.iter().enumerate() {
+        let room = left - before;
+        // Like every text here, a word less than a pixel too long is not cut.
+        if word > room + px(1.0) {
+            return (index, (index == 0 || room >= least).then_some(room));
+        }
+        left = room - word;
+    }
+    (words.len(), None)
 }
 
 fn artist_name(
@@ -196,6 +289,7 @@ pub(crate) fn open_album(
 }
 
 /// A name that opens a page. The press stops here, so the row or card behind it stays quiet.
+/// It is no Tab stop: the menu of the song leads the keyboard to the same page.
 fn door(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -305,6 +399,26 @@ mod tests {
             "[A|UCa], [B|UCb] & [C|]"
         );
         assert_eq!(read(&track("", artists, None)), "[A|UCa], [B|UCb], [C|]");
+    }
+
+    #[test]
+    fn a_long_line_is_cut_at_its_end_and_never_ends_in_a_separator() {
+        let line = [(0.0, 72.0), (12.0, 48.0), (12.0, 60.0)];
+        let words = line.map(|(before, word)| (px(before), px(word)));
+        let fit = |room: f32| {
+            let (whole, cut) = fit(&words, px(room), px(24.0));
+            (whole, cut.map(f32::from))
+        };
+        for room in [900.0, 204.0, 203.4] {
+            assert_eq!(fit(room), (3, None), "{room}px has room for everyone");
+        }
+        assert_eq!(fit(180.0), (2, Some(36.0)));
+        assert_eq!(fit(160.0), (2, None), "a letter is no name");
+        assert_eq!(fit(132.0), (2, None));
+        assert_eq!(fit(110.0), (1, Some(26.0)));
+        assert_eq!(fit(72.0), (1, None));
+        assert_eq!(fit(50.0), (0, Some(50.0)));
+        assert_eq!(fit(6.0), (0, Some(6.0)), "the first name is always there");
     }
 
     #[test]

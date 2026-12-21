@@ -233,6 +233,7 @@ pub(super) fn play_link(
 }
 
 pub(super) fn play_cloud_playlist(app: &UltraFastApp, id: String, cx: &mut Context<UltraFastApp>) {
+    let pick = app.store.server_state.backend.begin_pick();
     app.run_backend(
         move |backend| async move {
             let playlist = backend.music_playlist(id).await?;
@@ -243,6 +244,7 @@ pub(super) fn play_cloud_playlist(app: &UltraFastApp, id: String, cx: &mut Conte
                 .enqueue(EnqueueRequest {
                     tracks: playlist.tracks,
                     play_now: Some(true),
+                    pick: Some(pick),
                     ..Default::default()
                 })
                 .await
