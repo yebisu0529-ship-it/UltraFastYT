@@ -99,7 +99,7 @@ impl ResultFilter {
     pub(super) fn empty_message(self, store: &AppStore) -> &'static str {
         match self {
             Self::All => store.t("No matches", "一致する結果がありません"),
-            Self::Songs => store.t("No songs match", "一致する楽曲がありません"),
+            Self::Songs => store.t("No songs match", "一致する曲がありません"),
             Self::Albums => store.t("No albums match", "一致するアルバムがありません"),
             Self::Artists => store.t("No artists match", "一致するアーティストがいません"),
             Self::Playlists => store.t("No playlists match", "一致するプレイリストがありません"),
@@ -217,9 +217,8 @@ mod tests {
     use super::{
         super::{
             Action, Listing, SearchKey, SearchResponse, SearchScope, SelectionStep, Source,
-            apply_search_response, highlighted, is_current_search, rows_for_store,
-            submitted_action,
-            tests::{music_response, search_status, test_store, video_response},
+            apply_search_response, is_current_search, rows_for_store, submitted_action,
+            tests::{draw_highlight, music_response, search_status, test_store, video_response},
         },
         ResultFilter::{Albums, All, Artists, Commands, Playlists, Songs, Videos},
         *,
@@ -514,29 +513,30 @@ mod tests {
             videos(&["video", "second"])
         ));
 
-        let rows = rows_for_store(&store);
-        store.palette_search.selected = Some((rows[0].action.clone(), 0));
-        assert!(submitted_action(&store, "test123") == Some(Action::Track("song".into())));
+        draw_highlight(&mut store);
+        assert_eq!(
+            submitted_action(&store, "test123"),
+            Some(Action::Track("song".into()))
+        );
 
         store.palette_search.set_filter(Videos);
-        assert!(submitted_action(&store, "test123") == Some(Action::Video("video".into())));
+        assert_eq!(submitted_action(&store, "test123"), None);
+        draw_highlight(&mut store);
+        assert_eq!(
+            submitted_action(&store, "test123"),
+            Some(Action::Video("video".into()))
+        );
 
-        store.palette_search.selected = Some((Action::Track("song".into()), 0));
         let rows = rows_for_store(&store);
-        let shown = highlighted(&rows, store.palette_search.selected_action()).unwrap();
-        assert!(
-            submitted_action(&store, "test123").as_ref() == Some(&rows[shown].action),
-            "Enter runs the highlighted row"
-        );
-        assert!(
-            rows[shown].action == Action::Video("video".into()),
-            "a row the filter hides is never run"
-        );
-
         store.palette_search.selected = Some((rows[1].action.clone(), 1));
-        assert!(submitted_action(&store, "test123") == Some(Action::Video("second".into())));
+        draw_highlight(&mut store);
+        assert_eq!(
+            submitted_action(&store, "test123"),
+            Some(Action::Video("second".into()))
+        );
 
         store.palette_search.set_filter(All);
+        draw_highlight(&mut store);
         assert!(
             submitted_action(&store, "test123") == Some(Action::Track("song".into())),
             "another filter starts again from its first row"
@@ -607,7 +607,7 @@ mod tests {
 
         for (filter, english, japanese) in [
             (All, "No matches", "一致する結果がありません"),
-            (Songs, "No songs match", "一致する楽曲がありません"),
+            (Songs, "No songs match", "一致する曲がありません"),
             (Videos, "No videos match", "一致する動画がありません"),
             (
                 Playlists,
@@ -765,6 +765,7 @@ mod tests {
             "a matching command is counted before any provider answers"
         );
         store.palette_search.set_filter(Commands);
+        draw_highlight(&mut store);
         assert!(
             submitted_action(&store, "open eq")
                 == Some(Action::Control(ControlAction::Music(MusicView::Eq)))

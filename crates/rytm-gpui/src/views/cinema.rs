@@ -903,25 +903,8 @@ fn submit_search(
     if super::palette::open_link_from_video_search(app, &query, window, cx) {
         return;
     }
-    let generation = app.store.begin_video_search(&query);
     app.dispatch(ControlAction::YouTube(YtView::Search), window, cx);
-    if query.is_empty() {
-        return;
-    }
-    let hide = app.store.cinema_hide_shorts;
-    app.run_backend(
-        move |backend| async move { Ok(backend.youtube_search(query, hide).await) },
-        move |app, result, _| match result {
-            Ok(results) => {
-                app.store.finish_video_search(generation, Some(results));
-            }
-            Err(error) if app.store.finish_video_search(generation, None) => {
-                app.store.toast("error", error.to_string());
-            }
-            Err(_) => {}
-        },
-        cx,
-    );
+    crate::navigation::load_video_search(app, query, cx);
 }
 
 fn pill(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Button {
@@ -2509,8 +2492,9 @@ fn start_video(
     end_gestures_leaving(app, cx);
     app.cinema.update(cx, |ui, _| ui.feedback.clear_seek());
     let requested_id = video.id.clone();
-    app.store.axis = AppAxis::YouTube;
+    app.store.select_axis(AppAxis::YouTube);
     app.store.yt_view = YtView::Cinema;
+    crate::navigation::follow(&mut app.store);
     app.store.last_watch_video_id = None;
     app.store.playback.axis = AppAxis::YouTube;
     app.store.playback.current_track = None;

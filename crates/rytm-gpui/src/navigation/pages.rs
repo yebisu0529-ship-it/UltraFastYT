@@ -92,6 +92,18 @@ impl ArtistVisit {
         }
     }
 
+    pub(super) fn reload(&mut self, request: u64) {
+        if self.known.id.is_empty()
+            && let Some(page) = self.page.ready()
+        {
+            self.known.id.clone_from(&page.id);
+        }
+        self.request = request;
+        self.page = Load::Loading;
+        self.all_songs = None;
+        self.rest.clear();
+    }
+
     pub(crate) fn name(&self) -> &str {
         match self.page.ready() {
             Some(page) if !page.name.is_empty() => &page.name,

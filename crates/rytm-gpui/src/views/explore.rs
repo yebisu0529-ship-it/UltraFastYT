@@ -63,6 +63,7 @@ fn is_explore_response_current(
 
 fn fetch_explore(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
     app.store.explore_loading = true;
+    let remote = app.store.remote_context();
     let request_gen = EXPLORE_REQUEST_GEN
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1);
@@ -93,12 +94,14 @@ fn fetch_explore(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
                 genre: app.store.explore_genre.clone(),
                 genre_params: app.store.explore_genre_params.clone(),
             };
-            if !is_explore_response_current(
-                request_gen,
-                EXPLORE_REQUEST_GEN.load(Ordering::Acquire),
-                &snapshot,
-                &active,
-            ) {
+            if app.store.remote_context() != remote
+                || !is_explore_response_current(
+                    request_gen,
+                    EXPLORE_REQUEST_GEN.load(Ordering::Acquire),
+                    &snapshot,
+                    &active,
+                )
+            {
                 return;
             }
             app.store.explore_loading = false;

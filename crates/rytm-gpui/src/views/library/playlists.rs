@@ -27,7 +27,6 @@ use crate::{
     http_client::{sized_cover_url, track_cover_url},
     i18n::{Locale, Text},
     icons::IconName,
-    state::LibraryTab,
 };
 
 /// Narrower than this, the playlists and the open playlist take turns on the page.
@@ -521,8 +520,7 @@ pub(super) fn cloud(
     let store = &app.store;
     let content = app.content_width(window);
     let split = content >= PLAYLIST_SPLIT_WIDTH;
-    let chosen = ui.read(cx).cloud_selected.clone();
-    let choose = ui.clone();
+    let chosen = store.pages.cloud_selection();
     let picker = picker(
         "cloud-playlist-master",
         content,
@@ -530,14 +528,18 @@ pub(super) fn cloud(
         store.cloud_playlists.len(),
         move |app, index, scale, cx| {
             let playlist = app.store.cloud_playlists.get(index)?;
-            let (id, ui) = (playlist.id.clone(), choose.clone());
-            let open = ui.read(cx).cloud_selected.as_ref() == Some(&id);
+            let id = playlist.id.clone();
+            let open = app
+                .store
+                .pages
+                .cloud_selection()
+                .is_some_and(|visit| visit.id == id);
             let cover = Some(playlist.thumbnail_url.as_str());
             let picture = picture(&id, cover, &[], PICKER_PICTURE, scale, cx);
             let detail = playlist.subtitle.clone().unwrap_or_default();
             let name = playlist.title.clone();
             let row = picker_row(
-                ("cloud-playlist", index),
+                gpui::ElementId::Name(format!("cloud-playlist-{id}").into()),
                 picture,
                 name,
                 detail,
@@ -545,27 +547,27 @@ pub(super) fn cloud(
                 app,
                 cx,
             )
-            .on_click(cx.listener(move |app, _, _, cx| open_cloud(app, &ui, id.clone(), cx)));
+            .on_click(cx.listener(move |app, _, _, cx| {
+                crate::navigation::select_cloud_playlist(app, id.clone(), cx);
+            }));
             Some(row.into_any_element())
         },
         cx,
     );
     let open = chosen.map(|_| {
-        let back = ui.clone();
         let detail = div().when(!split, |detail| {
             detail.child(
                 div().flex().child(
                     back_button("cloud-playlist-back", app).on_click(cx.listener(
-                        move |app, _, _, cx| {
-                            back.update(cx, |state, _| state.cloud_selected = None);
-                            app.store.cloud_playlist = None;
+                        |app, _, _, cx| {
+                            crate::navigation::clear_cloud_playlist(&mut app.store);
                             cx.notify();
                         },
                     )),
                 ),
             )
         });
-        match &store.cloud_playlist {
+        match store.cloud_playlist() {
             Some(playlist) => detail
                 .child(head(TrackList::CloudPlaylist, playlist, app, window, cx))
                 .child(track_list(
@@ -583,47 +585,6 @@ pub(super) fn cloud(
         cx,
     );
     page(split, picker, open, hint)
-}
-
-fn open_cloud(app: &mut UltraFastApp, ui: &Entity<LibraryUi>, id: String, cx: &mut AppCx<'_>) {
-    let request_id = id.clone();
-    let account = app.store.account.clone();
-    let auth_generation = app.store.auth_generation;
-    app.store.cloud_playlist = None;
-    let (revision, request) = ui.update(cx, |state, cx| {
-        state.cloud_request += 1;
-        state.cloud_selected = Some(id.clone());
-        cx.notify();
-        (state.revision, state.cloud_request)
-    });
-    let ui = ui.downgrade();
-    app.run_backend(
-        move |backend| async move { Ok(backend.music_playlist(request_id).await) },
-        move |app, result, cx| {
-            if auth_generation != app.store.auth_generation
-                || app.store.account != account
-                || app.store.library_tab != LibraryTab::CloudPlaylists
-            {
-                return;
-            }
-            let _ = ui.update(cx, |state, _| {
-                if state.revision != revision
-                    || state.cloud_request != request
-                    || state.cloud_selected.as_ref() != Some(&id)
-                {
-                    return;
-                }
-                match result {
-                    Ok(playlist) => app.store.cloud_playlist = Some(playlist),
-                    Err(error) => {
-                        state.cloud_selected = None;
-                        app.store.toast("error", error.to_string());
-                    }
-                }
-            });
-        },
-        cx,
-    );
 }
 
 pub(crate) fn update_playlist(app: &mut UltraFastApp, playlist: Playlist) {
