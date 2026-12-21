@@ -238,6 +238,13 @@ impl Listing {
             .filter_map(|&row| Some((row, tracks.get(row)?)))
     }
 
+    /// The shown tracks in display order, and where the track at `row` of the list stands.
+    pub(super) fn play_order(&self, tracks: &[Track], row: usize) -> (Vec<Track>, usize) {
+        let start = self.rows.iter().position(|&shown| shown == row);
+        let shown = self.rows.iter().filter_map(|&row| tracks.get(row).cloned());
+        (shown.collect(), start.unwrap_or_default())
+    }
+
     /// Count and total length of the shown tracks, such as `128 tracks · 7 hr 42 min`.
     pub(super) fn summary(&self, locale: Locale) -> String {
         let shown = self.rows.len();
@@ -256,35 +263,45 @@ impl Listing {
 
     /// The total length in words, or nothing when no shown track states a length.
     fn length(&self, locale: Locale) -> Option<String> {
-        let seconds = self.duration_ms / 1_000;
-        if seconds == 0 {
-            return None;
-        }
-        let unit = |amount: u64, en: &'static str, ja: &'static str| {
-            format!("{amount} {}", tr_pair(locale, en, ja))
-        };
-        let (hours, minutes) = (seconds / 3_600, seconds / 60 % 60);
-        let length = match (hours, minutes) {
-            (0, 0) => unit(seconds, "sec", "秒"),
-            (0, _) if !seconds.is_multiple_of(60) => format!(
-                "{} {}",
-                unit(minutes, "min", "分"),
-                unit(seconds % 60, "sec", "秒")
-            ),
-            (0, _) => unit(minutes, "min", "分"),
-            (_, 0) => unit(hours, "hr", "時間"),
-            _ => format!(
-                "{} {}",
-                unit(hours, "hr", "時間"),
-                unit(minutes, "min", "分")
-            ),
-        };
+        let length = length_words(self.duration_ms, locale)?;
         Some(if self.untimed == 0 {
             length
         } else {
             format!("{length}{}", tr_pair(locale, "+", "以上"))
         })
     }
+}
+
+/// Count and total length of a whole list.
+pub(super) fn total(tracks: &[Track], locale: Locale) -> String {
+    Listing::of(tracks, &Needle::default(), Order::Source).summary(locale)
+}
+
+/// A length such as `7 hr 42 min`, or nothing when it is under a second.
+pub(super) fn length_words(ms: u64, locale: Locale) -> Option<String> {
+    let seconds = ms / 1_000;
+    if seconds == 0 {
+        return None;
+    }
+    let unit = |amount: u64, en: &'static str, ja: &'static str| {
+        format!("{amount} {}", tr_pair(locale, en, ja))
+    };
+    let (hours, minutes) = (seconds / 3_600, seconds / 60 % 60);
+    Some(match (hours, minutes) {
+        (0, 0) => unit(seconds, "sec", "秒"),
+        (0, _) if !seconds.is_multiple_of(60) => format!(
+            "{} {}",
+            unit(minutes, "min", "分"),
+            unit(seconds % 60, "sec", "秒")
+        ),
+        (0, _) => unit(minutes, "min", "分"),
+        (_, 0) => unit(hours, "hr", "時間"),
+        _ => format!(
+            "{} {}",
+            unit(hours, "hr", "時間"),
+            unit(minutes, "min", "分")
+        ),
+    })
 }
 
 /// Feeds the parts of `track` that filtering, ordering and the total length read.
@@ -383,11 +400,12 @@ impl ListingCache {
     }
 }
 
-/// The line above a track list: its count and total length, and the buttons that order it.
-/// `pick` receives the order a pressed button asks for.
+/// The line above a track list: its count and total length unless the page already says them, and
+/// the buttons that order it. `pick` receives the order a pressed button asks for.
 pub(super) fn header(
     app: &UltraFastApp,
     listing: &Listing,
+    summary: bool,
     order: Order,
     pick: impl Fn(Order, &mut App) + Clone + 'static,
     cx: &AppCx<'_>,
@@ -439,7 +457,7 @@ pub(super) fn header(
                 .truncate()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .child(listing.summary(locale)),
+                .children(summary.then(|| listing.summary(locale))),
         )
         .child(
             div()
@@ -520,6 +538,20 @@ mod tests {
         assert_eq!(rows(&tracks, "", ARTIST_DOWN), [0, 1, 2, 4, 3]);
         assert_eq!(rows(&tracks, "", DURATION_UP), [3, 1, 0, 2, 4]);
         assert_eq!(rows(&tracks, "", DURATION_DOWN), [2, 4, 0, 1, 3]);
+    }
+
+    #[test]
+    fn a_pressed_row_plays_on_in_the_order_on_screen() {
+        let tracks = playlist();
+        let listing = ListingCache::default().sync(&tracks, "", TITLE_UP);
+        let (queue, start) = listing.play_order(&tracks, 4);
+        let titles: Vec<&str> = queue.iter().map(|track| track.title.as_str()).collect();
+        assert_eq!(titles, ["apple", "Banana", "Banana", "Cherry", "アイ"]);
+        assert_eq!(start, 2, "the second copy, not the first one");
+
+        let filtered = ListingCache::default().sync(&tracks, "banana", Order::Source);
+        let (queue, start) = filtered.play_order(&tracks, 2);
+        assert_eq!((queue.len(), start), (2, 0));
     }
 
     #[test]

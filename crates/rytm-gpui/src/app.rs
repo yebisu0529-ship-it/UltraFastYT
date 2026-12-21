@@ -1195,8 +1195,7 @@ impl UltraFastApp {
                 {
                     self.last_ui_controls = None;
                 }
-                self.store.library_tab = tab;
-                self.store.music_view = MusicView::Library;
+                self.store.show_library_tab(tab);
                 if self.store.axis != AppAxis::Music {
                     self.store.axis = AppAxis::Music;
                     self.playback(PlaybackCommand::Axis(AppAxis::Music), cx);
@@ -2241,7 +2240,7 @@ impl UltraFastApp {
                 self.window_focus.focus(window, cx);
                 self.window_action(WindowAction::Show, window, cx);
                 if self.store.pending_hardware_setup && self.store.first_run_hardware_setup_due() {
-                    self.open_hardware_setup(cx);
+                    views::home::first_run::begin(self, cx);
                 }
             }
             WindowAction::ToggleFullscreen => {
@@ -2319,10 +2318,7 @@ impl UltraFastApp {
                                     match target {
                                         ControlAction::Music(v) => app.store.music_view = v,
                                         ControlAction::YouTube(v) => app.store.yt_view = v,
-                                        ControlAction::LibraryTab(t) => {
-                                            app.store.library_tab = t;
-                                            app.store.music_view = MusicView::Library;
-                                        }
+                                        ControlAction::LibraryTab(t) => app.store.show_library_tab(t),
                                         _ => {}
                                     }
                                     cx.notify();

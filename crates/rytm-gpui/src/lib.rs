@@ -323,7 +323,7 @@ fn subscribe(
     });
     cx.spawn_in(window, async move |view, cx| {
         if let Ok((playback, account, output, update, sleep, config)) = initial.await {
-            let _ = cx.update(|_, cx| view.update(cx, |app, cx| {
+            let _ = cx.update(|window, cx| view.update(cx, |app, cx| {
                 if let Ok(playback) = playback {
                     app.store.set_playback(playback);
                     app.sync_lyrics_offset_for_current_track(cx);
@@ -336,7 +336,9 @@ fn subscribe(
                 if let Ok(update) = update { app.store.update_status = update; }
                 if let Ok(sleep) = sleep { app.store.sleep_timer = sleep; }
                 if let Ok(config) = config && config != app.store.config { app.apply_config(config, cx); }
-                if app.store.first_run_hardware_setup_due() { app.open_hardware_setup(cx); }
+                if app.store.first_run_hardware_setup_due() {
+                    cx.on_next_frame(window, |app, _, cx| views::home::first_run::begin(app, cx));
+                }
                 app.sync_theme(cx);
                 cx.notify();
             }));

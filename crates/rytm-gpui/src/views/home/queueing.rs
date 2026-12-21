@@ -17,7 +17,7 @@ use crate::{
 const TITLE_CHARS: usize = 28;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum QueueAction {
+pub(in crate::views) enum QueueAction {
     /// Right after the song that is playing.
     PlayNext,
     /// Behind everything already waiting.
@@ -25,14 +25,14 @@ pub(super) enum QueueAction {
 }
 
 impl QueueAction {
-    pub(super) fn label(self, locale: Locale) -> &'static str {
+    pub(in crate::views) fn label(self, locale: Locale) -> &'static str {
         match self {
             Self::PlayNext => tr_pair(locale, "Play next", "次に再生"),
             Self::AddToEnd => tr_pair(locale, "Add to end of queue", "キューの末尾に追加"),
         }
     }
 
-    pub(super) fn glyph(self) -> IconName {
+    pub(in crate::views) fn glyph(self) -> IconName {
         match self {
             Self::PlayNext => IconName::CornerDownRight,
             Self::AddToEnd => IconName::ListPlus,

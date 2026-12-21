@@ -16,7 +16,7 @@ use tokio::{runtime::Handle, sync::broadcast, task::JoinHandle};
 use crate::{
     GpuiDesktopConfig, WindowAction,
     i18n::{Locale, Text, tr_pair},
-    views::palette::PaletteSearch,
+    views::{home::first_run::SoundCard, palette::PaletteSearch},
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +62,42 @@ pub enum LibraryTab {
     CloudPlaylists,
     CloudHistory,
     Cache,
+}
+
+/// Where a library page reads from. A choice made on one page holds for the others until the
+/// app closes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LibrarySource {
+    #[default]
+    Device,
+    YouTubeMusic,
+}
+
+impl LibraryTab {
+    /// `None` for the pages that exist on this device only.
+    pub fn source(self) -> Option<LibrarySource> {
+        match self {
+            Self::Liked | Self::Playlists | Self::History => Some(LibrarySource::Device),
+            Self::CloudLiked | Self::CloudPlaylists | Self::CloudHistory => {
+                Some(LibrarySource::YouTubeMusic)
+            }
+            Self::Stats | Self::Cache => None,
+        }
+    }
+
+    /// The same page, read from `source`.
+    pub fn from_source(self, source: LibrarySource) -> Self {
+        let on_device = source == LibrarySource::Device;
+        match self {
+            Self::Liked | Self::CloudLiked if on_device => Self::Liked,
+            Self::Liked | Self::CloudLiked => Self::CloudLiked,
+            Self::Playlists | Self::CloudPlaylists if on_device => Self::Playlists,
+            Self::Playlists | Self::CloudPlaylists => Self::CloudPlaylists,
+            Self::History | Self::CloudHistory if on_device => Self::History,
+            Self::History | Self::CloudHistory => Self::CloudHistory,
+            Self::Stats | Self::Cache => self,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -702,6 +738,8 @@ pub struct AppStore {
     pub hardware_setup_applying: bool,
     /// The first-run setup waits for the full window when the app starts as the mini player.
     pub pending_hardware_setup: bool,
+    /// What Home says about the sound on a first start, until it is answered or closed.
+    pub(crate) sound_card: Option<SoundCard>,
     pub talk_translate_open: bool,
     pub(crate) talk_translate_generation: u64,
     pub mini_mode: bool,
@@ -746,6 +784,7 @@ pub struct AppStore {
     pub spectrum_peaks: [f32; 64],
     pub spectrum_smooth: [f32; 64],
     pub library_tab: LibraryTab,
+    pub library_source: LibrarySource,
     pub settings_tab: SettingsTab,
     pub copilot_tab: CopilotTab,
     pub theme_popover_open: bool,
@@ -760,6 +799,10 @@ pub struct AppStore {
     pub eq_live_gains: [f32; 10],
     pub eq_preset_name: String,
     pub home: Option<MusicHomeData>,
+    /// Shelves from this listener's own history, shown above the feed.
+    pub(crate) home_personal: Vec<MusicHomeSection>,
+    /// The latest such shelves, until Home can take them in without moving what is on screen.
+    pub(crate) home_personal_next: Option<Vec<MusicHomeSection>>,
     pub(crate) recommendation_generation: u64,
     pub(crate) home_visibility: RecommendationVisibility,
     pub(crate) discover_visibility: RecommendationVisibility,
@@ -783,6 +826,8 @@ pub struct AppStore {
     pub cache_summary: Option<CacheSummary>,
     pub cloud_liked: Vec<Track>,
     pub cloud_playlists: Vec<MusicShelfPlaylist>,
+    /// The YouTube Music playlist open in the library.
+    pub(crate) cloud_playlist: Option<Playlist>,
     pub cloud_history: Vec<Track>,
     pub yt_home: Option<YouTubeHomeData>,
     pub yt_subs: Vec<ChannelSubscription>,
@@ -877,6 +922,7 @@ impl AppStore {
             hardware_setup_session: 0,
             hardware_setup_applying: false,
             pending_hardware_setup: false,
+            sound_card: None,
             talk_translate_open: false,
             talk_translate_generation: 0,
             mini_mode: cfg.initial_mini,
@@ -928,6 +974,7 @@ impl AppStore {
             spectrum_peaks: [0.0; 64],
             spectrum_smooth: [0.0; 64],
             library_tab: LibraryTab::Liked,
+            library_source: LibrarySource::Device,
             settings_tab: SettingsTab::General,
             copilot_tab: CopilotTab::Samples,
             theme_popover_open: false,
@@ -942,6 +989,8 @@ impl AppStore {
             eq_live_gains: config.eq.bands_db,
             eq_preset_name: config.eq.preset.clone(),
             home: None,
+            home_personal: Vec::new(),
+            home_personal_next: None,
             recommendation_generation: 0,
             home_visibility: Default::default(),
             discover_visibility: Default::default(),
@@ -951,7 +1000,7 @@ impl AppStore {
             explore_country: "JP".to_string(),
             explore_genre: None,
             explore_genre_params: None,
-            discover_mode: "quick_picks".to_string(),
+            discover_mode: "unheard_radar".to_string(),
             discover_mood: None,
             discover_new_artists: false,
             discover_reroll: 0,
@@ -965,6 +1014,7 @@ impl AppStore {
             cache_summary: None,
             cloud_liked: Vec::new(),
             cloud_playlists: Vec::new(),
+            cloud_playlist: None,
             cloud_history: Vec::new(),
             yt_home: None,
             yt_subs: Vec::new(),
@@ -1090,6 +1140,54 @@ impl AppStore {
             || self.cinema_search_status == YtSearchStatus::Loading
             || self.lyrics_loading_for.is_some()
             || self.ai_busy
+    }
+
+    /// Records a like on every copy of the song that is on a page, so all its hearts agree.
+    pub(crate) fn mark_liked(&mut self, id: &str, liked: bool) {
+        let mark = |tracks: &mut [Track]| {
+            for track in tracks.iter_mut().filter(|track| track.id == id) {
+                track.is_liked = liked;
+            }
+        };
+        mark(self.playback.current_track.as_mut_slice());
+        for list in [
+            &mut self.playback.queue.items,
+            &mut self.liked,
+            &mut self.history,
+            &mut self.cloud_liked,
+            &mut self.cloud_history,
+        ] {
+            mark(list);
+        }
+        for playlist in self
+            .playlists
+            .iter_mut()
+            .chain(&mut self.selected_playlist)
+            .chain(&mut self.cloud_playlist)
+        {
+            mark(&mut playlist.tracks);
+        }
+        if let Some(home) = &mut self.home {
+            mark(&mut home.quick_picks);
+        }
+        let feed = self.home.iter_mut().flat_map(|home| &mut home.sections);
+        let personal = self
+            .home_personal
+            .iter_mut()
+            .chain(self.home_personal_next.iter_mut().flatten());
+        for shelf in feed.chain(personal) {
+            mark(&mut shelf.items);
+        }
+        for pick in self.discover.iter_mut().flat_map(|feed| &mut feed.tracks) {
+            mark(std::slice::from_mut(&mut pick.track));
+        }
+    }
+
+    /// Shows a library page. The other pages then open with the same source.
+    pub(crate) fn show_library_tab(&mut self, tab: LibraryTab) {
+        self.library_source = tab.source().unwrap_or(self.library_source);
+        self.library_tab = tab;
+        self.music_view = MusicView::Library;
     }
 
     pub fn close_popovers(&mut self) {
@@ -1604,6 +1702,7 @@ impl AppStore {
         self.account = account;
         self.cloud_liked.clear();
         self.cloud_playlists.clear();
+        self.cloud_playlist = None;
         self.cloud_history.clear();
         self.yt_subs.clear();
         self.yt_watch_later.clear();
@@ -1963,8 +2062,8 @@ impl AppStore {
         self.hardware_setup_session == session
     }
 
-    /// Whether the first-run setup opens now. The mini player holds it back until the window
-    /// grows, and a finished setup drops the wait.
+    /// Whether the first-run setup starts now. Its card needs Home, so the mini player holds it
+    /// back until the window grows, and a finished setup drops the wait.
     pub(crate) fn first_run_hardware_setup_due(&mut self) -> bool {
         let first_run = !self.config.hardware_setup_completed;
         self.pending_hardware_setup = first_run && self.mini_mode;
@@ -2077,10 +2176,19 @@ impl AppStore {
             WsEvent::RecommendationChanged { track, hidden } => {
                 self.recommendation_generation = self.recommendation_generation.wrapping_add(1);
                 if let Some(home) = &self.home {
+                    let personal = self
+                        .home_personal
+                        .iter()
+                        .chain(self.home_personal_next.iter().flatten());
                     let available = home
                         .quick_picks
                         .iter()
-                        .chain(home.sections.iter().flat_map(|section| &section.items))
+                        .chain(
+                            home.sections
+                                .iter()
+                                .chain(personal)
+                                .flat_map(|section| &section.items),
+                        )
                         .any(|t| t.id == track.id);
                     self.home_visibility.change(&track.id, hidden, available);
                 }
@@ -2437,6 +2545,82 @@ pub(crate) mod tests {
         assert!(store.home_visibility.refresh && store.discover_visibility.refresh);
         assert!(store.home.is_some() && store.discover.is_some());
         assert_eq!(store.playback.current_track.as_ref(), Some(&t));
+    }
+
+    #[test]
+    fn a_like_reaches_every_copy_of_the_song_on_any_page_and_no_other_song() {
+        use rytm_core::{
+            DiscoveryFeed, DiscoveryTrack, MusicHomeData, MusicHomeSection, Playlist, Track,
+        };
+
+        let (_rt, mut store) = test_store();
+        let songs = || {
+            ["a", "b"].map(|id| Track {
+                id: id.into(),
+                ..Default::default()
+            })
+        };
+        let shelf = || MusicHomeSection {
+            title: String::new(),
+            items: songs().into(),
+        };
+        let playlist = || Playlist {
+            id: "p".into(),
+            name: "P".into(),
+            description: None,
+            cover_url: None,
+            tracks: songs().into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        store.playback.current_track = Some(songs()[0].clone());
+        store.playback.queue.items = songs().into();
+        store.history = songs().into();
+        store.cloud_history = songs().into();
+        store.playlists = vec![playlist()];
+        store.selected_playlist = Some(playlist());
+        store.cloud_playlist = Some(playlist());
+        store.home = Some(MusicHomeData {
+            quick_picks: songs().into(),
+            sections: vec![shelf()],
+            ..Default::default()
+        });
+        store.home_personal = vec![shelf()];
+        store.discover = Some(DiscoveryFeed {
+            tracks: songs()
+                .map(|track| DiscoveryTrack {
+                    track,
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        });
+
+        let hearts = |store: &AppStore| -> Vec<Vec<bool>> {
+            let home = store.home.as_ref().unwrap();
+            let picks = &store.discover.as_ref().unwrap().tracks;
+            let picks: Vec<Track> = picks.iter().map(|pick| pick.track.clone()).collect();
+            [
+                &store.playback.queue.items,
+                &store.history,
+                &store.cloud_history,
+                &store.playlists[0].tracks,
+                &store.selected_playlist.as_ref().unwrap().tracks,
+                &store.cloud_playlist.as_ref().unwrap().tracks,
+                &home.quick_picks,
+                &home.sections[0].items,
+                &store.home_personal[0].items,
+                &picks,
+            ]
+            .into_iter()
+            .map(|list| list.iter().map(|track| track.is_liked).collect())
+            .collect()
+        };
+        store.mark_liked("a", true);
+        assert!(hearts(&store).iter().all(|list| list == &[true, false]));
+        assert!(store.playback.current_track.as_ref().unwrap().is_liked);
+        store.mark_liked("a", false);
+        assert!(hearts(&store).iter().all(|list| list == &[false, false]));
     }
 
     pub(crate) fn test_store() -> (tokio::runtime::Runtime, AppStore) {

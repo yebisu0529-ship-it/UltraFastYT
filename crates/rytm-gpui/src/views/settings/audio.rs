@@ -368,7 +368,7 @@ pub(super) fn render(app: &UltraFastApp, ui: &gpui::Entity<SettingsUi>, cx: &App
             })
             .child(Button::new("audio-eq").small()
                 .icon(icon(IconName::AudioWaveform))
-                .label(store.t("Open EQ Studio", "EQ Studio を開く"))
+                .label(store.t("Open EQ Studio", "EQ スタジオを開く"))
                 .on_click(cx.listener(|app, _, window, cx| {
                     app.dispatch(ControlAction::CloseOverlay, window, cx);
                     app.dispatch(ControlAction::Music(MusicView::Eq), window, cx);
