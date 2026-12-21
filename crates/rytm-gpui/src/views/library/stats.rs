@@ -19,7 +19,7 @@ use crate::{
     app::UltraFastApp,
     components::{
         names::artist_names,
-        track_menu::{TrackMenuExt as _, TrackPlace},
+        track_menu::{TrackMenuExt as _, TrackPlace, track_menu_button},
     },
     i18n::{Locale, Text},
     navigation,
@@ -177,6 +177,13 @@ pub(super) fn page(app: &UltraFastApp, window: &Window, cx: &mut AppCx<'_>) -> D
                         }),
                 )
                 .child(count(plays(locale, row.play_count)))
+                .child(track_menu_button(
+                    ("stats-track-more", index),
+                    track,
+                    TrackPlace::List,
+                    app,
+                    cx,
+                ))
                 .track_menu(track, TrackPlace::List, app, cx)
         })
         .collect();

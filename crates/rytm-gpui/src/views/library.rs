@@ -42,7 +42,6 @@ type AppCx<'a> = Context<'a, UltraFastApp>;
 
 struct LibraryUi {
     filter: Entity<InputState>,
-    adding: Option<Track>,
     cloud_selected: Option<String>,
     cloud_request: u64,
     loaded: Option<(LibraryTab, Option<(u64, AccountStatus)>)>,
@@ -140,7 +139,6 @@ fn refresh(app: &mut UltraFastApp, ui: &Entity<LibraryUi>, cx: &mut AppCx<'_>) {
     let fetch = auth.as_ref().is_none_or(|(_, account)| account.signed_in);
     let revision = ui.update(cx, |state, _| {
         state.loaded = Some(key);
-        state.adding = None;
         state.cloud_selected = None;
         state.revision += 1;
         state.loading = fetch;
@@ -437,103 +435,34 @@ pub(super) fn render_active_waveform_pill(
         .child(inner)
 }
 
+fn filter_label(app: &UltraFastApp) -> &'static str {
+    app.store.t("Filter liked songs", "高評価した曲を絞り込む")
+}
+
 fn liked(list: TrackList, app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &mut AppCx<'_>) -> Div {
-    let state = ui.read(cx);
-    let mut view = div().flex().flex_col().flex_1().min_h_0().gap_3().child(
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(
-                div().flex_1().min_w(px(200.)).max_w(px(360.)).child(
-                    Input::new(&state.filter).cleanable(true).aria_label(
-                        app.store
-                            .t("Filter liked tracks", "高評価した楽曲を絞り込む"),
-                    ),
-                ),
-            )
-            .children(playlists::start_buttons(list, app, cx)),
-    );
-    if let Some(track) = &state.adding {
-        let dismiss = ui.clone();
-        view = view.child(
-            div()
-                .p_3()
-                .rounded_md()
-                .bg(cx.theme().muted)
-                .child(format!(
-                    "{} · {}",
-                    app.store.t("Add to playlist", "プレイリストに追加"),
-                    track.title
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(app.store.playlists.iter().enumerate().map(
-                            |(index, playlist)| {
-                                let (id, track, ui) =
-                                    (playlist.id.clone(), track.clone(), ui.clone());
-                                let success = app
-                                    .store
-                                    .t("Added to playlist", "プレイリストに追加しました");
-                                Button::new(("liked-target", index))
-                                    .small()
-                                    .label(playlist.name.clone())
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        let (id, track, ui) =
-                                            (id.clone(), track.clone(), ui.clone());
-                                        app.run_backend(
-                                            move |backend| async move {
-                                                backend.add_playlist_track(id, track).await
-                                            },
-                                            move |app, playlist, cx| {
-                                                playlists::update_playlist(app, playlist);
-                                                ui.update(cx, |state, _| state.adding = None);
-                                                app.store.toast("info", success);
-                                            },
-                                            cx,
-                                        );
-                                    }))
-                            },
-                        ))
-                        .when(app.store.playlists.is_empty(), |view| {
-                            view.child(
-                                action(
-                                    "liked-create-playlist",
-                                    app.store.t("Create a playlist", "プレイリストを作成"),
-                                )
-                                .on_click(cx.listener(
-                                    |app, _, window, cx| {
-                                        app.dispatch(
-                                            ControlAction::LibraryTab(LibraryTab::Playlists),
-                                            window,
-                                            cx,
-                                        )
-                                    },
-                                )),
-                            )
-                        })
-                        .child(
-                            action("liked-target-cancel", app.store.t("Cancel", "キャンセル"))
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    dismiss.update(cx, |state, cx| {
-                                        state.adding = None;
-                                        cx.notify();
-                                    });
-                                })),
-                        ),
-                ),
-        );
-    }
+    let filter = Input::new(&ui.read(cx).filter)
+        .cleanable(true)
+        .aria_label(filter_label(app));
+    let head = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(div().flex_1().min_w(px(200.)).max_w(px(360.)).child(filter))
+        .children(playlists::start_buttons(list, app, cx));
     let id = if list == TrackList::Liked {
         "library-liked-list"
     } else {
         "library-cloud-liked"
     };
-    view.child(track_list(list, id, app, ui, cx))
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .gap_3()
+        .child(head)
+        .child(track_list(list, id, app, ui, cx))
 }
 
 fn sign_in_card(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
@@ -762,9 +691,7 @@ pub fn render(
     window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
-    let filter_label = app
-        .store
-        .t("Filter liked tracks", "高評価した楽曲を絞り込む");
+    let filter_label = filter_label(app);
     let ui = crate::navigation::page_state(app, window, cx, |window, cx| {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(filter_label));
         cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
@@ -775,7 +702,6 @@ pub fn render(
         .detach();
         LibraryUi {
             filter,
-            adding: None,
             cloud_selected: None,
             cloud_request: 0,
             loaded: None,

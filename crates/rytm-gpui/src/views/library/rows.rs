@@ -1,7 +1,7 @@
 //! A song in a library list, and the list around it.
 //!
 //! A click on a row plays it. The small buttons keep one order in every list: play next, add to
-//! the end of the queue, like, and then the one thing only this list can do.
+//! the end of the queue, like, and then the menu with everything else.
 
 use gpui::{
     AnyElement, App, Div, ElementId, Entity, InteractiveElement, IntoElement, ObjectFit,
@@ -18,14 +18,14 @@ use rytm_core::Track;
 use super::{
     AppCx, LibraryUi, Start, like_pending,
     listing::{self, Listing, Order},
-    playlists::{PLAYLIST_SPLIT_WIDTH, picker_width, update_playlist},
+    playlists::{PLAYLIST_SPLIT_WIDTH, picker_width},
     render_active_waveform_pill, resolve_active_track_pill, set_liked,
 };
 use crate::{
     app::{ControlAction, UltraFastApp},
     components::{
         names::artist_names,
-        track_menu::{TrackMenuExt as _, TrackPlace},
+        track_menu::{TrackMenuExt as _, TrackPlace, track_menu_button},
     },
     http_client::track_cover_url,
     i18n::Text,
@@ -82,10 +82,12 @@ impl TrackList {
         matches!(self, Self::Liked | Self::CloudLiked)
     }
 
-    fn place(self, store: &AppStore) -> TrackPlace {
+    /// Where the track at `index` of the list's own order is, for its menu.
+    fn place(self, store: &AppStore, index: usize) -> TrackPlace {
         match (self, &store.selected_playlist) {
             (Self::Playlist, Some(playlist)) => TrackPlace::Playlist {
                 id: playlist.id.clone(),
+                index,
             },
             _ => TrackPlace::List,
         }
@@ -236,7 +238,6 @@ struct Rows<'a> {
     list: TrackList,
     listing: &'a Listing,
     layout: RowLayout,
-    ui: &'a Entity<LibraryUi>,
 }
 
 /// `index` is the track's place in the list's own order. It names the row's elements, so focus
@@ -252,7 +253,6 @@ fn list_row(
         list,
         listing,
         layout,
-        ui,
     } = *rows;
     let store = &app.store;
     let locale = store.locale;
@@ -293,47 +293,10 @@ fn list_row(
                 set_liked(app, track.clone(), !liked, cx);
             }))
     };
-    let own_action = match list {
-        TrackList::Liked | TrackList::CloudLiked => {
-            let (track, ui) = (track.clone(), ui.clone());
-            Some(
-                row_button(
-                    ("liked-add", index),
-                    IconName::ListMusic,
-                    store.t("Add to playlist", "プレイリストに追加"),
-                )
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    cx.stop_propagation();
-                    ui.update(cx, |state, cx| {
-                        state.adding = Some(track.clone());
-                        cx.notify();
-                    });
-                })),
-            )
-        }
-        TrackList::Playlist => store.selected_playlist.as_ref().map(|playlist| {
-            // The library removes the first track of the playlist that has this id: this row,
-            // or an identical copy of it that comes earlier.
-            let (playlist_id, track_id) = (playlist.id.clone(), track.id.clone());
-            row_button(
-                ("playlist-remove", index),
-                IconName::X,
-                store.t("Remove from playlist", "リストから外す"),
-            )
-            .on_click(cx.listener(move |app, _, _, cx| {
-                cx.stop_propagation();
-                let (playlist_id, track_id) = (playlist_id.clone(), track_id.clone());
-                app.run_backend(
-                    move |backend| async move {
-                        backend.remove_playlist_track(playlist_id, track_id, None).await
-                    },
-                    |app, playlist, _| update_playlist(app, playlist),
-                    cx,
-                );
-            }))
-        }),
-        TrackList::History | TrackList::CloudPlaylist | TrackList::CloudHistory => None,
-    };
+    let place = list.place(store, index);
+    let menu = track_menu_button(("library-more", index), track, place.clone(), app, cx)
+        .small()
+        .size(px(BUTTON));
 
     let name = format!(
         "{} {} · {}",
@@ -405,8 +368,8 @@ fn list_row(
         .child(queue_button("library-next", QueueAction::PlayNext))
         .child(queue_button("library-queue", QueueAction::AddToEnd))
         .child(like)
-        .children(own_action)
-        .track_menu(track, list.place(store), app, cx)
+        .child(menu)
+        .track_menu(track, place, app, cx)
 }
 
 /// The track list `list`: the buttons that order it and its rows in the chosen order. The rows
@@ -446,7 +409,6 @@ pub(super) fn track_list(
     // A playlist says its count and length under its name.
     let header = listing::header(app, &listing, !list.is_playlist(), order, pick, cx);
     let count = listing.len();
-    let ui = ui.clone();
     div()
         .flex()
         .flex_col()
@@ -475,7 +437,6 @@ pub(super) fn track_list(
                                     app.content_width(window),
                                     window.scale_factor(),
                                 ),
-                                ui: &ui,
                             };
                             listing
                                 .visible(list.tracks(&app.store), range)
@@ -592,7 +553,45 @@ fn empty_list(
 
 #[cfg(test)]
 mod tests {
+    use rytm_core::Playlist;
+
     use super::*;
+    use crate::{
+        state::tests::test_store,
+        views::library::listing::{Column, Direction, ListingCache},
+    };
+
+    #[test]
+    fn a_row_names_its_place_in_the_stored_playlist_in_any_order() {
+        let song = |id: &str, title: &str| Track {
+            id: id.into(),
+            title: title.into(),
+            ..Default::default()
+        };
+        let (_runtime, mut store) = test_store();
+        store.selected_playlist = Some(Playlist {
+            id: "mix".into(),
+            name: "Mix".into(),
+            description: None,
+            cover_url: None,
+            tracks: vec![song("a", "Night"), song("b", "Dawn"), song("a", "Night")],
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+        let list = TrackList::Playlist;
+        let by_title = Order::By(Column::Title, Direction::Ascending);
+        for (order, places) in [(Order::Source, [0, 1, 2]), (by_title, [1, 0, 2])] {
+            let tracks = list.tracks(&store);
+            let listing = ListingCache::default().sync(tracks, "", order);
+            let shown = listing.visible(tracks, 0..3);
+            let shown: Vec<_> = shown.map(|(index, _)| list.place(&store, index)).collect();
+            let stored = places.map(|index| TrackPlace::Playlist {
+                id: "mix".into(),
+                index,
+            });
+            assert_eq!(shown, stored, "{order:?}");
+        }
+    }
 
     #[test]
     fn narrow_rows_leave_room_for_the_title_and_every_button() {

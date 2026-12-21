@@ -289,6 +289,7 @@ pub(crate) fn open_album(
 }
 
 /// A name that opens a page. The press stops here, so the row or card behind it stays quiet.
+/// It is no Tab stop: the menu of the song leads the keyboard to the same page.
 fn door(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,

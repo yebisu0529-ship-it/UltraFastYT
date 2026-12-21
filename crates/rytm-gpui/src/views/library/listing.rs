@@ -604,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_copy_of_a_duplicate_drops_one_row_and_keeps_the_rest_on_their_tracks() {
+    fn removing_a_copy_of_a_duplicate_drops_its_row_and_keeps_the_rest_on_their_tracks() {
         let mut tracks = playlist();
         let mut cache = ListingCache::default();
         let listing = cache.sync(&tracks, "", TITLE_DOWN);
@@ -613,22 +613,15 @@ mod tests {
             .next()
             .expect("the second copy is the fourth row");
         assert_eq!((index, pressed.id.as_str()), (4, "dup"));
-
-        // The library database removes the first track of the playlist that has the id.
-        let id = pressed.id.clone();
-        let first = tracks
-            .iter()
-            .position(|track| track.id == id)
-            .expect("the playlist holds the track");
-        tracks.remove(first);
+        tracks.remove(index);
 
         let listing = cache.sync(&tracks, "", TITLE_DOWN);
         assert_eq!(
             drawn(&listing, &tracks, 0..listing.len()),
             [
-                (2, "アイ".to_owned()),
+                (3, "アイ".to_owned()),
                 (0, "Cherry".to_owned()),
-                (3, "Banana".to_owned()),
+                (2, "Banana".to_owned()),
                 (1, "apple".to_owned()),
             ]
         );
