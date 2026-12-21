@@ -257,7 +257,7 @@ pub(super) fn subtitle(text: &str) -> String {
         .split('•')
         .map(str::trim)
         .filter(|fact| !fact.is_empty() && !KINDS.contains(fact))
-        .map(|fact| fact.replace("万 人", "万人"))
+        .map(|fact| fact.replace("万 人", "万人").replace(" 曲", "曲"))
         .collect();
     facts.join(" · ")
 }
@@ -979,7 +979,7 @@ mod tests {
             ("Artist • 27.8M monthly audience", "27.8M monthly audience"),
             (
                 "プレイリスト • YouTube Music • 47 曲",
-                "YouTube Music · 47 曲",
+                "YouTube Music · 47曲",
             ),
             ("アーティスト", ""),
         ] {

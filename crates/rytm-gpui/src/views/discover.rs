@@ -27,6 +27,7 @@ use crate::{
 };
 
 use super::{
+    catalog,
     explore::play_mix,
     home::{SongStyle, activate, over_the_text, song_actions},
     recommendations,
@@ -49,7 +50,8 @@ const MOODS: &[(Option<&str>, &str, &str)] = &[
     (Some("energy"), "Energy", "エナジー"),
 ];
 
-fn mood_name(key: &str, locale: Locale) -> Option<&'static str> {
+/// A mood in words. `None` for a key that names no mood, such as "all".
+pub(super) fn mood_name(key: &str, locale: Locale) -> Option<&'static str> {
     MOODS
         .iter()
         .find(|(mood, ..)| *mood == Some(key))
@@ -338,7 +340,7 @@ fn mix_card(
         }
     });
     let mood = mood_name(&mix.mood, style.locale);
-    let (title, subtitle) = (mix.title.clone(), mix.subtitle.clone());
+    let (title, subtitle) = (mix.title.clone(), catalog::subtitle(&mix.subtitle));
     div()
         .id(("discover-mix-card", idx))
         .key_context(SHORTCUT_CONTEXT)
@@ -466,7 +468,7 @@ pub fn render(
         .filter(|f| f.excluded_known_count > 0)
         .map(|f| match app.store.locale {
             Locale::En => format!("{} songs you know left out", f.excluded_known_count),
-            Locale::Ja => format!("聴いた曲 {} 曲を除外", f.excluded_known_count),
+            Locale::Ja => format!("聴いた{}曲を除外", f.excluded_known_count),
         });
 
     let other_songs = app.store.t("Show other songs", "ほかの曲を見る");

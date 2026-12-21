@@ -2072,7 +2072,7 @@ pub fn render(
                             .flex_none()
                             .text_xs()
                             .text_color(fg_muted)
-                            .child(format!("{} {}", pick_count, app.store.t("tracks", "曲"))),
+                            .child(super::facts::song_count(pick_count, app.store.locale)),
                     ),
             )
             .child(

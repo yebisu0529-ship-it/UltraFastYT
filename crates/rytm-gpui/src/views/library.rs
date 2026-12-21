@@ -36,6 +36,7 @@ mod rows;
 mod stats;
 
 use listing::{ListingCache, Order};
+use playlists::Summaries;
 use rows::{TrackList, track_list};
 
 type AppCx<'a> = Context<'a, UltraFastApp>;
@@ -53,6 +54,7 @@ struct LibraryUi {
     cloud_scroll: UniformListScrollHandle,
     orders: HashMap<TrackList, Order>,
     listing: ListingCache,
+    summaries: Summaries,
 }
 
 impl LibraryUi {
@@ -713,6 +715,7 @@ pub fn render(
             cloud_scroll: UniformListScrollHandle::new(),
             orders: HashMap::new(),
             listing: ListingCache::default(),
+            summaries: Summaries::default(),
         }
     });
     refresh(app, &ui, cx);

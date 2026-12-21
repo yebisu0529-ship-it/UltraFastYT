@@ -25,7 +25,7 @@ use super::AppCx;
 use crate::{
     app::UltraFastApp,
     i18n::{Locale, tr_pair},
-    views::stage::queue_filter::fold,
+    views::{facts::Songs, stage::queue_filter::fold},
 };
 
 /// A property of a track that a list can be ordered by.
@@ -176,10 +176,8 @@ pub(super) struct Listing {
     rows: Rc<[usize]>,
     /// Tracks in the source list, shown or not.
     total: usize,
-    /// Summed length of the shown tracks that state one.
-    duration_ms: u64,
-    /// Shown tracks that state no length. They make the sum a lower bound.
-    untimed: usize,
+    /// What the shown tracks add up to.
+    songs: Songs,
 }
 
 impl Listing {
@@ -201,14 +199,11 @@ impl Listing {
                 });
             }
         }
-        let lengths = rows.iter().map(|&row| tracks[row].duration_ms);
-        let duration_ms = lengths.clone().fold(0, u64::saturating_add);
-        let untimed = lengths.filter(|&ms| ms == 0).count();
+        let songs = Songs::of(rows.iter().map(|&row| tracks[row].duration_ms));
         Self {
             rows: rows.into(),
             total: tracks.len(),
-            duration_ms,
-            untimed,
+            songs,
         }
     }
 
@@ -245,63 +240,14 @@ impl Listing {
         (shown.collect(), start.unwrap_or_default())
     }
 
-    /// Count and total length of the shown tracks, such as `128 tracks · 7 hr 42 min`.
+    /// Count and total length of the shown tracks.
     pub(super) fn summary(&self, locale: Locale) -> String {
-        let shown = self.rows.len();
-        let count = match (shown == self.total, locale) {
-            (true, Locale::En) if shown == 1 => "1 track".to_owned(),
-            (true, Locale::En) => format!("{shown} tracks"),
-            (true, Locale::Ja) => format!("全 {shown} 曲"),
-            (false, Locale::En) => format!("{shown} of {}", self.total),
-            (false, Locale::Ja) => format!("{} 曲中 {shown} 件", self.total),
-        };
-        match self.length(locale) {
-            Some(length) => format!("{count} · {length}"),
-            None => count,
+        if self.rows.len() == self.total {
+            self.songs.facts(locale)
+        } else {
+            self.songs.facts_among(self.total, locale)
         }
     }
-
-    /// The total length in words, or nothing when no shown track states a length.
-    fn length(&self, locale: Locale) -> Option<String> {
-        let length = length_words(self.duration_ms, locale)?;
-        Some(if self.untimed == 0 {
-            length
-        } else {
-            format!("{length}{}", tr_pair(locale, "+", "以上"))
-        })
-    }
-}
-
-/// Count and total length of a whole list.
-pub(super) fn total(tracks: &[Track], locale: Locale) -> String {
-    Listing::of(tracks, &Needle::default(), Order::Source).summary(locale)
-}
-
-/// A length such as `7 hr 42 min`, or nothing when it is under a second.
-pub(super) fn length_words(ms: u64, locale: Locale) -> Option<String> {
-    let seconds = ms / 1_000;
-    if seconds == 0 {
-        return None;
-    }
-    let unit = |amount: u64, en: &'static str, ja: &'static str| {
-        format!("{amount} {}", tr_pair(locale, en, ja))
-    };
-    let (hours, minutes) = (seconds / 3_600, seconds / 60 % 60);
-    Some(match (hours, minutes) {
-        (0, 0) => unit(seconds, "sec", "秒"),
-        (0, _) if !seconds.is_multiple_of(60) => format!(
-            "{} {}",
-            unit(minutes, "min", "分"),
-            unit(seconds % 60, "sec", "秒")
-        ),
-        (0, _) => unit(minutes, "min", "分"),
-        (_, 0) => unit(hours, "hr", "時間"),
-        _ => format!(
-            "{} {}",
-            unit(hours, "hr", "時間"),
-            unit(minutes, "min", "分")
-        ),
-    })
 }
 
 /// Feeds the parts of `track` that filtering, ordering and the total length read.
@@ -639,8 +585,8 @@ mod tests {
 
         let listing = ListingCache::default().sync(&tracks, "yuki", DURATION_DOWN);
         assert_eq!((listing.len(), listing.total()), (2, 5));
-        assert_eq!(listing.summary(Locale::En), "2 of 5 · 10 min");
-        assert_eq!(listing.summary(Locale::Ja), "5 曲中 2 件 · 10 分");
+        assert_eq!(listing.summary(Locale::En), "2 of 5 songs · 10 min");
+        assert_eq!(listing.summary(Locale::Ja), "5曲中2曲 · 10分");
     }
 
     #[test]
@@ -699,56 +645,10 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_counts_tracks_and_adds_up_their_length_in_both_languages() {
-        let summary = |tracks: &[Track], locale| {
-            ListingCache::default()
-                .sync(tracks, "", Order::Source)
-                .summary(locale)
-        };
-        let tracks = playlist();
-        assert_eq!(summary(&tracks, Locale::En), "5 tracks · 15 min 50 sec");
-        assert_eq!(summary(&tracks, Locale::Ja), "全 5 曲 · 15 分 50 秒");
-
-        let one = [track("a", "A", "x", 185)];
-        assert_eq!(summary(&one, Locale::En), "1 track · 3 min 5 sec");
-        assert_eq!(summary(&one, Locale::Ja), "全 1 曲 · 3 分 5 秒");
-
-        let long = [track("a", "A", "x", 3_600), track("b", "B", "x", 1_859)];
-        assert_eq!(summary(&long, Locale::En), "2 tracks · 1 hr 30 min");
-        assert_eq!(summary(&long, Locale::Ja), "全 2 曲 · 1 時間 30 分");
-
-        let whole_hours = [track("a", "A", "x", 7_200)];
-        assert_eq!(summary(&whole_hours, Locale::En), "1 track · 2 hr");
-        assert_eq!(summary(&whole_hours, Locale::Ja), "全 1 曲 · 2 時間");
-
-        let short = [track("a", "A", "x", 45)];
-        assert_eq!(summary(&short, Locale::En), "1 track · 45 sec");
-        assert_eq!(summary(&short, Locale::Ja), "全 1 曲 · 45 秒");
-    }
-
-    #[test]
-    fn the_summary_says_when_the_total_length_is_a_lower_bound_or_unknown() {
-        let summary = |tracks: &[Track], locale| {
-            ListingCache::default()
-                .sync(tracks, "", Order::Source)
-                .summary(locale)
-        };
-        let partly = [track("a", "A", "x", 40), track("b", "B", "x", 0)];
-        assert_eq!(summary(&partly, Locale::En), "2 tracks · 40 sec+");
-        assert_eq!(summary(&partly, Locale::Ja), "全 2 曲 · 40 秒以上");
-
-        let unknown = [track("a", "A", "x", 0), track("b", "B", "x", 0)];
-        assert_eq!(summary(&unknown, Locale::En), "2 tracks");
-        assert_eq!(summary(&unknown, Locale::Ja), "全 2 曲");
-
-        let absurd = [
-            Track {
-                duration_ms: u64::MAX,
-                ..track("a", "A", "x", 0)
-            },
-            track("b", "B", "x", 60),
-        ];
-        assert!(summary(&absurd, Locale::En).starts_with("2 tracks · "));
+    fn the_summary_of_a_whole_list_counts_every_track() {
+        let listing = ListingCache::default().sync(&playlist(), "", TITLE_DOWN);
+        assert_eq!(listing.summary(Locale::En), "5 songs · 16 min");
+        assert_eq!(listing.summary(Locale::Ja), "5曲 · 16分");
     }
 
     #[test]

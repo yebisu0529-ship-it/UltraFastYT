@@ -1,7 +1,7 @@
 //! The playlist pages: every playlist with its picture, and the open one with its cover, its
 //! length and the ways to start it. Playlists of this device and of YouTube Music look the same.
 
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf, rc::Rc};
 
 use gpui::{
     Anchor, AnyElement, AppContext as _, Div, ElementId, Entity, FontWeight, InteractiveElement,
@@ -18,16 +18,17 @@ use rytm_core::{Playlist, Track};
 use rytm_server::ExportFormat;
 
 use super::{
-    AppCx, LibraryUi, Start, listing, play_list, random_below,
+    AppCx, LibraryUi, Start, play_list, random_below,
     rows::{TrackList, empty, pressable, track_list},
 };
 use crate::{
     app::UltraFastApp,
     components::cover_flow::missing_cover,
     http_client::{sized_cover_url, track_cover_url},
-    i18n::{Locale, Text},
+    i18n::Text,
     icons::IconName,
     state::LibraryTab,
+    views::{catalog::subtitle, facts::Songs},
 };
 
 /// Narrower than this, the playlists and the open playlist take turns on the page.
@@ -43,14 +44,44 @@ pub(super) fn picker_width(content: f32) -> f32 {
     (content * 0.25).clamp(248.0, 340.0)
 }
 
+/// What a playlist shows of its songs.
+#[derive(Clone)]
+struct Summary {
+    /// Places of the songs whose covers stand for the playlist.
+    covers: Rc<[usize]>,
+    songs: Songs,
+}
+
+/// The summaries of the playlists on the page. The songs of a playlist are only read again
+/// when it has changed.
+#[derive(Default)]
+pub(super) struct Summaries(HashMap<String, (String, Summary)>);
+
+impl Summaries {
+    fn of(&mut self, playlist: &Playlist) -> Summary {
+        if let Some((updated_at, summary)) = self.0.get(&playlist.id)
+            && *updated_at == playlist.updated_at
+        {
+            return summary.clone();
+        }
+        let summary = Summary {
+            covers: collage(&playlist.tracks).into(),
+            songs: Songs::of(playlist.tracks.iter().map(|track| track.duration_ms)),
+        };
+        let read = (playlist.updated_at.clone(), summary.clone());
+        self.0.insert(playlist.id.clone(), read);
+        summary
+    }
+}
+
 /// The songs whose covers stand for a playlist that has none: four different covers, or the
 /// first one alone.
-fn collage(tracks: &[Track]) -> Vec<&Track> {
-    let mut covers: Vec<&Track> = Vec::new();
-    for track in tracks {
-        let url = track.thumbnail_url.trim();
-        if !url.is_empty() && !covers.iter().any(|seen| seen.thumbnail_url.trim() == url) {
-            covers.push(track);
+fn collage(tracks: &[Track]) -> Vec<usize> {
+    let url = |song: usize| tracks[song].thumbnail_url.trim();
+    let mut covers: Vec<usize> = Vec::new();
+    for song in 0..tracks.len() {
+        if !url(song).is_empty() && !covers.iter().any(|&seen| url(seen) == url(song)) {
+            covers.push(song);
         }
         if covers.len() == 4 {
             return covers;
@@ -60,14 +91,21 @@ fn collage(tracks: &[Track]) -> Vec<&Track> {
     covers
 }
 
-fn picture(
-    id: &str,
-    cover: Option<&str>,
-    tracks: &[Track],
-    side: f32,
-    scale: f32,
-    cx: &AppCx<'_>,
-) -> Div {
+/// The playlist's own cover, or those of its songs.
+fn covers(playlist: &Playlist, summary: &Summary, side: f32, scale: f32) -> Vec<String> {
+    let own = playlist.cover_url.as_deref();
+    if let Some(own) = own.and_then(|cover| sized_cover_url(cover, side, scale)) {
+        return vec![own];
+    }
+    let songs = &summary.covers;
+    let part = if songs.len() == 4 { side / 2.0 } else { side };
+    let songs = songs.iter().filter_map(|&song| playlist.tracks.get(song));
+    songs
+        .filter_map(|track| track_cover_url(track, part, scale))
+        .collect()
+}
+
+fn picture(id: &str, covers: Vec<String>, side: f32, cx: &AppCx<'_>) -> Div {
     let theme = cx.theme();
     let frame = div()
         .size(px(side))
@@ -77,17 +115,6 @@ fn picture(
         .rounded(px((side * 0.08).clamp(6.0, 10.0)))
         .overflow_hidden()
         .bg(theme.muted);
-    let covers: Vec<String> = match cover.and_then(|cover| sized_cover_url(cover, side, scale)) {
-        Some(own) => vec![own],
-        None => {
-            let songs = collage(tracks);
-            let part = if songs.len() == 4 { side / 2.0 } else { side };
-            songs
-                .into_iter()
-                .filter_map(|track| track_cover_url(track, part, scale))
-                .collect()
-        }
-    };
     if covers.is_empty() {
         return frame.child(missing_cover(id));
     }
@@ -98,14 +125,6 @@ fn picture(
             .flex_none()
             .child(img(url).size_full().object_fit(ObjectFit::Cover))
     }))
-}
-
-fn song_count(locale: Locale, songs: usize) -> String {
-    match (locale, songs) {
-        (Locale::Ja, _) => format!("{songs} 曲"),
-        (Locale::En, 1) => "1 track".to_owned(),
-        (Locale::En, _) => format!("{songs} tracks"),
-    }
 }
 
 fn picker_row(
@@ -255,6 +274,7 @@ fn radio_button(list: TrackList, app: &UltraFastApp, cx: &AppCx<'_>) -> Button {
 fn head(
     list: TrackList,
     playlist: &Playlist,
+    summary: &Summary,
     app: &UltraFastApp,
     window: &Window,
     cx: &AppCx<'_>,
@@ -264,19 +284,13 @@ fn head(
     let content = app.content_width(window);
     let roomy = content >= 900.0 && window.viewport_size().height >= px(640.0);
     let side = if roomy { PICTURE } else { SMALL_PICTURE };
+    let covers = covers(playlist, summary, side, window.scale_factor());
     div()
         .flex_none()
         .flex()
         .items_center()
         .gap_4()
-        .child(picture(
-            &playlist.id,
-            playlist.cover_url.as_deref(),
-            &playlist.tracks,
-            side,
-            window.scale_factor(),
-            cx,
-        ))
+        .child(picture(&playlist.id, covers, side, cx))
         .child(
             div()
                 .flex_1()
@@ -315,7 +329,7 @@ fn head(
                     div()
                         .text_sm()
                         .text_color(muted)
-                        .child(listing::total(&playlist.tracks, store.locale)),
+                        .child(summary.songs.facts(store.locale)),
                 )
                 .child(
                     div()
@@ -444,24 +458,26 @@ pub(super) fn local(
                     cx.listener(move |app, _, window, cx| create_playlist(app, &input, window, cx)),
                 ),
         );
+    let state = ui.clone();
     let picker = picker(
         "library-playlist-master",
         content,
         Some(new_playlist),
         store.playlists.len(),
-        |app, index, scale, cx| {
+        move |app, index, scale, cx| {
             let playlist = app.store.playlists.get(index)?;
             let id = playlist.id.clone();
             let open = app.store.selected_playlist_id.as_ref() == Some(&id);
-            let cover = playlist.cover_url.as_deref();
-            let picture = picture(&id, cover, &playlist.tracks, PICKER_PICTURE, scale, cx);
-            let songs = song_count(app.store.locale, playlist.tracks.len());
+            let summary = state.update(cx, |state, _| state.summaries.of(playlist));
+            let covers = covers(playlist, &summary, PICKER_PICTURE, scale);
+            let picture = picture(&id, covers, PICKER_PICTURE, cx);
+            let facts = summary.songs.facts(app.store.locale);
             let name = playlist.name.clone();
             let row = picker_row(
                 ("playlist-select", index),
                 picture,
                 name,
-                songs,
+                facts,
                 open,
                 app,
                 cx,
@@ -478,6 +494,7 @@ pub(super) fn local(
         cx,
     );
     let open = store.selected_playlist.as_ref().map(|playlist| {
+        let summary = ui.update(cx, |state, _| state.summaries.of(playlist));
         div()
             .when(!split, |detail| {
                 detail.child(
@@ -493,7 +510,14 @@ pub(super) fn local(
                         ))),
                 )
             })
-            .child(head(TrackList::Playlist, playlist, app, window, cx))
+            .child(head(
+                TrackList::Playlist,
+                playlist,
+                &summary,
+                app,
+                window,
+                cx,
+            ))
             .child(track_list(
                 TrackList::Playlist,
                 format!("library-playlist-tracks-{}", playlist.id),
@@ -532,15 +556,16 @@ pub(super) fn cloud(
             let playlist = app.store.cloud_playlists.get(index)?;
             let (id, ui) = (playlist.id.clone(), choose.clone());
             let open = ui.read(cx).cloud_selected.as_ref() == Some(&id);
-            let cover = Some(playlist.thumbnail_url.as_str());
-            let picture = picture(&id, cover, &[], PICKER_PICTURE, scale, cx);
-            let detail = playlist.subtitle.clone().unwrap_or_default();
+            let cover = sized_cover_url(&playlist.thumbnail_url, PICKER_PICTURE, scale);
+            let covers = cover.into_iter().collect();
+            let picture = picture(&id, covers, PICKER_PICTURE, cx);
+            let detail = playlist.subtitle.as_deref().map(subtitle);
             let name = playlist.title.clone();
             let row = picker_row(
                 ("cloud-playlist", index),
                 picture,
                 name,
-                detail,
+                detail.unwrap_or_default(),
                 open,
                 app,
                 cx,
@@ -566,15 +591,19 @@ pub(super) fn cloud(
             )
         });
         match &store.cloud_playlist {
-            Some(playlist) => detail
-                .child(head(TrackList::CloudPlaylist, playlist, app, window, cx))
-                .child(track_list(
-                    TrackList::CloudPlaylist,
-                    format!("library-cloud-playlist-{}", playlist.id),
-                    app,
-                    ui,
-                    cx,
-                )),
+            Some(playlist) => {
+                let list = TrackList::CloudPlaylist;
+                let summary = ui.update(cx, |state, _| state.summaries.of(playlist));
+                detail
+                    .child(head(list, playlist, &summary, app, window, cx))
+                    .child(track_list(
+                        list,
+                        format!("library-cloud-playlist-{}", playlist.id),
+                        app,
+                        ui,
+                        cx,
+                    ))
+            }
             None => detail.child(empty(store.tr(Text::Loading), cx)),
         }
     });
@@ -851,11 +880,9 @@ mod tests {
             .collect()
     }
 
-    fn shown(covers: &[&str]) -> Vec<String> {
-        collage(&songs(covers))
-            .into_iter()
-            .map(|track| track.thumbnail_url.clone())
-            .collect()
+    fn shown<'a>(covers: &[&'a str]) -> Vec<&'a str> {
+        let songs = collage(&songs(covers));
+        songs.into_iter().map(|song| covers[song]).collect()
     }
 
     #[test]
@@ -867,6 +894,30 @@ mod tests {
         assert_eq!(shown(&["", "a", "b", "a", "c"]), ["a"]);
         assert!(shown(&["", " "]).is_empty());
         assert!(shown(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_songs_of_a_playlist_are_read_once_until_it_changes() {
+        let mut playlist = Playlist {
+            id: "mix".into(),
+            name: "Mix".into(),
+            description: None,
+            cover_url: None,
+            tracks: songs(&["a", "b", "c", "d"]),
+            created_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+        };
+        let mut summaries = Summaries::default();
+        let first = summaries.of(&playlist);
+        for _ in 0..3 {
+            assert!(Rc::ptr_eq(&first.covers, &summaries.of(&playlist).covers));
+        }
+
+        playlist.tracks.remove(0);
+        playlist.updated_at = "2026-12-22T00:00:00Z".into();
+        let changed = summaries.of(&playlist);
+        assert_eq!(*changed.covers, [0], "three covers make no picture of four");
+        assert_eq!(changed.songs, Songs::of([0; 3]));
     }
 
     #[test]

@@ -15,13 +15,18 @@ use crate::{
         track_menu::{TrackPlace, queue_track, track_menu_button, with_track_menu},
     },
     http_client::sized_cover_url,
-    i18n::{Locale, Text},
+    i18n::Text,
     icons::{IconName, icon},
     navigation,
     theme::RytmThemePalette,
 };
 
-use super::home::queueing::QueueAction;
+use super::{
+    catalog::subtitle,
+    discover::mood_name,
+    facts::song_count,
+    home::queueing::QueueAction,
+};
 
 const COUNTRIES: &[(&str, &str, &str)] = &[
     ("JP", "JP · Japan", "JP · 日本"),
@@ -761,13 +766,12 @@ pub fn render(
                 .child(div().flex().flex_wrap().gap_3().children(
                     mixes.into_iter().take(12).enumerate().map(|(i, mix)| {
                         let art = sized_cover_url(&mix.thumbnail_url, 184.0, scale);
-                        let mood = mix.mood.clone();
-                        let count_badge = mix.track_count_hint.map(|n| match app.store.locale {
-                            Locale::En => format!("{n} tracks"),
-                            Locale::Ja => format!("{n}曲"),
-                        });
+                        let mood = mood_name(&mix.mood, app.store.locale);
+                        let count_badge = mix
+                            .track_count_hint
+                            .map(|songs| song_count(songs as usize, app.store.locale));
                         let title = mix.title.clone();
-                        let sub = mix.subtitle.clone();
+                        let sub = subtitle(&mix.subtitle);
                         let mix_click = mix;
                         div()
                             .id(("explore-mix-card", i))
@@ -840,7 +844,7 @@ pub fn render(
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(
+                                    .children(mood.map(|mood| {
                                         div()
                                             .px_1p5()
                                             .py(px(1.0))
@@ -848,8 +852,8 @@ pub fn render(
                                             .bg(accent2.alpha(0.16))
                                             .text_xs()
                                             .text_color(accent2)
-                                            .child(mood),
-                                    )
+                                            .child(mood)
+                                    }))
                                     .when_some(count_badge, |row, b| {
                                         row.child(div().text_xs().text_color(fg_muted).child(b))
                                     }),

@@ -511,7 +511,7 @@ fn empty_list(
             )
         }
     } else {
-        return div().child(empty(store.t("No tracks yet", "楽曲がありません"), cx));
+        return div().child(empty(store.t("No songs yet", "曲がありません"), cx));
     };
     div()
         .flex()

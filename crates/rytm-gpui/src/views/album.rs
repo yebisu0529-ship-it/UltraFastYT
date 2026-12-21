@@ -10,7 +10,10 @@ use gpui_component::{Disableable as _, button::Button};
 use rytm_core::{AlbumPage, Track};
 use rytm_server::EnqueueRequest;
 
-use super::catalog::{self, Lead, Look, Shape, SongRow};
+use super::{
+    catalog::{self, Lead, Look, Shape, SongRow},
+    facts::Songs,
+};
 use crate::{
     app::UltraFastApp,
     components::names::{self, Credit},
@@ -125,36 +128,13 @@ fn facts(
 
 /// "2020 · アルバム · 14曲 · 48分", without what is not known.
 fn summary(year: Option<&str>, kind: Option<&str>, lengths: &[u64], locale: Locale) -> String {
-    let count = (!lengths.is_empty()).then(|| match (locale, lengths.len()) {
-        (Locale::En, 1) => "1 song".to_owned(),
-        (Locale::En, count) => format!("{count} songs"),
-        (Locale::Ja, count) => format!("{count}曲"),
-    });
-    let total = (!lengths.contains(&0) && !lengths.is_empty())
-        .then(|| total_time(lengths.iter().sum(), locale));
-    [
-        year.map(str::to_owned),
-        kind.map(str::to_owned),
-        count,
-        total,
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|part| !part.trim().is_empty())
-    .collect::<Vec<_>>()
-    .join(" · ")
-}
-
-fn total_time(ms: u64, locale: Locale) -> String {
-    let minutes = ((ms + 30_000) / 60_000).max(1);
-    match (locale, minutes / 60, minutes % 60) {
-        (Locale::En, 0, minutes) => format!("{minutes} min"),
-        (Locale::En, hours, 0) => format!("{hours} hr"),
-        (Locale::En, hours, minutes) => format!("{hours} hr {minutes} min"),
-        (Locale::Ja, 0, minutes) => format!("{minutes}分"),
-        (Locale::Ja, hours, 0) => format!("{hours}時間"),
-        (Locale::Ja, hours, minutes) => format!("{hours}時間{minutes}分"),
-    }
+    let songs = (!lengths.is_empty()).then(|| Songs::of(lengths.iter().copied()).facts(locale));
+    [year.map(str::to_owned), kind.map(str::to_owned), songs]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn actions(
@@ -165,7 +145,7 @@ fn actions(
     cx: &Context<UltraFastApp>,
 ) -> Vec<Button> {
     let store = &app.store;
-    if playable(page, 0).0.is_empty() {
+    if !page.tracks.iter().any(|row| row.playable) {
         return Vec::new();
     }
     let action = if look.has_room_for_labels() {
@@ -375,23 +355,10 @@ mod tests {
         );
         assert_eq!(
             summary(None, Some("Single"), &[214_000, 0], Locale::En),
-            "Single · 2 songs",
-            "a length is only told when every song has one"
+            "Single · 2 songs · 3 min+",
+            "a song without a length makes the time a lower bound"
         );
         assert_eq!(summary(None, None, &[], Locale::Ja), "");
-    }
-
-    #[test]
-    fn long_albums_are_told_in_hours() {
-        for (ms, en, ja) in [
-            (20_000, "1 min", "1分"),
-            (59 * 60_000, "59 min", "59分"),
-            (60 * 60_000, "1 hr", "1時間"),
-            (134 * 60_000, "2 hr 14 min", "2時間14分"),
-        ] {
-            assert_eq!(total_time(ms, Locale::En), en);
-            assert_eq!(total_time(ms, Locale::Ja), ja);
-        }
     }
 
     #[test]
