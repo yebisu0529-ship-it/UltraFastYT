@@ -1,0 +1,32 @@
+{
+ "contents": {
+  "singleColumnBrowseResultsRenderer": {
+   "tabs": [
+    {
+     "tabRenderer": {
+      "content": {
+       "sectionListRenderer": {
+        "contents": [
+         {
+          "gridRenderer": {
+           "items": [
+            {"musicTwoRowItemRenderer": {"thumbnailRenderer": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/4FbhnxMzqgFg7zYBz-vh8YmJBBz3lxbt-osyL1nZyy6L_vdKQmk-3F9BFUGInKj4P91yYl6mYngXAN-auA=w226-h226-l90-rj", "width": 226, "height": 226}, {"url": "https://yt3.googleusercontent.com/4FbhnxMzqgFg7zYBz-vh8YmJBBz3lxbt-osyL1nZyy6L_vdKQmk-3F9BFUGInKj4P91yYl6mYngXAN-auA=w544-h544-l90-rj", "width": 544, "height": 544}]}}}, "aspectRatio": "MUSIC_TWO_ROW_ITEM_THUMBNAIL_ASPECT_RATIO_SQUARE", "title": {"runs": [{"text": "春が灯り - When Spring Glows", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_ipuNgUBADKP", "params": "ggMrGilPTEFLNXV5X2s4NkhPZ1BrRUE3SEhEZ0M1N0NSc3JtZE5wenpwdXNINA%3D%3D", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}}]}, "subtitle": {"runs": [{"text": "シングル"}, {"text": " • "}, {"text": "2026年"}]}, "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_ipuNgUBADKP", "params": "ggMrGilPTEFLNXV5X2s4NkhPZ1BrRUE3SEhEZ0M1N0NSc3JtZE5wenpwdXNINA%3D%3D", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}, "thumbnailOverlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "OLAK5uy_k86HOgPkEA7HHDgC57CRsrmdNpzzpusH4"}}}}}}}},
+            {"musicTwoRowItemRenderer": {"thumbnailRenderer": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/2AmZCN_LXVuqWwRa3MdubgG-1bchQwDUWsu-MfgicwhOPpZwQoeIvcPGcOgPxMAmYJLIZ6KB8KMamIyO=w226-h226-l90-rj", "width": 226, "height": 226}, {"url": "https://yt3.googleusercontent.com/2AmZCN_LXVuqWwRa3MdubgG-1bchQwDUWsu-MfgicwhOPpZwQoeIvcPGcOgPxMAmYJLIZ6KB8KMamIyO=w544-h544-l90-rj", "width": 544, "height": 544}]}}}, "aspectRatio": "MUSIC_TWO_ROW_ITEM_THUMBNAIL_ASPECT_RATIO_SQUARE", "title": {"runs": [{"text": "夜鷹 - Yodaka", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_5r3inRBoVBw", "params": "ggMrGilPTEFLNXV5X21jNTJjc2VnYy14WUdzLXZqYS1BTlJMcnNWVmNTQ2s2VQ%3D%3D", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}}]}, "subtitle": {"runs": [{"text": "シングル"}, {"text": " • "}, {"text": "2026年"}]}, "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_5r3inRBoVBw", "params": "ggMrGilPTEFLNXV5X21jNTJjc2VnYy14WUdzLXZqYS1BTlJMcnNWVmNTQ2s2VQ%3D%3D", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}, "thumbnailOverlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "OLAK5uy_mc52csegc-xYGs-vja-ANRLrsVVcSCk6U"}}}}}}}},
+            {"musicTwoRowItemRenderer": {"thumbnailRenderer": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/_Fob7uBW7d_-rc2ZBekBNacgkQhgumZowTD3_gPuGeLMeR4-4wjLRI6AL2HgqhUzLsZOthg4wBQ5bv8DXw=w226-h226-l90-rj", "width": 226, "height": 226}, {"url": "https://yt3.googleusercontent.com/_Fob7uBW7d_-rc2ZBekBNacgkQhgumZowTD3_gPuGeLMeR4-4wjLRI6AL2HgqhUzLsZOthg4wBQ5bv8DXw=w544-h544-l90-rj", "width": 544, "height": 544}]}}}, "aspectRatio": "MUSIC_TWO_ROW_ITEM_THUMBNAIL_ASPECT_RATIO_SQUARE", "title": {"runs": [{"text": "烏 - Raven", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_Iy1nxNq0VOM", "params": "ggMrGilPTEFLNXV5X21DaWdac1hIYkdNbjJWT2VUQlJHSDN1QXlWaDBDaHpsNA%3D%3D", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}}]}, "subtitle": {"runs": [{"text": "シングル"}, {"text": " • "}, {"text": "2026年"}]}, "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_Iy1nxNq0VOM", "params": "ggMrGilPTEFLNXV5X21DaWdac1hIYkdNbjJWT2VUQlJHSDN1QXlWaDBDaHpsNA%3D%3D", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}, "thumbnailOverlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "OLAK5uy_mCigZsXHbGMn2VOeTBRGH3uAyVh0Chzl4"}}}}}}}}
+           ]
+          }
+         }
+        ]
+       }
+      }
+     }
+    }
+   ]
+  }
+ },
+ "header": {
+  "musicHeaderRenderer": {
+   "title": {"runs": [{"text": "米津玄師"}]}
+  }
+ }
+}

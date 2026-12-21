@@ -1,0 +1,69 @@
+{
+ "contents": {
+  "tabbedSearchResultsRenderer": {
+   "tabs": [
+    {
+     "tabRenderer": {
+      "content": {
+       "sectionListRenderer": {
+        "contents": [
+         {
+          "musicCardShelfRenderer": {
+           "thumbnail": {
+            "musicThumbnailRenderer": {
+             "thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/nUcE0cU6y5BsIa_fpzqSMSc4qCpHoLxeWb6Co2xfMQOLO3ZTctzNopp8d35VyCPSWb0Z1I_1bxTTyyo=w60-h60-l90-rj", "width": 60, "height": 60}, {"url": "https://yt3.googleusercontent.com/nUcE0cU6y5BsIa_fpzqSMSc4qCpHoLxeWb6Co2xfMQOLO3ZTctzNopp8d35VyCPSWb0Z1I_1bxTTyyo=w544-h544-l90-rj", "width": 544, "height": 544}]}
+            }
+           },
+           "title": {"runs": [{"text": "GNX", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_wCND3crJyDP", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}}]},
+           "subtitle": {"runs": [{"text": "Album"}, {"text": " • "}, {"text": "Kendrick Lamar", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCprAFmT0C6O4X0ToEXpeFTQ", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": " • "}, {"text": "2024"}]},
+           "buttons": [
+            {"buttonRenderer": {"text": {"runs": [{"text": "Play"}]}, "icon": {"iconType": "PLAY_ARROW"}, "accessibilityData": {"accessibilityData": {"label": "Play"}}, "command": {"watchPlaylistEndpoint": {"playlistId": "OLAK5uy_lONzr2WDx7bOXJWJNC1YloDy76sCBUHyw", "params": "wAEB"}}}},
+            {"buttonRenderer": {"text": {"runs": [{"text": "Shuffle"}]}, "icon": {"iconType": "MUSIC_SHUFFLE"}, "accessibilityData": {"accessibilityData": {"label": "Shuffle"}}, "command": {"watchPlaylistEndpoint": {"playlistId": "OLAK5uy_lONzr2WDx7bOXJWJNC1YloDy76sCBUHyw", "params": "wAEB8gECKAE%3D"}}}}
+           ],
+           "onTap": {"browseEndpoint": {"browseId": "MPREb_wCND3crJyDP", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}},
+           "subtitleBadges": [
+            {
+             "musicInlineBadgeRenderer": {
+              "icon": {
+               "iconType": "MUSIC_EXPLICIT_BADGE"
+              },
+              "accessibilityData": {
+               "accessibilityData": {
+                "label": "Explicit"
+               }
+              }
+             }
+            }
+           ],
+           "thumbnailOverlay": {
+            "musicItemThumbnailOverlayRenderer": {
+             "content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "OLAK5uy_lONzr2WDx7bOXJWJNC1YloDy76sCBUHyw"}}, "accessibilityPlayData": {"accessibilityData": {"label": "Play GNX"}}}}
+            }
+           }
+          }
+         },
+         {"itemSectionRenderer": {"contents": [{"musicResponsiveListItemRenderer": {"thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/uB8Magh99SvDyT_mcDYeNYxlVZ_F9WN-cJtAFMHw_Q-_N_8y5-uZiay8-EZSKKloNoWxymBzVehSF4PN=w60-h60-p-l90-rj", "width": 60, "height": 60}, {"url": "https://yt3.googleusercontent.com/uB8Magh99SvDyT_mcDYeNYxlVZ_F9WN-cJtAFMHw_Q-_N_8y5-uZiay8-EZSKKloNoWxymBzVehSF4PN=w120-h120-p-l90-rj", "width": 120, "height": 120}]}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Kendrick Lamar"}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Artist"}, {"text": " • "}, {"text": "138M monthly audience"}]}}}], "navigationEndpoint": {"browseEndpoint": {"browseId": "UCprAFmT0C6O4X0ToEXpeFTQ", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}}]}},
+         {"itemSectionRenderer": {"contents": [{"musicResponsiveListItemRenderer": {"thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/nUcE0cU6y5BsIa_fpzqSMSc4qCpHoLxeWb6Co2xfMQOLO3ZTctzNopp8d35VyCPSWb0Z1I_1bxTTyyo=w60-h60-l90-rj", "width": 60, "height": 60}, {"url": "https://yt3.googleusercontent.com/nUcE0cU6y5BsIa_fpzqSMSc4qCpHoLxeWb6Co2xfMQOLO3ZTctzNopp8d35VyCPSWb0Z1I_1bxTTyyo=w120-h120-l90-rj", "width": 120, "height": 120}]}}}, "overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchEndpoint": {"videoId": "pJaA3XRhCwE", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}}}}}}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "reincarnated", "navigationEndpoint": {"watchEndpoint": {"videoId": "pJaA3XRhCwE", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Song"}, {"text": " • "}, {"text": "Kendrick Lamar", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCprAFmT0C6O4X0ToEXpeFTQ", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "49M plays"}]}}}], "playlistItemData": {"videoId": "pJaA3XRhCwE"}}}]}},
+         {"itemSectionRenderer": {"contents": [{"musicResponsiveListItemRenderer": {"thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/B1bVbj-AbBIJxL7RHJ2B7F9fLCv2reqD-9hPQAQf77cbWpf_a0KQM-d2zHoKCXBbjtKYBlc3-18zK4I=w60-h60-l90-rj", "width": 60, "height": 60}, {"url": "https://yt3.googleusercontent.com/B1bVbj-AbBIJxL7RHJ2B7F9fLCv2reqD-9hPQAQf77cbWpf_a0KQM-d2zHoKCXBbjtKYBlc3-18zK4I=w120-h120-l90-rj", "width": 120, "height": 120}]}}}, "overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchEndpoint": {"videoId": "Fb3j_yuFh1s", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}}}}}}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "DNA.", "navigationEndpoint": {"watchEndpoint": {"videoId": "Fb3j_yuFh1s", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Song"}, {"text": " • "}, {"text": "Kendrick Lamar", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCprAFmT0C6O4X0ToEXpeFTQ", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "510M plays"}]}}}], "badges": [{"musicInlineBadgeRenderer": {"icon": {"iconType": "MUSIC_EXPLICIT_BADGE"}}}], "playlistItemData": {"videoId": "Fb3j_yuFh1s"}}}]}},
+         {"itemSectionRenderer": {"contents": [{"musicResponsiveListItemRenderer": {"thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/KDorKy-13ak/hqdefault.jpg?sqp=-oaymwEWCJADEOEBIAQqCggAEOADGC0guwJIWg&rs=AMzJL3lkSaLDrWZ0so2gHow8sk1BxfP5ag", "width": 400, "height": 225}]}}}, "overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchEndpoint": {"videoId": "KDorKy-13ak", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_UGC"}}}}}}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Kendrick Lamar's Apple Music Super Bowl Halftime Show", "navigationEndpoint": {"watchEndpoint": {"videoId": "KDorKy-13ak", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_UGC"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Video"}, {"text": " • "}, {"text": "NFL", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCDVYQ4Zhbm3S2dlz7P1GBDg", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_USER_CHANNEL"}}}}}, {"text": " • "}, {"text": "188M views"}]}}}], "playlistItemData": {"videoId": "KDorKy-13ak"}}}]}},
+         {"itemSectionRenderer": {"contents": [{"musicResponsiveListItemRenderer": {"thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/ZSS6In_G6CBqzWhCtltNUxoirj2MUwOJ1MaVEauxTePsjBt6OwOtC6jN1YHd3OqnJbRq84rLk-Cy4dW3=w60-h60-l90-rj", "width": 60, "height": 60}, {"url": "https://yt3.googleusercontent.com/ZSS6In_G6CBqzWhCtltNUxoirj2MUwOJ1MaVEauxTePsjBt6OwOtC6jN1YHd3OqnJbRq84rLk-Cy4dW3=w544-h544-l90-rj", "width": 544, "height": 544}]}}}, "overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "OLAK5uy_k5mTVnRXWZS09BKOn7_zelGY5k0beDga4"}}}}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Mr. Morale & The Big Steppers"}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Album"}, {"text": " • "}, {"text": "Kendrick Lamar", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCprAFmT0C6O4X0ToEXpeFTQ", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": " • "}, {"text": "2022"}]}}}], "badges": [{"musicInlineBadgeRenderer": {"icon": {"iconType": "MUSIC_EXPLICIT_BADGE"}}}], "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_6IWMYM68N3w", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}}}]}},
+         {"itemSectionRenderer": {"contents": [{"musicResponsiveListItemRenderer": {"thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/podcasts_artwork/OLSTN1B-TcyV01APSPfLRpTWvMR6pqhGUTA/auto_created_podcast_show_avatar.jpg?sqp=CIGSptkG-oaymwEICDwQPCAASFo&rs=AMzJL3nrt3d3qf5xvvVM-hFviGpy96Q2Gw", "width": 60, "height": 60}, {"url": "https://i.ytimg.com/podcasts_artwork/OLSTN1B-TcyV01APSPfLRpTWvMR6pqhGUTA/auto_created_podcast_show_avatar.jpg?sqp=CIGSptkG-oaymwEKCKAEEKAEIABIWg&rs=AMzJL3l9vYv-aw2FCU42UndK0sxsnQPM1Q", "width": 544, "height": 544}]}}}, "overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "OLSTN1B-TcyV01APSPfLRpTWvMR6pqhGUTA"}}}}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "The JA Experience (OMB) "}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Podcast"}]}}}], "navigationEndpoint": {"browseEndpoint": {"browseId": "MPSPOLSTN1B-TcyV01APSPfLRpTWvMR6pqhGUTA", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_PODCAST_SHOW_DETAIL_PAGE"}}}}}}]}}
+        ],
+        "header": {
+         "chipCloudRenderer": {
+          "chips": [
+           {"chipCloudChipRenderer": {"text": {"runs": [{"text": "Albums"}]}, "navigationEndpoint": {"searchEndpoint": {"query": "Kendrick Lamar GNX", "params": "EgWKAQIYAWoQEAkQBRADEAQQChAQEBUQEQ%3D%3D"}}, "uniqueId": "Albums"}},
+           {"chipCloudChipRenderer": {"text": {"runs": [{"text": "Artists"}]}, "navigationEndpoint": {"searchEndpoint": {"query": "Kendrick Lamar GNX", "params": "EgWKAQIgAWoQEAkQBRADEAQQChAQEBUQEQ%3D%3D"}}, "uniqueId": "Artists"}},
+           {"chipCloudChipRenderer": {"text": {"runs": [{"text": "Songs"}]}, "navigationEndpoint": {"searchEndpoint": {"query": "Kendrick Lamar GNX", "params": "EgWKAQIIAWoQEAkQBRADEAQQChAQEBUQEQ%3D%3D"}}, "uniqueId": "Songs"}},
+           {"chipCloudChipRenderer": {"text": {"runs": [{"text": "Videos"}]}, "navigationEndpoint": {"searchEndpoint": {"query": "Kendrick Lamar GNX", "params": "EgWKAQIQAWoQEAkQBRADEAQQChAQEBUQEQ%3D%3D"}}, "uniqueId": "Videos"}}
+          ]
+         }
+        }
+       }
+      }
+     }
+    }
+   ]
+  }
+ }
+}

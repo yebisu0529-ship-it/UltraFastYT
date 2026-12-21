@@ -33,10 +33,7 @@ pub enum InnerTubeError {
 
     /// yt-dlp ran but exited with a failure.
     #[error("yt-dlp exited with {code:?}: {stderr}")]
-    YtDlpFailed {
-        code: Option<i32>,
-        stderr: String,
-    },
+    YtDlpFailed { code: Option<i32>, stderr: String },
 
     /// A background operation exceeded its deadline.
     #[error("operation timed out: {0}")]
@@ -49,6 +46,10 @@ pub enum InnerTubeError {
     /// Every tier failed to produce a playable stream.
     #[error("no playable stream found for {0}")]
     NoStream(String),
+
+    /// The page answered without content: a wrong or removed id.
+    #[error("{0} was not found")]
+    NotFound(String),
 }
 
 /// Standard prefix rendered by [`InnerTubeError::NoStream`]'s `Display`.

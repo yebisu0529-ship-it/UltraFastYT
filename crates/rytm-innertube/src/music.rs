@@ -17,14 +17,16 @@ use serde_json::{Value, json};
 
 use rytm_core::{
     AccountStatus, LyricLine, LyricsBundle, MediaSource, MusicChartsData, MusicGenreChip,
-    MusicHomeData, MusicHomeSection, MusicSearchResults, MusicShelfPlaylist, Track,
+    MusicHomeData, MusicHomeSection, MusicSearchResults, MusicSearchTop, MusicShelfPlaylist, Track,
 };
 
 use crate::auth::{SharedAuth, YouTubeAuthSession};
+use crate::cards::{self, byline, item_meta, segments};
 use crate::error::{InnerTubeError, Result};
+pub use crate::search::parse_search_response;
 use crate::util::{
     DESKTOP_UA, best_thumbnail_url, collect_by_keys, innertube_post, is_time_like, parse_hms_to_ms,
-    runs_text, split_bullet, split_locale, value_u64, walk,
+    runs_text, split_locale, value_u64, walk,
 };
 
 const API_BASE: &str = "https://music.youtube.com/youtubei/v1";
@@ -46,6 +48,9 @@ pub struct RemotePlaylist {
     pub cover_url: Option<String>,
     pub tracks: Vec<Track>,
 }
+
+/// Pages of a long playlist fetched before giving up (about 2,000 tracks).
+const MAX_PLAYLIST_PAGES: usize = 20;
 
 const CURATED_MIX_QUERIES: &[&str] = &[
     "popular mix",
@@ -98,8 +103,9 @@ impl MusicClient {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_api_base(mut self, base: impl Into<String>) -> Self {
+    /// Send requests somewhere else, such as a local server standing in for
+    /// YouTube Music in tests.
+    pub fn with_api_base(mut self, base: impl Into<String>) -> Self {
         self.api_base = base.into().trim_end_matches('/').to_string();
         self
     }
@@ -177,7 +183,7 @@ impl MusicClient {
         h
     }
 
-    async fn post(&self, endpoint: &str, body: Value) -> Result<Value> {
+    pub(crate) async fn post(&self, endpoint: &str, body: Value) -> Result<Value> {
         self.post_with_gl(endpoint, body, None).await
     }
 
@@ -547,15 +553,31 @@ impl MusicClient {
         Ok(data)
     }
 
-    /// Full search across songs, videos, albums and playlists.
+    /// Full search across songs, videos, albums, artists and playlists.
     pub async fn search(&self, query: &str) -> Result<MusicSearchResults> {
-        let root = self.post("search", json!({ "query": query })).await?;
+        self.search_request(query, json!({ "query": query })).await
+    }
+
+    /// One kind of result only; `params` is a filter such as
+    /// [`crate::search::ALBUMS_FILTER`].
+    pub async fn search_filtered(&self, query: &str, params: &str) -> Result<MusicSearchResults> {
+        self.search_request(query, json!({ "query": query, "params": params }))
+            .await
+    }
+
+    async fn search_request(&self, query: &str, body: Value) -> Result<MusicSearchResults> {
+        let root = self.post("search", body).await?;
         let mut out = parse_search_response(&root);
         out.query = query.to_string();
         if !self.is_premium() {
             // Signed-out and free accounts cannot play Premium-only / greyed-out cards.
             let locked = locked_video_ids(&root);
             out.tracks.retain(|t| !locked.contains(&t.id));
+            if let Some(MusicSearchTop::Track(track)) = &out.top
+                && locked.contains(&track.id)
+            {
+                out.top = None;
+            }
         }
         Ok(out)
     }
@@ -567,18 +589,16 @@ impl MusicClient {
         Ok(linked_track(&response, video_id))
     }
 
-    /// Start radio for a video (`/next` with the `RD` playlist id).
-    pub async fn radio(&self, video_id: &str) -> Result<Vec<Track>> {
-        let video_id = video_id.trim();
-        let root = self
-            .post(
-                "next",
-                json!({
-                    "videoId": video_id,
-                    "playlistId": format!("RD{video_id}"),
-                }),
-            )
-            .await?;
+    /// Start radio for a video (`/next` with the `RD` playlist id), or for an
+    /// artist or album radio id (`RDEM…`, `RDAMPL…`).
+    pub async fn radio(&self, id: &str) -> Result<Vec<Track>> {
+        let id = id.trim();
+        let body = if id.starts_with("RD") && id.len() != 11 {
+            json!({ "playlistId": id, "params": "wAEB" })
+        } else {
+            json!({ "videoId": id, "playlistId": format!("RD{id}") })
+        };
+        let root = self.post("next", body).await?;
         let mut tracks = parse_radio_response(&root);
         if !self.is_premium() {
             // Signed-out and free accounts cannot play Premium-only / greyed-out cards.
@@ -588,8 +608,17 @@ impl MusicClient {
         Ok(tracks)
     }
 
-    /// Fetch a playlist by id (`VL` browse id).
+    /// Fetch a playlist by id (`VL` browse id), all of its pages.
     pub async fn playlist(&self, playlist_id: &str) -> Result<RemotePlaylist> {
+        self.playlist_pages(playlist_id, MAX_PLAYLIST_PAGES).await
+    }
+
+    /// Only the first page (about 100 tracks) of a playlist, for previews.
+    pub async fn playlist_first_page(&self, playlist_id: &str) -> Result<RemotePlaylist> {
+        self.playlist_pages(playlist_id, 1).await
+    }
+
+    async fn playlist_pages(&self, playlist_id: &str, max_pages: usize) -> Result<RemotePlaylist> {
         let id = playlist_id.trim();
         if id.is_empty() {
             return Err(InnerTubeError::InvalidUrl("empty playlist id".into()));
@@ -599,16 +628,49 @@ impl MusicClient {
         } else {
             format!("VL{id}")
         };
-        let root = self
-            .post("browse", json!({ "browseId": browse_id }))
-            .await?;
-        let mut out = parse_playlist_response(&root, id);
+        let pages = self.list_pages(&browse_id, max_pages).await?;
+        let root = &pages[0];
+        if root.get("contents").is_none() && playlist_header(root).is_none() {
+            return Err(InnerTubeError::NotFound(format!("playlist {id}")));
+        }
+        let mut out = parse_playlist_response(root, id);
+        for page in &pages[1..] {
+            let rows = playlist_rows(page).0;
+            out.tracks
+                .extend(rows.into_iter().filter_map(track_from_list_item));
+        }
         if !self.is_premium() {
             // Signed-out and free accounts cannot play Premium-only / greyed-out cards.
-            let locked = locked_video_ids(&root);
+            let locked: HashSet<String> = pages.iter().flat_map(locked_video_ids).collect();
             out.tracks.retain(|t| !locked.contains(&t.id));
         }
         Ok(out)
+    }
+
+    /// A list page (`browseId`) and the pages that continue it, at most `max_pages` in all.
+    /// A later page that fails ends the list early.
+    pub(crate) async fn list_pages(&self, browse_id: &str, max_pages: usize) -> Result<Vec<Value>> {
+        let mut pages = vec![
+            self.post("browse", json!({ "browseId": browse_id }))
+                .await?,
+        ];
+        let mut seen = HashSet::new();
+        while pages.len() < max_pages {
+            let Some(token) = pages.last().and_then(|page| playlist_rows(page).1) else {
+                break;
+            };
+            if !seen.insert(token.clone()) {
+                break;
+            }
+            match self.post("browse", json!({ "continuation": token })).await {
+                Ok(page) => pages.push(page),
+                Err(error) => {
+                    tracing::warn!(browse_id, %error, "list continuation failed");
+                    break;
+                }
+            }
+        }
+        Ok(pages)
     }
 
     /// Native YouTube Music lyrics for one video. The `/next` response is
@@ -1417,45 +1479,6 @@ fn find_lyrics_browse_id(root: &Value) -> Option<String> {
     })
 }
 
-/// Parse a search response into tracks and playlists.
-pub fn parse_search_response(root: &Value) -> MusicSearchResults {
-    let mut out = MusicSearchResults::default();
-    out.query = root
-        .get("query")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-
-    let mut shelves = Vec::new();
-    collect_by_keys(
-        root,
-        &[
-            "musicShelfRenderer",
-            "musicPlaylistShelfRenderer",
-            "musicCarouselShelfRenderer",
-            "musicCardShelfRenderer",
-            "itemSectionRenderer",
-        ],
-        &mut shelves,
-    );
-    let mut seen_track_ids = std::collections::HashSet::new();
-    let mut seen_playlist_ids = std::collections::HashSet::new();
-    for shelf in shelves {
-        for item in shelf_items(shelf) {
-            if let Some(t) = track_from_item(item) {
-                if seen_track_ids.insert(t.id.clone()) {
-                    out.tracks.push(t);
-                }
-            } else if let Some(p) = playlist_from_item(item) {
-                if seen_playlist_ids.insert(p.id.clone()) {
-                    out.playlists.push(p);
-                }
-            }
-        }
-    }
-    out
-}
-
 fn linked_track(root: &Value, id: &str) -> Option<Track> {
     let mut items = Vec::new();
     collect_by_keys(root, &["playlistPanelVideoRenderer"], &mut items);
@@ -1468,29 +1491,141 @@ fn linked_track(root: &Value, id: &str) -> Option<Track> {
 /// Parse a `/next` radio response into its queued tracks.
 pub fn parse_radio_response(root: &Value) -> Vec<Track> {
     let mut renderers = Vec::new();
-    collect_by_keys(root, &["playlistPanelVideoRenderer"], &mut renderers);
+    queued_videos(root, &mut renderers);
     renderers
         .into_iter()
         .filter_map(track_from_panel_video)
         .collect()
 }
 
-/// Parse a `VL...` playlist browse response.
+/// The queue's rows in order. A wrapped row also carries the song's video (or audio)
+/// counterpart, which is the same recording and must not be queued twice.
+fn queued_videos<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
+    match node {
+        Value::Object(map) => {
+            for (key, value) in map {
+                match key.as_str() {
+                    "playlistPanelVideoRenderer" if value.is_object() => out.push(value),
+                    "playlistPanelVideoWrapperRenderer" => {
+                        if let Some(primary) = value.get("primaryRenderer") {
+                            queued_videos(primary, out);
+                        }
+                    }
+                    _ => queued_videos(value, out),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                queued_videos(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parse a `VL...` playlist browse response (its first page).
 pub fn parse_playlist_response(root: &Value, playlist_id: &str) -> RemotePlaylist {
     let mut out = RemotePlaylist {
         id: playlist_id.trim().to_string(),
         ..RemotePlaylist::default()
     };
-    out.title = header_title(root);
-    let subtitle_parts = header_subtitle_parts(root);
-    out.author = subtitle_parts.get(1).cloned().filter(|s| !s.is_empty());
-    out.description = playlist_description(root).filter(|s| !s.is_empty());
-    out.cover_url = header_thumbnail(root);
-
-    let mut items = Vec::new();
-    collect_by_keys(root, &["musicResponsiveListItemRenderer"], &mut items);
-    out.tracks = items.into_iter().filter_map(track_from_list_item).collect();
+    out.tracks = playlist_rows(root)
+        .0
+        .into_iter()
+        .filter_map(track_from_list_item)
+        .collect();
+    let Some(header) = playlist_header(root) else {
+        // `VLOLAK…` (album) lists have no header; their rows name the album.
+        out.title = shared_album_name(&out.tracks).unwrap_or_default();
+        out.cover_url = out
+            .tracks
+            .first()
+            .map(|t| t.thumbnail_url.clone())
+            .filter(|_| !out.title.is_empty());
+        return out;
+    };
+    out.title = header.get("title").map(runs_text).unwrap_or_default();
+    out.author = playlist_owner(header);
+    out.description = playlist_description(root, header).filter(|s| !s.is_empty());
+    out.cover_url = header
+        .get("thumbnail")
+        .and_then(best_thumbnail_url)
+        .or_else(|| {
+            walk(header, &["thumbnail", "musicThumbnailRenderer"]).and_then(best_thumbnail_url)
+        });
     out
+}
+
+fn shared_album_name(tracks: &[Track]) -> Option<String> {
+    let first = tracks.first()?;
+    let id = first.album_id.as_deref()?;
+    tracks
+        .iter()
+        .all(|t| t.album_id.as_deref() == Some(id))
+        .then(|| first.album.clone())
+        .flatten()
+}
+
+/// The header of a playlist or album page. Older pages keep it at the top level; current
+/// ones put it inside the tabs, and your own playlists wrap it in an editable header.
+pub(crate) fn playlist_header(root: &Value) -> Option<&Value> {
+    let mut found = Vec::new();
+    for key in [
+        "musicResponsiveHeaderRenderer",
+        "musicDetailHeaderRenderer",
+        "musicImmersiveHeaderRenderer",
+    ] {
+        collect_by_keys(root, &[key], &mut found);
+        if let Some(header) = found.first() {
+            return Some(header);
+        }
+    }
+    None
+}
+
+fn playlist_owner(header: &Value) -> Option<String> {
+    let named = header
+        .pointer("/facepile/avatarStackViewModel/text")
+        .or_else(|| header.get("straplineTextOne"))
+        .map(runs_text)
+        .filter(|s| !s.trim().is_empty());
+    named.or_else(|| {
+        // `Playlist • owner • 30 songs`
+        let parts = header.get("subtitle").map(segments)?;
+        (parts.len() > 2)
+            .then(|| cards::segment_text(&parts[1]))
+            .filter(|s| !s.is_empty())
+    })
+}
+
+/// The rows of a playlist page or continuation, with the token of the next page.
+pub(crate) fn playlist_rows(root: &Value) -> (Vec<&Value>, Option<String>) {
+    let mut lists = Vec::new();
+    for key in [
+        "appendContinuationItemsAction",
+        "musicPlaylistShelfContinuation",
+    ] {
+        collect_by_keys(root, &[key], &mut lists);
+    }
+    if lists.is_empty() {
+        collect_by_keys(root, &["musicPlaylistShelfRenderer"], &mut lists);
+    }
+    let Some(list) = lists.first() else {
+        let mut rows = Vec::new();
+        collect_by_keys(root, &["musicResponsiveListItemRenderer"], &mut rows);
+        return (rows, None);
+    };
+    let items = list
+        .get("contents")
+        .or_else(|| list.get("continuationItems"))
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let rows = items
+        .iter()
+        .filter_map(|item| item.get("musicResponsiveListItemRenderer"))
+        .collect();
+    (rows, cards::next_page(list, items))
 }
 
 /// Parse the `account/account_menu` response into an [`AccountStatus`].
@@ -1609,7 +1744,10 @@ pub fn parse_library_playlists(root: &Value) -> Vec<MusicShelfPlaylist> {
 /// Parse one library playlists browse/continuation page together with its next
 /// continuation token (if any).
 pub fn parse_library_playlists_page(root: &Value) -> (Vec<MusicShelfPlaylist>, Option<String>) {
-    (parse_library_playlists(root), extract_continuation_token(root))
+    (
+        parse_library_playlists(root),
+        extract_continuation_token(root),
+    )
 }
 
 fn extract_continuation_token(root: &Value) -> Option<String> {
@@ -1731,7 +1869,7 @@ pub fn track_from_item(v: &Value) -> Option<Track> {
 }
 
 /// Extract a `videoId` from a `musicTwoRowItemRenderer` or `musicResponsiveListItemRenderer`.
-fn extract_video_id(v: &Value) -> Option<String> {
+pub(crate) fn extract_video_id(v: &Value) -> Option<String> {
     walk(v, &["navigationEndpoint", "watchEndpoint", "videoId"])
         .or_else(|| walk(v, &["playlistItemData", "videoId"]))
         .or_else(|| {
@@ -1770,7 +1908,7 @@ fn extract_video_id(v: &Value) -> Option<String> {
         .map(String::from)
 }
 
-fn is_noise_meta_token(token: &str) -> bool {
+pub(crate) fn is_noise_meta_token(token: &str) -> bool {
     let t = token.trim();
     if t.is_empty() || is_time_like(t) {
         return true;
@@ -1843,19 +1981,8 @@ pub fn track_from_two_row(v: &Value) -> Option<Track> {
         return None;
     }
 
-    let parts: Vec<String> = walk(v, &["subtitle", "runs"])
-        .and_then(Value::as_array)
-        .map(|runs| {
-            runs.iter()
-                .filter_map(|r| r.get("text").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|t| !t.is_empty() && *t != "•" && *t != "·" && !is_noise_meta_token(t))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let artist = parts.first().cloned().unwrap_or_default();
-    let album = parts.get(1).cloned();
+    let subtitle = v.get("subtitle").map(segments).unwrap_or_default();
+    let meta = byline(&subtitle);
 
     let thumb = best_thumbnail_url(v)
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
@@ -1863,8 +1990,11 @@ pub fn track_from_two_row(v: &Value) -> Option<Track> {
     Some(Track {
         id: video_id,
         title,
-        artist,
-        album,
+        artist_id: meta.artist_id(),
+        artist: meta.artist,
+        artists: meta.artists,
+        album: meta.album,
+        album_id: meta.album_id,
         thumbnail_url: thumb,
         is_explicit: item_is_explicit(v),
         source: MediaSource::YouTubeMusic,
@@ -1880,31 +2010,12 @@ pub fn track_from_list_item(v: &Value) -> Option<Track> {
         return None;
     }
 
-    let n_flex = flex_count(v);
-    let mut meta_tokens: Vec<String> = Vec::new();
-    for i in 1..n_flex {
-        let col = flex_text(v, i);
-        for part in col.split(['•', '·']).map(str::trim) {
-            if !is_noise_meta_token(part) {
-                meta_tokens.push(part.to_string());
-            }
-        }
-    }
-
-    let mut artist = meta_tokens
-        .first()
-        .cloned()
-        .map(|s| s.strip_suffix(" - Topic").unwrap_or(&s).to_string())
-        .unwrap_or_default();
-    if artist.is_empty() {
-        artist = artist_from_play_accessibility(v, &title);
-    }
-    let album = meta_tokens.get(1).cloned().unwrap_or_default();
-
-    let artist_id = run_browse_id(v, 1, |id| id.starts_with("UC"));
-    let album_id = run_browse_id_any(v, 1..n_flex, |id| {
-        id.starts_with("MPRE") || id.starts_with("OLAK")
-    });
+    let meta = byline(&item_meta(v));
+    let artist = if meta.artist.is_empty() {
+        artist_from_play_accessibility(v, &title)
+    } else {
+        meta.artist.clone()
+    };
 
     let thumb = best_thumbnail_url(v)
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
@@ -1913,9 +2024,10 @@ pub fn track_from_list_item(v: &Value) -> Option<Track> {
         id: video_id,
         title,
         artist,
-        artist_id,
-        album: (!album.is_empty()).then_some(album),
-        album_id,
+        artist_id: meta.artist_id(),
+        artists: meta.artists,
+        album: meta.album,
+        album_id: meta.album_id,
         duration_ms: duration_from_item(v),
         thumbnail_url: thumb,
         is_explicit: item_is_explicit(v),
@@ -1934,17 +2046,13 @@ pub fn track_from_panel_video(v: &Value) -> Option<Track> {
     if title.is_empty() {
         return None;
     }
-    let byline = v
+    let text = v
         .get("longBylineText")
-        .map(runs_text)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            v.get("shortBylineText")
-                .map(runs_text)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_default();
-    let (artist, _album) = split_bullet(&byline);
+        .filter(|s| !runs_text(s).is_empty())
+        .or_else(|| v.get("shortBylineText"));
+    let meta = byline(&text.map(segments).unwrap_or_default());
+    // Only a linked album counts: the other segments are view and like counts.
+    let album = meta.album.clone().filter(|_| meta.album_id.is_some());
     let duration_ms = v
         .get("lengthText")
         .map(runs_text)
@@ -1956,7 +2064,11 @@ pub fn track_from_panel_video(v: &Value) -> Option<Track> {
     Some(Track {
         id: video_id,
         title,
-        artist,
+        artist_id: meta.artist_id(),
+        artist: meta.artist,
+        artists: meta.artists,
+        album,
+        album_id: meta.album_id,
         duration_ms,
         thumbnail_url: thumb,
         is_explicit: item_is_explicit(v),
@@ -2170,7 +2282,7 @@ fn shelf_title(shelf: &Value) -> String {
     String::new()
 }
 
-fn shelf_items<'a>(shelf: &'a Value) -> Vec<&'a Value> {
+pub(crate) fn shelf_items(shelf: &Value) -> Vec<&Value> {
     let mut items = Vec::new();
     collect_by_keys(
         shelf,
@@ -2184,87 +2296,20 @@ fn shelf_items<'a>(shelf: &'a Value) -> Vec<&'a Value> {
     items
 }
 
-fn header_title(root: &Value) -> String {
-    const PATHS: &[&[&str]] = &[
-        &["header", "musicDetailHeaderRenderer", "title"],
-        &["header", "musicImmersiveHeaderRenderer", "title"],
-        &["header", "musicResponsiveHeaderRenderer", "title"],
-    ];
-    for p in PATHS {
-        if let Some(v) = walk(root, p) {
-            let t = runs_text(v);
-            if !t.is_empty() {
-                return t;
-            }
-        }
-    }
-    String::new()
-}
-
-fn header_subtitle_parts(root: &Value) -> Vec<String> {
-    for key in ["musicDetailHeaderRenderer", "musicImmersiveHeaderRenderer"] {
-        if let Some(runs) =
-            walk(root, &["header", key, "subtitle", "runs"]).and_then(Value::as_array)
-        {
-            let parts: Vec<String> = runs
-                .iter()
-                .filter_map(|r| r.get("text").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|t| !t.is_empty() && *t != "•" && *t != "·")
-                .map(str::to_string)
-                .collect();
-            if !parts.is_empty() {
-                return parts;
-            }
-        }
-    }
-    Vec::new()
-}
-
-fn playlist_description(root: &Value) -> Option<String> {
-    if let Some(v) = walk(
-        root,
-        &[
-            "header",
-            "musicDetailHeaderRenderer",
-            "description",
-            "musicDescriptionShelfRenderer",
-            "description",
-        ],
-    ) {
-        let t = runs_text(v);
-        if !t.is_empty() {
-            return Some(t);
-        }
-    }
-    root.pointer("/microformat/microformatDataRenderer/description")
-        .and_then(Value::as_str)
-        .map(String::from)
-}
-
-fn header_thumbnail(root: &Value) -> Option<String> {
-    for key in [
-        "musicDetailHeaderRenderer",
-        "musicImmersiveHeaderRenderer",
-        "musicResponsiveHeaderRenderer",
-    ] {
-        if let Some(v) = walk(
-            root,
-            &[
-                "header",
-                key,
-                "thumbnail",
-                "musicThumbnailRenderer",
-                "thumbnail",
-                "thumbnails",
-            ],
-        ) {
-            if let Some(u) = best_thumbnail_url(v) {
-                return Some(u);
-            }
-        }
-    }
-    None
+fn playlist_description(root: &Value, header: &Value) -> Option<String> {
+    header
+        .get("description")
+        .and_then(|d| {
+            walk(d, &["musicDescriptionShelfRenderer", "description"])
+                .map(runs_text)
+                .or_else(|| Some(runs_text(d)))
+        })
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            root.pointer("/microformat/microformatDataRenderer/description")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
 }
 
 fn flex_count(v: &Value) -> usize {
@@ -2312,43 +2357,7 @@ fn duration_from_item(v: &Value) -> u64 {
     0
 }
 
-fn run_browse_id(
-    item: &Value,
-    flex_idx: usize,
-    predicate: impl Fn(&str) -> bool,
-) -> Option<String> {
-    let cols = item.get("flexColumns")?.as_array()?;
-    let col = cols.get(flex_idx)?;
-    let runs = walk(
-        col,
-        &["musicResponsiveListItemFlexColumnRenderer", "text", "runs"],
-    )?
-    .as_array()?;
-    for run in runs {
-        if let Some(id) = walk(run, &["navigationEndpoint", "browseEndpoint", "browseId"])
-            .and_then(Value::as_str)
-            .filter(|id| predicate(id))
-        {
-            return Some(id.to_string());
-        }
-    }
-    None
-}
-
-fn run_browse_id_any(
-    item: &Value,
-    range: std::ops::Range<usize>,
-    predicate: impl Fn(&str) -> bool,
-) -> Option<String> {
-    for idx in range {
-        if let Some(found) = run_browse_id(item, idx, &predicate) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn item_is_explicit(v: &Value) -> bool {
+pub(crate) fn item_is_explicit(v: &Value) -> bool {
     let Some(arr) = v.get("badges").and_then(Value::as_array) else {
         return false;
     };
@@ -2435,7 +2444,7 @@ fn scan_locked_markers(v: &Value) -> bool {
 /// Video ids of every locked / unplayable shelf item in a browse / next /
 /// search response, used to filter tracks for signed-out users and free
 /// accounts.
-fn locked_video_ids(root: &Value) -> HashSet<String> {
+pub(crate) fn locked_video_ids(root: &Value) -> HashSet<String> {
     let mut items = Vec::new();
     collect_by_keys(
         root,
@@ -2467,7 +2476,7 @@ fn locked_video_ids(root: &Value) -> HashSet<String> {
 /// Best-effort playlist hydration for the charts fallback; failures log a
 /// warning and yield no tracks.
 async fn fetch_chart_playlist_tracks(client: &MusicClient, playlist_id: &str) -> Vec<Track> {
-    match client.playlist(playlist_id).await {
+    match client.playlist_first_page(playlist_id).await {
         Ok(pl) => pl.tracks,
         Err(e) => {
             tracing::warn!(playlist_id, error = %e, "chart playlist hydration failed");
@@ -2572,6 +2581,121 @@ mod tests {
         assert_eq!(track.artist, "窓辺");
         assert_eq!(track.duration_ms, 151_000);
         assert!(linked_track(&root, "abcDeF12345").is_none());
+    }
+
+    fn radio_fixture() -> Value {
+        serde_json::from_str(include_str!("../fixtures/next_artist_radio_ja.json")).unwrap()
+    }
+
+    #[test]
+    fn radio_rows_link_every_credited_artist_and_their_album() {
+        let tracks = parse_radio_response(&radio_fixture());
+
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(
+            tracks[0].artist_id.as_deref(),
+            Some("UCC_OGcKdYY-aWFvVMFVGbzw")
+        );
+        assert_eq!(tracks[0].album.as_deref(), Some("YANKEE"));
+        assert_eq!(tracks[0].album_id.as_deref(), Some("MPREb_NnSQrGZDyMk"));
+        assert_eq!(tracks[1].album, None);
+        assert_eq!(tracks[2].artist, "なとり、imase");
+        let names: Vec<_> = tracks[2].artists.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["なとり", "imase"]);
+        assert!(tracks[2].artists.iter().all(|a| a.id.is_some()));
+    }
+
+    #[test]
+    fn radio_queues_a_wrapped_song_once_hand_built_from_next_artist_radio_ja() {
+        let mut root = radio_fixture();
+        let contents = root
+            .pointer_mut(
+                "/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer\
+                 /watchNextTabbedResultsRenderer/tabs/0/tabRenderer/content/musicQueueRenderer\
+                 /content/playlistPanelRenderer/contents",
+            )
+            .and_then(Value::as_array_mut)
+            .unwrap();
+        let song = contents[0]["playlistPanelVideoRenderer"].clone();
+        let mut video = song.clone();
+        video["videoId"] = json!("videoVersn1");
+        video["navigationEndpoint"]["watchEndpoint"]["videoId"] = json!("videoVersn1");
+        contents[0] = json!({ "playlistPanelVideoWrapperRenderer": {
+            "primaryRenderer": { "playlistPanelVideoRenderer": song },
+            "counterpart": [ { "counterpartRenderer": { "playlistPanelVideoRenderer": video } } ]
+        } });
+
+        let ids: Vec<_> = parse_radio_response(&root)
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+
+        assert_eq!(ids, ["kvvpD5ol4jM", "k1d3E1zeVzI", "vxPmk8ueQ1c"]);
+    }
+
+    #[test]
+    fn a_card_with_two_artists_keeps_both_and_invents_no_album() {
+        let card = json!({ "title": { "runs": [ { "text": "JANE DOE" } ] },
+            "subtitle": { "runs": [
+                { "text": "米津玄師", "navigationEndpoint": { "browseEndpoint": { "browseId": "UCa" } } },
+                { "text": "、" },
+                { "text": "宇多田ヒカル" },
+                { "text": " • " }, { "text": "1億回視聴" }
+            ] },
+            "navigationEndpoint": { "watchEndpoint": { "videoId": "sPLqsLsooJY" } } });
+
+        let track = track_from_two_row(&card).unwrap();
+
+        assert_eq!(track.artist, "米津玄師、宇多田ヒカル");
+        assert_eq!(track.album, None);
+        assert_eq!(track.artist_id.as_deref(), Some("UCa"));
+        let names: Vec<_> = track.artists.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["米津玄師", "宇多田ヒカル"]);
+    }
+
+    #[test]
+    fn a_playlist_header_inside_the_tabs_gives_name_cover_and_owner() {
+        let root = json!({ "contents": { "twoColumnBrowseResultsRenderer": {
+            "tabs": [ { "tabRenderer": { "content": { "sectionListRenderer": { "contents": [
+                { "musicResponsiveHeaderRenderer": {
+                    "title": { "runs": [ { "text": "R&B クリスマス" } ] },
+                    "subtitle": { "runs": [ { "text": "プレイリスト" }, { "text": " • " }, { "text": "2026" } ] },
+                    "facepile": { "avatarStackViewModel": { "text": { "content": "YouTube Music" } } },
+                    "description": { "musicDescriptionShelfRenderer": { "description": { "runs": [ { "text": "冬の R&B" } ] } } },
+                    "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [
+                        { "url": "https://cover", "width": 544 } ] } } }
+                } }
+            ] } } } } ],
+            "secondaryContents": { "sectionListRenderer": { "contents": [
+                { "musicPlaylistShelfRenderer": { "contents": [] } }
+            ] } }
+        } } });
+
+        let out = parse_playlist_response(&root, "VLRDCLAK5uy_x");
+
+        assert_eq!(out.title, "R&B クリスマス");
+        assert_eq!(out.author.as_deref(), Some("YouTube Music"));
+        assert_eq!(out.description.as_deref(), Some("冬の R&B"));
+        assert_eq!(out.cover_url.as_deref(), Some("https://cover"));
+    }
+
+    #[test]
+    fn a_headerless_album_list_is_named_after_its_album() {
+        let root =
+            serde_json::from_str(include_str!("../fixtures/album_en_as_vlolak_playlist.json"))
+                .unwrap();
+
+        let out = parse_playlist_response(&root, "VLOLAK5uy_kJsSu1D3gBJdjd3XSMD2Fl1gzBdzgJuLQ");
+
+        assert_eq!(
+            out.title,
+            "Black Panther The Album Music From And Inspired By"
+        );
+        assert_eq!(out.tracks.len(), 4);
+        assert_eq!(
+            out.cover_url.as_deref(),
+            Some(out.tracks[0].thumbnail_url.as_str())
+        );
     }
 
     #[test]
@@ -3629,7 +3753,10 @@ mod tests {
         });
 
         let client = MusicClient::new("en-US").with_api_base(format!("http://127.0.0.1:{port}"));
-        let all = client.library_playlists().await.expect("paginated playlists");
+        let all = client
+            .library_playlists()
+            .await
+            .expect("paginated playlists");
         server.await.expect("mock server done");
 
         let ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();

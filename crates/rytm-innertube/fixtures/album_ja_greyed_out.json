@@ -1,0 +1,81 @@
+{
+ "contents": {
+  "twoColumnBrowseResultsRenderer": {
+   "secondaryContents": {
+    "sectionListRenderer": {
+     "contents": [
+      {
+       "musicShelfRenderer": {
+        "contents": [
+         {"musicResponsiveListItemRenderer": {"overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {}}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "飛燕", "navigationEndpoint": {"commandMetadata": {"interactionLoggingCommandMetadata": {"screenVisualElement": {"uiType": 214295}}}, "showDialogCommand": {"panelLoadingStrategy": {"requestTemplate": {"panelId": "PApremium_upsell", "params": "igkCCA0%3D"}, "screenVe": 214295}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "米津玄師"}]}}}], "fixedColumns": [{"musicResponsiveListItemFixedColumnRenderer": {"text": {"runs": [{"text": "4:04"}]}}}], "playlistItemData": {"playlistSetVideoId": "6D445C0936A83E7D", "videoId": "sd8GNGuoqSc"}, "musicItemRendererDisplayPolicy": "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT", "index": {"runs": [{"text": "1"}]}}},
+         {"musicResponsiveListItemRenderer": {"overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchEndpoint": {"videoId": "Dx_fKPBPYUI", "playlistId": "OLAK5uy_lsxmNNuF91TkS_BbZgZRhbRB4Zz-Yoaiw", "index": 1, "playlistSetVideoId": "A38BCB211549DABC", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_OMV"}}}}}}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "LOSER", "navigationEndpoint": {"watchEndpoint": {"videoId": "Dx_fKPBPYUI", "playlistId": "OLAK5uy_lsxmNNuF91TkS_BbZgZRhbRB4Zz-Yoaiw", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_OMV"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "米津玄師", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCC_OGcKdYY-aWFvVMFVGbzw", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "再生回数 4.3億 回"}]}}}], "fixedColumns": [{"musicResponsiveListItemFixedColumnRenderer": {"text": {"runs": [{"text": "4:04"}]}}}], "playlistItemData": {"playlistSetVideoId": "A38BCB211549DABC", "videoId": "Dx_fKPBPYUI"}, "index": {"runs": [{"text": "2"}]}}},
+         {"musicResponsiveListItemRenderer": {"overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchEndpoint": {"videoId": "AS4q9yaWJkI", "playlistId": "OLAK5uy_lsxmNNuF91TkS_BbZgZRhbRB4Zz-Yoaiw", "index": 3, "playlistSetVideoId": "1E86FF595F0A01AF", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_OMV"}}}}}}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "砂の惑星 ( + 初音ミク )", "navigationEndpoint": {"watchEndpoint": {"videoId": "AS4q9yaWJkI", "playlistId": "OLAK5uy_lsxmNNuF91TkS_BbZgZRhbRB4Zz-Yoaiw", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_OMV"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "米津玄師", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCC_OGcKdYY-aWFvVMFVGbzw", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": "、"}, {"text": "初音ミク", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCR29q3hGlpPRDrR1bk_8XqQ", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "再生回数 9901万 回"}]}}}], "fixedColumns": [{"musicResponsiveListItemFixedColumnRenderer": {"text": {"runs": [{"text": "4:01"}]}}}], "playlistItemData": {"playlistSetVideoId": "1E86FF595F0A01AF", "videoId": "AS4q9yaWJkI"}, "index": {"runs": [{"text": "4"}]}}},
+         {"musicResponsiveListItemRenderer": {"overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {}}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "fogbound ( + 池田エライザ )", "navigationEndpoint": {"commandMetadata": {"interactionLoggingCommandMetadata": {"screenVisualElement": {"uiType": 214295}}}, "showDialogCommand": {"panelLoadingStrategy": {"requestTemplate": {"panelId": "PApremium_upsell", "params": "igkCCA0%3D"}, "screenVe": 214295}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "米津玄師"}, {"text": "、"}, {"text": "池田　エライザ"}]}}}], "fixedColumns": [{"musicResponsiveListItemFixedColumnRenderer": {"text": {"runs": [{"text": "4:16"}]}}}], "playlistItemData": {"playlistSetVideoId": "FA540A06D5A1F004", "videoId": "Q7ICdZfQ8IE"}, "musicItemRendererDisplayPolicy": "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT", "index": {"runs": [{"text": "9"}]}}}
+        ]
+       }
+      },
+      {
+       "musicCarouselShelfRenderer": {
+        "header": {
+         "musicCarouselShelfBasicHeaderRenderer": {
+          "title": {"runs": [{"text": "おすすめのリリース"}]},
+          "headerStyle": "MUSIC_CAROUSEL_SHELF_BASIC_HEADER_STYLE_DEFAULT"
+         }
+        },
+        "contents": [
+         {"musicTwoRowItemRenderer": {"thumbnailRenderer": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/rcsmSd7_A5MiehvHRLbVecTB4vjVqoL0Hrd0XMUujvmiLy0OWOXe2_hGZ5zrtAvsY_WtYvmrfbgj7Jpk6g=w226-h226-l90-rj", "width": 226, "height": 226}, {"url": "https://yt3.googleusercontent.com/rcsmSd7_A5MiehvHRLbVecTB4vjVqoL0Hrd0XMUujvmiLy0OWOXe2_hGZ5zrtAvsY_WtYvmrfbgj7Jpk6g=w544-h544-l90-rj", "width": 544, "height": 544}]}}}, "aspectRatio": "MUSIC_TWO_ROW_ITEM_THUMBNAIL_ASPECT_RATIO_SQUARE", "title": {"runs": [{"text": "Adoの歌ってみたアルバム", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_FaaPF0IW1Go", "params": "ggMrGilPTEFLNXV5X25lZDYxZ2dGXzk2VWtPS24xRzc3STJ5LW5UWjNoUjF1bw%3D%3D", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}}]}, "subtitle": {"runs": [{"text": "アルバム"}, {"text": " • "}, {"text": "Ado", "navigationEndpoint": {"browseEndpoint": {"browseId": "UC5DHwv9N4OQ9AWtKr8YSefw", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}]}, "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_FaaPF0IW1Go", "params": "ggMrGilPTEFLNXV5X25lZDYxZ2dGXzk2VWtPS24xRzc3STJ5LW5UWjNoUjF1bw%3D%3D", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}, "thumbnailOverlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "OLAK5uy_ned61ggF_96UkOKn1G77I2y-nTZ3hR1uo"}}}}}}}}
+        ]
+       }
+      }
+     ]
+    }
+   },
+   "tabs": [
+    {
+     "tabRenderer": {
+      "content": {
+       "sectionListRenderer": {
+        "contents": [
+         {
+          "musicResponsiveHeaderRenderer": {
+           "thumbnail": {
+            "musicThumbnailRenderer": {
+             "thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/q9Lyw1VlID5yZOpLSw-LPPTdXYmvtvlO1qM4d3zd4k84UOzQKCA_-YIHJPDh2XJR-R9Gko1DXoE0Piql=w60-h60-l90-rj", "width": 60, "height": 60}, {"url": "https://yt3.googleusercontent.com/q9Lyw1VlID5yZOpLSw-LPPTdXYmvtvlO1qM4d3zd4k84UOzQKCA_-YIHJPDh2XJR-R9Gko1DXoE0Piql=w544-h544-l90-rj", "width": 544, "height": 544}]}
+            }
+           },
+           "buttons": [
+            {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchEndpoint": {"videoId": "Dx_fKPBPYUI", "playlistId": "OLAK5uy_lsxmNNuF91TkS_BbZgZRhbRB4Zz-Yoaiw", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_OMV"}}}}}},
+            {
+             "menuRenderer": {
+              "items": [
+               {"menuNavigationItemRenderer": {"text": {"runs": [{"text": "ミックスリストを開始"}]}, "icon": {"iconType": "MIX"}, "navigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "RDAMPLOLAK5uy_lsxmNNuF91TkS_BbZgZRhbRB4Zz-Yoaiw", "params": "wAEB"}}}},
+               {"menuNavigationItemRenderer": {"text": {"runs": [{"text": "アーティストに移動"}]}, "icon": {"iconType": "ARTIST"}, "navigationEndpoint": {"browseEndpoint": {"browseId": "UCC_OGcKdYY-aWFvVMFVGbzw", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}}
+              ]
+             }
+            }
+           ],
+           "title": {"runs": [{"text": "BOOTLEG"}]},
+           "subtitle": {"runs": [{"text": "アルバム"}, {"text": " • "}, {"text": "2017年"}]},
+           "straplineTextOne": {"runs": [{"text": "米津玄師", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCC_OGcKdYY-aWFvVMFVGbzw", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}]},
+           "description": {
+            "musicDescriptionShelfRenderer": {
+             "description": {"runs": [{"text": "『BOOTLEG』は、米津玄師のメジャー3枚目、通算4枚目のスタジオ・アルバム。…"}]}
+            }
+           },
+           "secondSubtitle": {"runs": [{"text": "14 曲"}, {"text": " • "}, {"text": "1 時間"}]}
+          }
+         }
+        ]
+       }
+      }
+     }
+    }
+   ]
+  }
+ },
+ "microformat": {
+  "microformatDataRenderer": {
+   "urlCanonical": "https://music.youtube.com/playlist?list=OLAK5uy_lsxmNNuF91TkS_BbZgZRhbRB4Zz-Yoaiw"
+  }
+ }
+}
