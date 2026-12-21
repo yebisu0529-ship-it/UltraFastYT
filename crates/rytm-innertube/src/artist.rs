@@ -103,9 +103,12 @@ fn carousel(shelf: &Value) -> Option<ArtistShelf> {
     if items.is_empty() {
         return None;
     }
+    // Only lists and discographies can be loaded; a "more" that opens a channel sub-page
+    // answers anonymous requests with an empty page.
     let more = header
         .pointer("/moreContentButton/buttonRenderer/navigationEndpoint")
         .and_then(cards::browse)
+        .filter(|link| link.id.starts_with("MPADUC") || link.id.starts_with("VL"))
         .map(|link| CatalogMore {
             id: link.id.to_string(),
             params: link.params.map(str::to_string),
@@ -314,6 +317,25 @@ mod tests {
         );
         assert!(
             matches!(&page.shelves[3].items[1], CatalogCard::Artist(a) if a.name == "King Gnu")
+        );
+    }
+
+    #[test]
+    fn a_shelf_offers_more_only_when_more_can_be_loaded() {
+        let shelf = |id: &str| {
+            json!({ "header": { "musicCarouselShelfBasicHeaderRenderer": {
+                    "title": { "runs": [ { "text": "Live performances" } ] },
+                    "moreContentButton": { "buttonRenderer": { "navigationEndpoint": {
+                        "browseEndpoint": { "browseId": id, "params": "6gPg" } } } } } },
+                "contents": [ { "musicTwoRowItemRenderer": {
+                    "title": { "runs": [ { "text": "Video" } ] },
+                    "navigationEndpoint": { "watchEndpoint": { "videoId": "aaaaaaaaaaa" } } } } ] })
+        };
+
+        assert!(carousel(&shelf("VLOLAK5uy_x")).unwrap().more.is_some());
+        assert_eq!(
+            carousel(&shelf("UCprAFmT0C6O4X0ToEXpeFTQ")).unwrap().more,
+            None
         );
     }
 
