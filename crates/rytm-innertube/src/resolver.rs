@@ -107,6 +107,7 @@ enum FlightError {
     TimedOut(String),
     NoStream(String),
     Unreachable(String),
+    BotCheck,
 }
 
 impl FlightError {
@@ -120,6 +121,7 @@ impl FlightError {
             // found for …") for every follower of the flight.
             InnerTubeError::NoStream(inner) => Self::NoStream(inner.clone()),
             InnerTubeError::Unreachable(inner) => Self::Unreachable(inner.clone()),
+            InnerTubeError::BotCheck => Self::BotCheck,
             other if other.is_unreachable() => Self::Unreachable(other.to_string()),
             other => Self::NoStream(other.to_string()),
         }
@@ -131,6 +133,7 @@ impl FlightError {
             Self::TimedOut(msg) => InnerTubeError::TimedOut(msg),
             Self::NoStream(msg) => InnerTubeError::NoStream(msg),
             Self::Unreachable(msg) => InnerTubeError::Unreachable(msg),
+            Self::BotCheck => InnerTubeError::BotCheck,
         }
     }
 }
@@ -166,7 +169,8 @@ fn blames_the_video(ytdlp: &InnerTubeError) -> bool {
 
 /// Combine two tier failures into one concise, single-wrapped `NoStream`. When YouTube did not
 /// answer, yt-dlp could not reach it either, and the result stays a connection failure. When a
-/// stream was refused and yt-dlp does not blame the video, the refusal stays what it is.
+/// stream was refused and yt-dlp does not blame the video, the refusal stays what it is. A bot
+/// check, whoever heard of it, is about the connection.
 fn combine_tier_errors(first: &InnerTubeError, second: &InnerTubeError) -> InnerTubeError {
     let detail = format!(
         "{}; yt-dlp: {}",
@@ -174,7 +178,11 @@ fn combine_tier_errors(first: &InnerTubeError, second: &InnerTubeError) -> Inner
         tier_error_text(second),
     );
     match first {
+        InnerTubeError::BotCheck => InnerTubeError::BotCheck,
         _ if first.is_unreachable() => InnerTubeError::Unreachable(detail),
+        InnerTubeError::HttpStatus(_) if second.to_string().contains("not a bot") => {
+            InnerTubeError::BotCheck
+        }
         InnerTubeError::HttpStatus(status) if !blames_the_video(second) => {
             InnerTubeError::HttpStatus(*status)
         }
@@ -750,14 +758,21 @@ impl StreamResolver {
                         e
                     }
                 };
-                let ytdlp_err = match self.resolve_ytdlp_candidates(video_id).await {
-                    Ok(candidates) if !candidates.is_empty() => {
-                        let entry = self.make_catalog_entry(candidates, Vec::new());
-                        self.catalog_cache_store(video_id.to_string(), entry.clone());
-                        return Ok(entry);
+                // yt-dlp asks from the same connection. Without a login it only adds to the
+                // questions that made YouTube suspicious.
+                let logged_in = self.auth_snapshot().is_some() || self.config.cookies_path.is_some();
+                let ytdlp_err = if matches!(first_err, InnerTubeError::BotCheck) && !logged_in {
+                    InnerTubeError::BotCheck
+                } else {
+                    match self.resolve_ytdlp_candidates(video_id).await {
+                        Ok(candidates) if !candidates.is_empty() => {
+                            let entry = self.make_catalog_entry(candidates, Vec::new());
+                            self.catalog_cache_store(video_id.to_string(), entry.clone());
+                            return Ok(entry);
+                        }
+                        Ok(_) => InnerTubeError::NoStream(video_id.to_string()),
+                        Err(e) => e,
                     }
-                    Ok(_) => InnerTubeError::NoStream(video_id.to_string()),
-                    Err(e) => e,
                 };
                 if let Ok(candidates) = self.resolve_invidious_candidates(video_id).await {
                     if !candidates.is_empty() {
@@ -905,6 +920,11 @@ impl StreamResolver {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             tracing::debug!(client = spec.client, status, reason, video_id, "player not playable");
+            // Every language of the sentence has the word. Private and age-restricted videos ask
+            // for a login too, but not because of a bot.
+            if status == "LOGIN_REQUIRED" && reason.to_lowercase().contains("bot") {
+                return Err(InnerTubeError::BotCheck);
+            }
             let detail = if reason.is_empty() {
                 format!("{video_id} ({status})")
             } else {
@@ -1035,6 +1055,7 @@ impl StreamResolver {
         // Meaningful gating reason captured from the authenticated attempts,
         // preferred over a generic last error when every client fails.
         let mut premium_err: Option<InnerTubeError> = None;
+        let mut bot_check = false;
         let mut last_err: Option<InnerTubeError> = None;
         let mut hls_fallback: Option<(Vec<StreamCandidate>, Vec<CaptionTrack>)> = None;
 
@@ -1071,6 +1092,7 @@ impl StreamResolver {
                             Err(error) => last_err = Some(error),
                         }
                     }
+                    Err(InnerTubeError::BotCheck) => bot_check = true,
                     Err(e) => {
                         if is_premium_playability_error(&e) {
                             premium_err.get_or_insert(e);
@@ -1108,6 +1130,7 @@ impl StreamResolver {
                             Err(error) => last_err = Some(error),
                         }
                     }
+                    Err(InnerTubeError::BotCheck) => bot_check = true,
                     Err(e) => last_err = Some(e),
                 }
                 // Refresh a stale or previously-tainted visitorData once before
@@ -1130,6 +1153,7 @@ impl StreamResolver {
             return Ok(entry);
         }
         Err(premium_err
+            .or(bot_check.then_some(InnerTubeError::BotCheck))
             .or(last_err)
             .unwrap_or_else(|| InnerTubeError::NoStream(video_id.to_string())))
     }
@@ -3298,6 +3322,61 @@ mod tests {
             };
             let combined = combine_tier_errors(&refused, &ytdlp);
             assert_eq!(matches!(combined, InnerTubeError::NoStream(_)), gone, "{stderr}");
+        }
+    }
+
+    /// YouTube answers in the language of the request, and this app asks in Japanese.
+    #[tokio::test]
+    async fn a_bot_check_is_told_apart_from_a_video_that_needs_a_login() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let answers = [
+            ("ログインして bot ではないことを確認してください", true),
+            ("Sign in to confirm you’re not a bot", true),
+            ("これは非公開動画です", false),
+            ("年齢を確認するため、ログインしてください", false),
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for (reason, _) in answers {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = sock.read(&mut [0u8; 4096]).await;
+                let body = json!({ "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": reason } });
+                let body = body.to_string();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = sock.write_all((head + &body).as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let resolver = StreamResolver::new(ResolverConfig::default());
+        let endpoint = Box::leak(format!("http://127.0.0.1:{port}/player").into_boxed_str());
+        let spec = PlayerClientSpec {
+            endpoint,
+            ..PLAYER_CLIENTS[0]
+        };
+        for (reason, is_bot_check) in answers {
+            let error = resolver
+                .try_innertube_client("abc", &spec, None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(matches!(error, InnerTubeError::BotCheck), is_bot_check, "{reason}");
+        }
+        let _ = server.await;
+
+        // Whatever yt-dlp adds, it stays a bot check, also for those who waited for the answer.
+        let ytdlp = |stderr: &str| InnerTubeError::YtDlpFailed {
+            code: Some(1),
+            stderr: stderr.into(),
+        };
+        let asked_too = ytdlp("ERROR: [youtube] abc: Sign in to confirm you’re not a bot.");
+        for (first, second) in [
+            (InnerTubeError::BotCheck, &ytdlp("ERROR: [youtube] abc: timed out")),
+            (InnerTubeError::HttpStatus(403), &asked_too),
+        ] {
+            let combined = combine_tier_errors(&first, second);
+            let shared = FlightError::from_err(&combined).into_err();
+            assert!(matches!(shared, InnerTubeError::BotCheck), "{first}: {shared}");
         }
     }
 

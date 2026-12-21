@@ -7607,7 +7607,7 @@ impl RytmBackend for LiveBackend {
             self.innertube()
                 .resolve_video_catalog(&id)
                 .await
-                .map_err(map_innertube_err)
+                .map_err(|error| self.stream_error(error))
         })
     }
 

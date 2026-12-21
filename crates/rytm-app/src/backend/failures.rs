@@ -3,6 +3,7 @@
 //! * The connection is down: the song and its position are held, and it goes on by itself.
 //! * This upload cannot be played: the same recording under another ID plays in its place, or
 //!   the song is skipped. Another song never takes its place unasked.
+//! * YouTube asks for a bot check: the music pauses and the listener learns why.
 //! * Something else broke: the song starts once more where it stopped, then it is skipped.
 
 use std::collections::HashMap;
@@ -13,10 +14,11 @@ use rytm_core::recording::can_stand_in;
 use rytm_core::state::Advance;
 use rytm_core::{AppAxis, MediaSource, PlaybackStatus, Track, WsEvent};
 use rytm_innertube::{InnerTubeError, ResolvedStream};
-use rytm_server::BoxedFut;
+use rytm_server::{BackendError, BoxedFut};
 
 use super::{
     Checkpoint, LiveBackend, Locale, MAX_CONSECUTIVE_SKIP_FAILURES, MidtrackRetry, MusicStart,
+    map_innertube_err,
 };
 
 /// How long a stream may take to resolve before the connection itself comes under suspicion.
@@ -37,6 +39,8 @@ pub(super) enum PlayFailure {
     Offline,
     /// This upload cannot be played here: removed, blocked, or for members only.
     Unplayable,
+    /// YouTube wants this connection to show that it is no bot.
+    BotCheck,
     /// A local file is not where it was.
     FileMissing,
     /// The stream or file failed in some other way.
@@ -45,14 +49,13 @@ pub(super) enum PlayFailure {
 
 impl PlayFailure {
     fn of(error: &InnerTubeError) -> Self {
+        if matches!(error, InnerTubeError::BotCheck) {
+            return Self::BotCheck;
+        }
         if error.is_unreachable() {
             return Self::Offline;
         }
         let text = error.to_string().to_ascii_lowercase();
-        // YouTube distrusts the connection here, not the song.
-        if text.contains("not a bot") {
-            return Self::Broken;
-        }
         let says_no = [
             "music premium",
             "members",
@@ -244,6 +247,10 @@ impl LiveBackend {
             if superseded() {
                 return;
             }
+            if failure == PlayFailure::BotCheck {
+                self.pause_for_bot_check(&track, play_gen, position_ms);
+                return;
+            }
             let streamed = track.source != MediaSource::Local;
             if streamed
                 && failure == PlayFailure::Broken
@@ -268,6 +275,57 @@ impl LiveBackend {
                 self.skip_song(track, failure).await;
             }
         })
+    }
+
+    /// Every other song would get the same answer, and every question makes YouTube more
+    /// suspicious. So the song waits, with its position, until the listener presses Play.
+    fn pause_for_bot_check(&self, track: &Track, play_gen: u64, position_ms: u64) {
+        {
+            let mut player = self.inner.player.write();
+            if self.inner.play_generation.load(Ordering::Acquire) != play_gen {
+                return;
+            }
+            // The engine would go on reporting the error it stopped with.
+            self.inner.audio.stop();
+            *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+            player.snapshot.position_ms = position_ms;
+            player.set_status(PlaybackStatus::Paused);
+        }
+        tracing::warn!(track_id = %track.id, "YouTube asks for a bot check; the music waits");
+        self.checkpoint_playback(Checkpoint::Seek {
+            position_ms,
+            generation: play_gen,
+        });
+        self.publish_state();
+        let (en, ja) = self.bot_check_message();
+        self.tell("warn", en, ja);
+    }
+
+    fn bot_check_message(&self) -> (&'static str, &'static str) {
+        if self.innertube().is_authenticated() {
+            (
+                "YouTube has stopped playback on this connection for now. Please try again in a while.",
+                "YouTube が、この回線からの再生を一時的に止めています。しばらく待ってから再生してください。",
+            )
+        } else {
+            (
+                "YouTube has stopped playback on this connection for now. Sign in, or try again in a while.",
+                "YouTube が、この回線からの再生を一時的に止めています。ログインするか、しばらく待ってから再生してください。",
+            )
+        }
+    }
+
+    /// What a page says when YouTube gave it no stream.
+    pub(super) fn stream_error(&self, error: InnerTubeError) -> BackendError {
+        if !matches!(error, InnerTubeError::BotCheck) {
+            return map_innertube_err(error);
+        }
+        let (en, ja) = self.bot_check_message();
+        let message = match self.resolved_locale() {
+            Locale::En => en,
+            Locale::Ja => ja,
+        };
+        BackendError::Upstream(message.to_owned())
     }
 
     /// Whether this is the first time the song broke since it last played for a while.
@@ -417,7 +475,7 @@ impl LiveBackend {
                 format!("“{title}” is not available here."),
                 format!("「{title}」は現在再生できません。"),
             ),
-            PlayFailure::Offline | PlayFailure::Broken => (
+            PlayFailure::Offline | PlayFailure::Broken | PlayFailure::BotCheck => (
                 format!("“{title}” could not be played."),
                 format!("「{title}」を再生できませんでした。"),
             ),
@@ -575,6 +633,42 @@ mod tests {
             bench.toasts(),
             ["「One」を再生できませんでした。次の曲を再生します。"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_bot_check_pauses_the_music_and_asks_youtube_only_once() {
+        let mut bench = Bench::new(6);
+        *bench.youtube.bot_check.lock() = true;
+        let songs = ["one", "two", "three"].map(|id| song(id, id, "A", 6));
+        play_list(&bench, songs.to_vec()).await;
+        bench
+            .until("the music waits", |snap| {
+                snap.status == PlaybackStatus::Paused
+            })
+            .await;
+        for tick in 1..=40 {
+            bench.backend.ticker_step(tick).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let snap = bench.backend.current_snapshot();
+        assert_eq!(snap.status, PlaybackStatus::Paused);
+        assert_eq!(snap.queue.current_index, Some(0), "no song is given up");
+        assert_eq!(bench.youtube.asked_for("audio"), 1);
+        assert!(bench.backend.inner.unplayable_ids.read().is_empty());
+        assert_eq!(
+            bench.toasts(),
+            ["YouTube が、この回線からの再生を一時的に止めています。ログインするか、しばらく待ってから再生してください。"]
+        );
+
+        *bench.youtube.bot_check.lock() = false;
+        bench.backend.resume().await.unwrap();
+        bench
+            .until("Play goes on with the same song", |snap| {
+                snap.queue.current_index == Some(0)
+                    && snap.status == PlaybackStatus::Playing
+                    && snap.position_ms > 100
+            })
+            .await;
     }
 
     #[tokio::test]
@@ -774,10 +868,7 @@ mod tests {
                 no_stream("a (ERROR: Available to Music Premium members)"),
                 PlayFailure::Unplayable,
             ),
-            (
-                no_stream("a (LOGIN_REQUIRED: Sign in to confirm you’re not a bot)"),
-                PlayFailure::Broken,
-            ),
+            (InnerTubeError::BotCheck, PlayFailure::BotCheck),
             (InnerTubeError::HttpStatus(403), PlayFailure::Broken),
             (InnerTubeError::HttpStatus(503), PlayFailure::Offline),
             (

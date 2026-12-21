@@ -77,6 +77,7 @@ pub(super) mod fake {
         pub no_radio: Mutex<bool>,
         pub radio_hangs: Mutex<bool>,
         pub gone: Mutex<HashSet<String>>,
+        pub bot_check: Mutex<bool>,
         /// Songs whose stream host does not answer, although YouTube does.
         pub dead_hosts: Mutex<HashSet<String>>,
         pub radios: Mutex<HashMap<String, Vec<Track>>>,
@@ -112,6 +113,9 @@ pub(super) mod fake {
 
         pub fn audio(&self, id: &str) -> Answer<ResolvedStream> {
             self.note(format!("audio {id}"))?;
+            if *self.bot_check.lock() {
+                return Err(InnerTubeError::BotCheck);
+            }
             if self.dead_hosts.lock().contains(id) {
                 return Err(InnerTubeError::Unreachable("stream timed out".into()));
             }
