@@ -1,9 +1,9 @@
 //! What a search lists, in the order it is shown. The keyboard walks the same order.
 
-use std::collections::HashSet;
+use std::{cell::RefCell, collections::HashSet, rc::Rc};
 
 use rytm_core::{
-    AlbumCard, AppAxis, ArtistCard, MusicSearchResults, MusicSearchTop, Track, VideoItem,
+    AlbumCard, AppAxis, ArtistCard, MusicSearchResults, MusicSearchTop, Playlist, Track, VideoItem,
     WaveformSectionKind,
 };
 
@@ -41,6 +41,10 @@ pub(super) enum Action {
 }
 
 impl Action {
+    pub(super) fn element_id(&self) -> gpui::ElementId {
+        format!("command-result-{self:?}").into()
+    }
+
     /// The section a result belongs to, also when it is shown as the top result.
     pub(super) fn section(&self) -> Section {
         match self {
@@ -76,7 +80,7 @@ impl Section {
             Self::Quick => store.t("Quick Actions", "クイック操作"),
             Self::Link => store.t("Link", "リンク"),
             Self::Top => store.t("Top result", "上位の検索結果"),
-            Self::Songs => store.t("Songs", "楽曲"),
+            Self::Songs => store.t("Songs", "曲"),
             Self::Albums => store.t("Albums", "アルバム"),
             Self::Artists => store.t("Artists", "アーティスト"),
             Self::Playlists => store.t("Playlists", "プレイリスト"),
@@ -243,8 +247,69 @@ pub(super) fn filter_for(store: &AppStore, link: &LinkQuery) -> Option<ResultFil
 }
 
 pub(super) fn is_match(query: &str, fields: &[&str]) -> bool {
-    let text = fields.join(" ").to_lowercase();
-    query.split_whitespace().all(|word| text.contains(word))
+    matches_key(query, &fields.join(" ").to_lowercase())
+}
+
+fn matches_key(query: &str, key: &str) -> bool {
+    query.split_whitespace().all(|word| key.contains(word))
+}
+
+fn track_fields(track: &Track) -> [&str; 3] {
+    [
+        &track.title,
+        &track.artist,
+        track.album.as_deref().unwrap_or(""),
+    ]
+}
+
+#[derive(Default)]
+pub(crate) struct PlaylistSearchKeys(RefCell<Rc<PlaylistKeys>>);
+
+#[derive(Default)]
+struct PlaylistKeys {
+    playlists: Vec<PlaylistKey>,
+    tracks: Vec<String>,
+}
+
+struct PlaylistKey {
+    id: String,
+    updated_at: String,
+    name: String,
+    track_count: usize,
+    text: String,
+}
+
+impl PlaylistSearchKeys {
+    fn for_library(&self, library: &[Playlist]) -> Rc<PlaylistKeys> {
+        let mut keys = self.0.borrow_mut();
+        let same_revision = keys.playlists.len() == library.len()
+            && keys.playlists.iter().zip(library).all(|(key, playlist)| {
+                key.id == playlist.id
+                    && key.updated_at == playlist.updated_at
+                    && key.name == playlist.name
+                    && key.track_count == playlist.tracks.len()
+            });
+        if !same_revision {
+            *keys = Rc::new(PlaylistKeys {
+                playlists: library
+                    .iter()
+                    .map(|playlist| PlaylistKey {
+                        id: playlist.id.clone(),
+                        updated_at: playlist.updated_at.clone(),
+                        name: playlist.name.clone(),
+                        track_count: playlist.tracks.len(),
+                        text: format!("{} playlist プレイリスト", playlist.name).to_lowercase(),
+                    })
+                    .collect(),
+                tracks: library
+                    .iter()
+                    .flat_map(|playlist| &playlist.tracks)
+                    .map(|track| track_fields(track).join(" ").to_lowercase())
+                    .collect(),
+            });
+        }
+        keys.clone()
+    }
 }
 
 fn found(store: &AppStore) -> Option<&MusicSearchResults> {
@@ -259,22 +324,21 @@ fn top_song(store: &AppStore) -> Option<&Track> {
 }
 
 fn matching_tracks<'a>(store: &'a AppStore, query: &'a str) -> impl Iterator<Item = &'a Track> {
+    let keys = store.playlist_search_keys.for_library(&store.playlists);
+    let playlist_tracks = store
+        .playlists
+        .iter()
+        .flat_map(|playlist| &playlist.tracks)
+        .enumerate()
+        .filter(move |(index, _)| matches_key(query, &keys.tracks[*index]))
+        .map(|(_, track)| track);
     store
         .liked
         .iter()
         .chain(&store.history)
         .chain(&store.playback.queue.items)
-        .chain(store.playlists.iter().flat_map(|playlist| &playlist.tracks))
-        .filter(move |track| {
-            is_match(
-                query,
-                &[
-                    &track.title,
-                    &track.artist,
-                    track.album.as_deref().unwrap_or(""),
-                ],
-            )
-        })
+        .filter(move |track| is_match(query, &track_fields(track)))
+        .chain(playlist_tracks)
         .chain(found(store).into_iter().flat_map(|found| &found.tracks))
 }
 
@@ -439,10 +503,13 @@ fn music(store: &AppStore, query: &str) -> Vec<ResultRow> {
 }
 
 fn playlists(store: &AppStore, query: &str) -> Vec<ResultRow> {
+    let keys = store.playlist_search_keys.for_library(&store.playlists);
     let local = store
         .playlists
         .iter()
-        .filter(|playlist| is_match(query, &[&playlist.name, "playlist プレイリスト"]))
+        .zip(&keys.playlists)
+        .filter(|(_, key)| matches_key(query, &key.text))
+        .map(|(playlist, _)| playlist)
         .take(PLAYLISTS)
         .map(|playlist| ResultRow {
             picture: playlist
@@ -584,4 +651,46 @@ fn commands(store: &AppStore, query: &str) -> Vec<ResultRow> {
         ));
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playlist_search_reuses_prepared_text_until_the_library_changes() {
+        let (_runtime, mut store) = crate::state::tests::test_store();
+        store.playlists.push(Playlist {
+            id: "list".into(),
+            name: "Library".into(),
+            description: None,
+            cover_url: None,
+            tracks: (0..1000)
+                .map(|index| Track {
+                    id: index.to_string(),
+                    title: "A Song".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            created_at: "first".into(),
+            updated_at: "first".into(),
+        });
+        let keys = store.playlist_search_keys.for_library(&store.playlists);
+        assert_eq!(matching_tracks(&store, "absent").count(), 0);
+        assert!(Rc::ptr_eq(
+            &keys,
+            &store.playlist_search_keys.for_library(&store.playlists)
+        ));
+
+        store.playlists[0].updated_at = "second".into();
+        store.playlists[0].tracks[999].title = "New Song".into();
+        assert_eq!(
+            matching_tracks(&store, "new song").next().unwrap().id,
+            "999"
+        );
+        assert!(!Rc::ptr_eq(
+            &keys,
+            &store.playlist_search_keys.for_library(&store.playlists)
+        ));
+    }
 }

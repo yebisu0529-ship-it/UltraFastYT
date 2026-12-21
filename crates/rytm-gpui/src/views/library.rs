@@ -43,8 +43,6 @@ type AppCx<'a> = Context<'a, UltraFastApp>;
 struct LibraryUi {
     filter: Entity<InputState>,
     adding: Option<Track>,
-    cloud_selected: Option<String>,
-    cloud_request: u64,
     loaded: Option<(LibraryTab, Option<(u64, AccountStatus)>)>,
     revision: u64,
     loading: bool,
@@ -139,12 +137,10 @@ fn refresh(app: &mut UltraFastApp, ui: &Entity<LibraryUi>, cx: &mut AppCx<'_>) {
     let revision = ui.update(cx, |state, _| {
         state.loaded = Some(key);
         state.adding = None;
-        state.cloud_selected = None;
         state.revision += 1;
         state.loading = fetch;
         state.revision
     });
-    app.store.cloud_playlist = None;
     app.store.library_loading = fetch;
     if !fetch {
         return;
@@ -774,8 +770,6 @@ pub fn render(
         LibraryUi {
             filter,
             adding: None,
-            cloud_selected: None,
-            cloud_request: 0,
             loaded: None,
             revision: 0,
             loading: false,
@@ -788,6 +782,7 @@ pub fn render(
         }
     });
     refresh(app, &ui, cx);
+    crate::navigation::refresh_cloud_playlist(app, cx);
     let tab = app.store.library_tab;
     let title = match tab {
         LibraryTab::Liked | LibraryTab::CloudLiked => app.store.tr(Text::Liked),

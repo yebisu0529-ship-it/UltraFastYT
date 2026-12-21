@@ -3,22 +3,17 @@
 //! The store holds the page on screen. A visit the listener leaves takes along whatever another
 //! page could change, so going back shows the same page without asking anyone for it again.
 
-use std::time::{Duration, Instant};
-
 use gpui::{AnyEntity, ScrollHandle};
-use rytm_core::{AppAxis, DiscoveryFeed, MusicChartsData, PopularMix, VideoItem};
+use rytm_core::{AppAxis, DiscoveryFeed, MusicChartsData, Playlist, PopularMix, VideoItem};
 
 use super::pages::{AlbumVisit, ArtistVisit};
 use crate::{
     app::ControlAction,
-    state::{AppStore, LibraryTab, MusicView, YtSearchStatus, YtView},
+    state::{AppStore, LibraryTab, MusicView, RemoteContext, YtSearchStatus, YtView},
     views::palette::ShownSearch,
 };
 
 const MAX_VISITS: usize = 50;
-/// The player confirms a move between music and video a moment later. Until then it can still
-/// report the side the listener has just left.
-const PLAYER_ECHO: Duration = Duration::from_secs(1);
 
 /// Which page is on screen, as the store says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +29,14 @@ impl Screen {
             (AppAxis::Music, MusicView::Library) => Self::Library(store.library_tab),
             (AppAxis::Music, view) => Self::Music(view),
             (AppAxis::YouTube, _) => Self::Video(store.yt_view),
+        }
+    }
+
+    #[cfg(test)]
+    fn axis(self) -> AppAxis {
+        match self {
+            Self::Music(_) | Self::Library(_) => AppAxis::Music,
+            Self::Video(_) => AppAxis::YouTube,
         }
     }
 
@@ -72,6 +75,7 @@ pub(crate) enum Place {
     Library {
         tab: LibraryTab,
         playlist: Option<String>,
+        cloud: Option<Box<CloudPlaylistVisit>>,
     },
     Search(Option<Box<ShownSearch>>),
     Artist(ArtistVisit),
@@ -106,6 +110,7 @@ impl Place {
             Screen::Library(tab) => Self::Library {
                 tab,
                 playlist: None,
+                cloud: None,
             },
             Screen::Video(YtView::Search) => Self::VideoSearch(None),
             Screen::Video(view) => Self::Video(view),
@@ -117,10 +122,18 @@ impl Place {
         match self {
             Self::Explore(shown) => *shown = Some(Box::new(ExploreShown::of(store))),
             Self::Discover(shown) => *shown = Some(Box::new(DiscoverShown::of(store))),
-            Self::Library { playlist, .. } => playlist.clone_from(&store.selected_playlist_id),
+            Self::Library {
+                tab: LibraryTab::Playlists,
+                playlist,
+                ..
+            } => playlist.clone_from(&store.selected_playlist_id),
             Self::Search(shown) => *shown = Some(Box::new(ShownSearch::take(store))),
             Self::VideoSearch(shown) => *shown = Some(Box::new(VideoSearchShown::of(store))),
-            Self::Music(_) | Self::Artist(_) | Self::Album(_) | Self::Video(_) => {}
+            Self::Library { .. }
+            | Self::Music(_)
+            | Self::Artist(_)
+            | Self::Album(_)
+            | Self::Video(_) => {}
         }
     }
 
@@ -139,12 +152,14 @@ impl Place {
             }
             Self::Library {
                 tab: LibraryTab::Playlists,
-                playlist: Some(id),
+                playlist,
+                ..
             } => {
-                if let Some(playlist) = store.playlists.iter().find(|list| list.id == *id) {
-                    store.selected_playlist = Some(playlist.clone());
-                    store.selected_playlist_id = Some(id.clone());
-                }
+                store.selected_playlist = playlist
+                    .as_deref()
+                    .and_then(|id| store.playlists.iter().find(|list| list.id == id))
+                    .cloned();
+                store.selected_playlist_id = store.selected_playlist.as_ref().map(|p| p.id.clone());
             }
             Self::Search(shown) => {
                 if let Some(shown) = shown.take() {
@@ -165,10 +180,24 @@ impl Place {
     }
 }
 
+pub(crate) struct CloudPlaylistVisit {
+    pub(crate) id: String,
+    pub(super) context: RemoteContext,
+    pub(super) request: u64,
+    pub(super) details: Option<Playlist>,
+}
+
+impl CloudPlaylistVisit {
+    pub(crate) fn playlist(&self, context: RemoteContext) -> Option<&Playlist> {
+        self.details.as_ref().filter(|_| self.context == context)
+    }
+}
+
 /// One stop on the way.
 pub(crate) struct Visit {
     pub(super) place: Place,
     pub(super) scroll: ScrollHandle,
+    pub(super) remote: Option<RemoteContext>,
     /// What the page keeps for itself while it is open. See [`super::page_state`].
     pub(super) state: Option<AnyEntity>,
 }
@@ -178,6 +207,7 @@ impl Visit {
         Self {
             place,
             scroll: ScrollHandle::new(),
+            remote: None,
             state: None,
         }
     }
@@ -193,7 +223,7 @@ pub(crate) enum Step {
 pub(crate) struct History {
     visits: Vec<Visit>,
     at: usize,
-    left: Option<(Screen, Instant)>,
+    revision: u64,
     requests: u64,
 }
 
@@ -206,9 +236,13 @@ impl History {
         Self {
             visits: vec![Visit::new(place)],
             at: 0,
-            left: None,
+            revision: 0,
             requests: 0,
         }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub(crate) fn current(&self) -> &Visit {
@@ -238,6 +272,17 @@ impl History {
         }
     }
 
+    pub(crate) fn cloud_selection(&self) -> Option<&CloudPlaylistVisit> {
+        match &self.current().place {
+            Place::Library {
+                tab: LibraryTab::CloudPlaylists,
+                cloud,
+                ..
+            } => cloud.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Whether an artist or album page on screen is still waiting for something.
     pub(crate) fn page_loading(&self) -> bool {
         match &self.current().place {
@@ -258,7 +303,7 @@ impl History {
     }
 
     fn push(&mut self, visit: Visit) {
-        self.left = Some((self.current().place.screen(), Instant::now()));
+        self.revision = self.revision.wrapping_add(1);
         self.visits.truncate(self.at + 1);
         self.visits.push(visit);
         if self.visits.len() > MAX_VISITS {
@@ -292,6 +337,7 @@ impl History {
         Some(Visit {
             place,
             scroll: visit.scroll.clone(),
+            remote: visit.remote,
             state: None,
         })
     }
@@ -303,6 +349,15 @@ impl History {
                 Place::Artist(artist) => artist.mark_liked(id, liked),
                 Place::Album(album) => album.mark_liked(id, liked),
                 Place::Search(Some(shown)) => shown.mark_liked(id, liked),
+                Place::Library {
+                    cloud: Some(cloud), ..
+                } => {
+                    for track in cloud.details.iter_mut().flat_map(|list| &mut list.tracks) {
+                        if track.id == id {
+                            track.is_liked = liked;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -340,9 +395,14 @@ pub(crate) fn follow(store: &mut AppStore) {
         return;
     }
     if left.turns_into(screen) {
-        if let Some(place) = Place::on_screen(screen) {
-            store.pages.current_mut().place = place;
+        keep_current(store);
+        if let (Place::Library { tab, .. }, Screen::Library(next)) =
+            (&mut store.pages.current_mut().place, screen)
+        {
+            *tab = next;
         }
+        store.pages.revision = store.pages.revision.wrapping_add(1);
+        show_current(store);
         return;
     }
     let visit = match Place::on_screen(screen) {
@@ -364,18 +424,6 @@ pub(crate) fn follow(store: &mut AppStore) {
     open(store, visit);
 }
 
-/// Records a page the player opened, such as the cinema for a video that starts.
-pub(crate) fn follow_player(store: &mut AppStore) {
-    let screen = Screen::of(store);
-    let echo = store
-        .pages
-        .left
-        .is_some_and(|(left, at)| left == screen && at.elapsed() < PLAYER_ECHO);
-    if !echo {
-        follow(store);
-    }
-}
-
 /// Moves to the nearest page in that direction and gives the store what it showed. Returns the
 /// page to put on screen, or `None` when there is none.
 pub(super) fn step(store: &mut AppStore, step: Step) -> Option<Screen> {
@@ -383,9 +431,8 @@ pub(super) fn step(store: &mut AppStore, step: Step) -> Option<Screen> {
         .pages
         .next_stop(step, store.config.youtube_axis_enabled)?;
     keep_current(store);
-    let pages = &mut store.pages;
-    pages.left = Some((pages.current().place.screen(), Instant::now()));
-    pages.at = to;
+    store.pages.at = to;
+    store.pages.revision = store.pages.revision.wrapping_add(1);
     show_current(store);
     Some(store.pages.current().place.screen())
 }
@@ -401,6 +448,7 @@ pub(super) fn show_current(store: &mut AppStore) {
 }
 
 pub(crate) struct ExploreShown {
+    remote: RemoteContext,
     country: String,
     genre: Option<String>,
     genre_params: Option<String>,
@@ -412,6 +460,7 @@ pub(crate) struct ExploreShown {
 impl ExploreShown {
     fn of(store: &AppStore) -> Self {
         Self {
+            remote: store.remote_context(),
             country: store.explore_country.clone(),
             genre: store.explore_genre.clone(),
             genre_params: store.explore_genre_params.clone(),
@@ -422,14 +471,19 @@ impl ExploreShown {
 
     fn put(self, store: &mut AppStore) {
         // The same filter still has its charts in the store, perhaps newer ones.
-        if store.explore_country == self.country && store.explore_genre == self.genre {
+        let current = self.remote == store.remote_context();
+        if current
+            && store.explore_country == self.country
+            && store.explore_genre == self.genre
+            && store.explore_genre_params == self.genre_params
+        {
             return;
         }
         store.explore_country = self.country;
         store.explore_genre = self.genre;
         store.explore_genre_params = self.genre_params;
-        store.charts = self.charts;
-        store.mixes = self.mixes;
+        store.charts = self.charts.filter(|_| current);
+        store.mixes = if current { self.mixes } else { Vec::new() };
         store.explore_loading = false;
     }
 }
@@ -457,7 +511,8 @@ impl DiscoverShown {
     }
 
     fn put(self, store: &mut AppStore) {
-        if store.discover_mode == self.mode
+        if store.recommendation_generation == self.generation
+            && store.discover_mode == self.mode
             && store.discover_mood == self.mood
             && store.discover_new_artists == self.new_artists
             && store.discover_reroll == self.reroll
@@ -477,6 +532,7 @@ impl DiscoverShown {
 }
 
 pub(crate) struct VideoSearchShown {
+    remote: Option<RemoteContext>,
     query: String,
     results: Vec<VideoItem>,
     status: YtSearchStatus,
@@ -485,6 +541,7 @@ pub(crate) struct VideoSearchShown {
 impl VideoSearchShown {
     fn of(store: &AppStore) -> Self {
         Self {
+            remote: store.cinema_search_context,
             query: store.cinema_search_query.clone(),
             results: store.yt_search_results.clone(),
             status: store.cinema_search_status,
@@ -492,16 +549,19 @@ impl VideoSearchShown {
     }
 
     fn put(self, store: &mut AppStore) {
-        if store.cinema_search_query == self.query {
+        let same_search = store.cinema_search_query == self.query
+            && store.cinema_search_context == Some(store.remote_context());
+        let current = self.remote == Some(store.remote_context());
+        if same_search && current {
             return;
         }
         store.begin_video_search(&self.query);
-        store.yt_search_results = self.results;
-        // An answer that never arrived cannot be waited for any more.
-        store.cinema_search_status = match self.status {
-            YtSearchStatus::Loading => YtSearchStatus::Failed,
-            settled => settled,
-        };
+        if current && self.status != YtSearchStatus::Loading {
+            store.yt_search_results = self.results;
+            store.cinema_search_status = self.status;
+        } else {
+            store.cinema_search_context = None;
+        }
     }
 }
 
@@ -538,6 +598,7 @@ mod tests {
 
     fn walk(store: &mut AppStore, to: Step) -> Option<Screen> {
         let screen = step(store, to)?;
+        store.select_axis(screen.axis());
         put(store, screen);
         follow(store);
         Some(screen)
@@ -622,19 +683,34 @@ mod tests {
     }
 
     #[test]
-    fn a_video_that_starts_is_a_page_and_a_late_word_from_the_player_is_not() {
+    fn a_player_opened_video_is_a_stop_in_history() {
         let (_rt, mut store) = test_store();
         store.config.youtube_axis_enabled = true;
         put(&mut store, CINEMA);
-        follow_player(&mut store);
+        follow(&mut store);
         assert_eq!(store.pages.screens(), [HOME, CINEMA]);
+    }
 
-        go(&mut store, HOME);
-        put(&mut store, CINEMA);
-        follow_player(&mut store);
-        put(&mut store, HOME);
-        follow_player(&mut store);
-        assert_eq!(store.pages.screens(), [HOME, CINEMA, HOME]);
+    #[test]
+    fn a_late_video_snapshot_after_back_keeps_the_music_page() {
+        use rytm_core::PlaybackSnapshot;
+
+        let (_rt, mut store) = test_store();
+        store.config.youtube_axis_enabled = true;
+        go(&mut store, CINEMA);
+        let video = PlaybackSnapshot {
+            axis: AppAxis::YouTube,
+            ..Default::default()
+        };
+        store.set_playback(video.clone());
+        assert_eq!(walk(&mut store, Step::Back), Some(HOME));
+        store.set_playback(PlaybackSnapshot::default());
+        store.set_playback(video);
+        follow(&mut store);
+
+        assert_eq!(Screen::of(&store), HOME);
+        assert_eq!(store.pages.screens(), [HOME, CINEMA]);
+        assert_eq!(walk(&mut store, Step::Forward), Some(CINEMA));
     }
 
     #[test]

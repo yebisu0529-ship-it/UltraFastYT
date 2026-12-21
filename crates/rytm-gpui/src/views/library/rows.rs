@@ -66,12 +66,10 @@ impl TrackList {
             Self::History => return &store.history,
             Self::CloudLiked => return &store.cloud_liked,
             Self::CloudHistory => return &store.cloud_history,
-            Self::Playlist => &store.selected_playlist,
-            Self::CloudPlaylist => &store.cloud_playlist,
+            Self::Playlist => store.selected_playlist.as_ref(),
+            Self::CloudPlaylist => store.cloud_playlist(),
         };
-        playlist
-            .as_ref()
-            .map_or(&[], |playlist| playlist.tracks.as_slice())
+        playlist.map_or(&[], |playlist| playlist.tracks.as_slice())
     }
 
     pub(super) fn is_playlist(self) -> bool {

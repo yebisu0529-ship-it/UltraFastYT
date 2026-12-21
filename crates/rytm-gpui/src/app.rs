@@ -1170,6 +1170,14 @@ impl UltraFastApp {
         }
     }
 
+    fn select_axis(&mut self, axis: AppAxis, cx: &mut Context<Self>) {
+        let changed = self.store.axis != axis;
+        self.store.select_axis(axis);
+        if changed {
+            self.playback(PlaybackCommand::Axis(axis), cx);
+        }
+    }
+
     pub fn dispatch(&mut self, action: ControlAction, window: &mut Window, cx: &mut Context<Self>) {
         // `window_action` records the dismissal itself when the mini player closes the setup.
         let in_first_run_setup = !matches!(action, ControlAction::Window(_))
@@ -1187,10 +1195,7 @@ impl UltraFastApp {
                     self.last_ui_controls = None;
                 }
                 self.store.music_view = view;
-                if self.store.axis != AppAxis::Music {
-                    self.store.axis = AppAxis::Music;
-                    self.playback(PlaybackCommand::Axis(AppAxis::Music), cx);
-                }
+                self.select_axis(AppAxis::Music, cx);
             }
             ControlAction::YouTube(view) => {
                 self.store.close_popovers();
@@ -1205,10 +1210,7 @@ impl UltraFastApp {
                     self.last_ui_controls = None;
                 }
                 self.store.yt_view = view;
-                if self.store.axis != AppAxis::YouTube {
-                    self.store.axis = AppAxis::YouTube;
-                    self.playback(PlaybackCommand::Axis(AppAxis::YouTube), cx);
-                }
+                self.select_axis(AppAxis::YouTube, cx);
             }
             ControlAction::LibraryTab(tab) => {
                 self.store.close_popovers();
@@ -1221,10 +1223,7 @@ impl UltraFastApp {
                     self.last_ui_controls = None;
                 }
                 self.store.show_library_tab(tab);
-                if self.store.axis != AppAxis::Music {
-                    self.store.axis = AppAxis::Music;
-                    self.playback(PlaybackCommand::Axis(AppAxis::Music), cx);
-                }
+                self.select_axis(AppAxis::Music, cx);
             }
             ControlAction::SettingsTab(tab) => {
                 self.store.close_popovers();
@@ -1265,16 +1264,12 @@ impl UltraFastApp {
             ControlAction::ToggleTalkTranslate => {
                 self.store.talk_translate_open = !self.store.talk_translate_open;
                 if self.store.talk_translate_open
-                    && (self.store.axis != AppAxis::YouTube
-                        || self.store.yt_view != YtView::Cinema)
+                    && (self.store.axis != AppAxis::YouTube || self.store.yt_view != YtView::Cinema)
                     && self.store.playback.current_video.is_some()
                     && self.store.config.youtube_axis_enabled
                 {
                     self.store.yt_view = YtView::Cinema;
-                    if self.store.axis != AppAxis::YouTube {
-                        self.store.axis = AppAxis::YouTube;
-                        self.playback(PlaybackCommand::Axis(AppAxis::YouTube), cx);
-                    }
+                    self.select_axis(AppAxis::YouTube, cx);
                 }
             }
             ControlAction::CloseOverlay => {
@@ -2409,19 +2404,22 @@ impl UltraFastApp {
         if kind == "navigate" {
             match self.resolve_navigate_target(&action) {
                 Ok((axis, view, target)) if axis != self.store.axis => {
+                    self.store.select_axis(self.store.axis);
                     let job = self.store.spawn_backend(move |backend| async move {
                         backend.switch_axis(axis).await
                     });
                     let view_name = view.to_string();
+                    let revision = self.store.pages.revision();
                     cx.spawn(async move |view_handle, cx| {
                         let outcome = job.await;
                         let updated = view_handle.update(cx, |app, cx| {
                             let payload = match outcome {
-                                Ok(Ok(snap)) => {
+                                Ok(Ok(snap)) if app.store.pages.revision() == revision => {
                                     app.store.close_popovers();
                                     app.video_engine.stop(None);
                                     app.store.cover_flow_animating = false;
                                     app.last_ui_controls = None;
+                                    app.store.select_axis(axis);
                                     app.store.set_playback(snap);
                                     match target {
                                         ControlAction::Music(v) => app.store.music_view = v,
@@ -2429,6 +2427,7 @@ impl UltraFastApp {
                                         ControlAction::LibraryTab(t) => app.store.show_library_tab(t),
                                         _ => {}
                                     }
+                                    navigation::follow(&mut app.store);
                                     cx.notify();
                                     let snapshot = app.ui_snapshot(limit);
                                     json!({
@@ -2438,6 +2437,12 @@ impl UltraFastApp {
                                         "snapshot": snapshot,
                                     })
                                 }
+                                Ok(Ok(_)) => json!({
+                                    "request_id": request_id,
+                                    "ok": false,
+                                    "error": "Navigation superseded",
+                                    "snapshot": app.ui_snapshot(limit),
+                                }),
                                 Ok(Err(error)) => {
                                     let snapshot = app.ui_snapshot(limit);
                                     json!({
@@ -2744,7 +2749,8 @@ impl Render for UltraFastApp {
         self.artwork_cache
             .update(cx, |cache, _| cache.begin_frame());
         self.store.fullscreen = window.is_fullscreen();
-        navigation::follow_player(&mut self.store);
+        navigation::follow(&mut self.store);
+        navigation::refresh_remote_page(self, cx);
         views::cinema::sync_interactions(self, window, cx);
         if self.store.axis != AppAxis::Music || self.store.music_view != MusicView::Stage {
             self.store.focus_mode = false;

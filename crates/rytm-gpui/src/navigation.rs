@@ -6,17 +6,17 @@ mod pages;
 use std::rc::Rc;
 
 use gpui::{AppContext as _, Context, Entity, ScrollHandle, Window};
-use rytm_core::{AlbumCard, ArtistCard, ArtistPage, Track};
+use rytm_core::{AlbumCard, ArtistCard, ArtistPage, Playlist, Track};
 use rytm_server::{BackendError, BackendResult};
 
 use crate::{
     app::UltraFastApp,
-    state::{AppStore, MusicView},
+    state::{AppStore, LibraryTab, MusicView, YtView},
     views::palette::{ResultFilter, ShownSearch},
 };
 
-pub(crate) use history::{History, Step, follow, follow_player};
-use history::{Place, Screen, Visit};
+use history::{CloudPlaylistVisit, Place, Screen, Visit};
+pub(crate) use history::{History, Step, follow};
 pub(crate) use pages::{AlbumVisit, ArtistVisit, Failure, Load, Saved, card_id};
 
 /// Opens an artist. A track often knows only the name; the page then opens on the artist of
@@ -64,7 +64,7 @@ pub(crate) fn open_artist_card(
     let request = app.store.pages.next_request();
     let visit = ArtistVisit::new(request, card);
     open_page(app, Place::Artist(visit), window, cx);
-    load_artist(app, request, cx);
+    refresh_remote_page(app, cx);
 }
 
 /// Opens an album by its browse ID. The title shows while the page loads.
@@ -107,7 +107,7 @@ pub(crate) fn open_album_card(
     let request = app.store.pages.next_request();
     let visit = AlbumVisit::new(request, card);
     open_page(app, Place::Album(visit), window, cx);
-    load_album(app, request, cx);
+    refresh_remote_page(app, cx);
 }
 
 /// Opens the search page for a name nothing else is known about.
@@ -152,11 +152,22 @@ fn walk(
     window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) -> bool {
+    let cinema = Screen::Video(YtView::Cinema);
+    let from = Screen::of(&app.store);
     let Some(screen) = history::step(&mut app.store, step) else {
         return false;
     };
     app.dispatch(screen.action(), window, cx);
-    app.window_focus.focus(window, cx);
+    if from == cinema && screen != cinema && window.is_fullscreen() {
+        window.toggle_fullscreen();
+    }
+    if screen == Screen::Music(MusicView::Search)
+        && let Some(input) = app.store.palette_input.clone()
+    {
+        input.update(cx, |input, cx| input.focus(window, cx));
+    } else {
+        app.window_focus.focus(window, cx);
+    }
     true
 }
 
@@ -194,25 +205,49 @@ fn open_page(
     keep_search(&mut app.store);
     app.uncover_page(window, cx);
     history::open(&mut app.store, Visit::new(place));
+    history::show_current(&mut app.store);
     app.dispatch(screen.action(), window, cx);
     app.window_focus.focus(window, cx);
+}
+
+pub(crate) fn open_local_playlist(
+    app: &mut UltraFastApp,
+    id: String,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    if app.store.playlists.iter().any(|playlist| playlist.id == id) {
+        open_page(
+            app,
+            Place::Library {
+                tab: LibraryTab::Playlists,
+                playlist: Some(id),
+                cloud: None,
+            },
+            window,
+            cx,
+        );
+    }
 }
 
 /// A page opened from the search window leaves the search window behind. Its results stay one
 /// step back, as the search page.
 pub(crate) fn keep_search(store: &mut AppStore) {
-    if store.palette_open
-        && !store.palette_query.trim().is_empty()
-        && store.pages.current().place.screen() != Screen::Music(MusicView::Search)
-    {
+    if !store.palette_open || store.palette_query.trim().is_empty() {
+        return;
+    }
+    if store.pages.current().place.screen() != Screen::Music(MusicView::Search) {
         history::open(store, Visit::new(Place::Search(None)));
     }
+    store.pages.current_mut().scroll = store.palette_search.overlay_scroll();
 }
 
 fn artists(store: &mut AppStore, request: u64) -> impl Iterator<Item = &mut ArtistVisit> {
+    let remote = store.remote_context();
     store
         .pages
         .visits_mut()
+        .filter(move |visit| visit.remote.is_none_or(|loaded| loaded == remote))
         .filter_map(move |visit| match &mut visit.place {
             Place::Artist(artist) if artist.request == request => Some(artist),
             _ => None,
@@ -220,13 +255,78 @@ fn artists(store: &mut AppStore, request: u64) -> impl Iterator<Item = &mut Arti
 }
 
 fn albums(store: &mut AppStore, request: u64) -> impl Iterator<Item = &mut AlbumVisit> {
+    let remote = store.remote_context();
     store
         .pages
         .visits_mut()
+        .filter(move |visit| visit.remote.is_none_or(|loaded| loaded == remote))
         .filter_map(move |visit| match &mut visit.place {
             Place::Album(album) if album.request == request => Some(album),
             _ => None,
         })
+}
+
+fn prepare_remote_page(store: &mut AppStore) -> Option<(MusicView, u64)> {
+    let context = store.remote_context();
+    let current = store.pages.current();
+    let Screen::Music(view @ (MusicView::Artist | MusicView::Album)) = current.place.screen()
+    else {
+        return None;
+    };
+    if current.remote == Some(context) {
+        return None;
+    }
+
+    let request = store.pages.next_request();
+    let current = store.pages.current_mut();
+    current.remote = Some(context);
+    match &mut current.place {
+        Place::Artist(visit) => visit.reload(request),
+        Place::Album(visit) => {
+            visit.request = request;
+            visit.page = Load::Loading;
+        }
+        _ => unreachable!(),
+    }
+    Some((view, request))
+}
+
+pub(crate) fn refresh_remote_page(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    if Screen::of(&app.store) == Screen::Video(YtView::Search)
+        && app.store.cinema_search_context != Some(app.store.remote_context())
+    {
+        load_video_search(app, app.store.cinema_search_query.clone(), cx);
+    }
+    match prepare_remote_page(&mut app.store) {
+        Some((MusicView::Artist, request)) => load_artist(app, request, cx),
+        Some((MusicView::Album, request)) => load_album(app, request, cx),
+        _ => {}
+    }
+}
+
+pub(crate) fn load_video_search(
+    app: &mut UltraFastApp,
+    query: String,
+    cx: &mut Context<UltraFastApp>,
+) {
+    let generation = app.store.begin_video_search(&query);
+    if query.is_empty() {
+        return;
+    }
+    let hide = app.store.cinema_hide_shorts;
+    app.run_backend(
+        move |backend| async move { Ok(backend.youtube_search(query, hide).await) },
+        move |app, result, _| match result {
+            Ok(results) => {
+                app.store.finish_video_search(generation, Some(results));
+            }
+            Err(error) if app.store.finish_video_search(generation, None) => {
+                app.store.toast("error", error.to_string());
+            }
+            Err(_) => {}
+        },
+        cx,
+    );
 }
 
 fn load_artist(app: &mut UltraFastApp, request: u64, cx: &mut Context<UltraFastApp>) {
@@ -263,10 +363,13 @@ fn finish_artist(store: &mut AppStore, request: u64, result: BackendResult<Artis
 }
 
 fn search_instead(store: &mut AppStore, request: u64, name: &str) {
+    let context = store.remote_context();
     for visit in store.pages.visits_mut() {
-        if matches!(&visit.place, Place::Artist(artist) if artist.request == request) {
+        if visit.remote.is_none_or(|loaded| loaded == context)
+            && matches!(&visit.place, Place::Artist(artist) if artist.request == request)
+        {
             let shown = ShownSearch::for_name(name, ResultFilter::All);
-            *visit = Visit::new(Place::Search(Some(Box::new(shown))));
+            visit.place = Place::Search(Some(Box::new(shown)));
         }
     }
     if Screen::of(store) == Screen::Music(MusicView::Artist)
@@ -294,6 +397,90 @@ fn load_album(app: &mut UltraFastApp, request: u64, cx: &mut Context<UltraFastAp
         },
         cx,
     );
+}
+
+pub(crate) fn select_cloud_playlist(
+    app: &mut UltraFastApp,
+    id: String,
+    cx: &mut Context<UltraFastApp>,
+) {
+    let Some(request) = begin_cloud_playlist(&mut app.store, id.clone()) else {
+        return;
+    };
+    app.run_backend(
+        move |backend| async move { Ok(backend.music_playlist(id).await) },
+        move |app, result, _| finish_cloud_playlist(&mut app.store, request, result),
+        cx,
+    );
+    cx.notify();
+}
+
+fn begin_cloud_playlist(store: &mut AppStore, id: String) -> Option<u64> {
+    let request = store.pages.next_request();
+    let context = store.remote_context();
+    let Place::Library {
+        tab: LibraryTab::CloudPlaylists,
+        cloud,
+        ..
+    } = &mut store.pages.current_mut().place
+    else {
+        return None;
+    };
+    *cloud = Some(Box::new(CloudPlaylistVisit {
+        id,
+        context,
+        request,
+        details: None,
+    }));
+    Some(request)
+}
+
+fn finish_cloud_playlist(store: &mut AppStore, request: u64, result: BackendResult<Playlist>) {
+    let context = store.remote_context();
+    let active = store
+        .pages
+        .cloud_selection()
+        .is_some_and(|visit| visit.request == request);
+    let Some(cloud) = store.pages.visits_mut().find_map(|visit| {
+        let Place::Library { cloud, .. } = &mut visit.place else {
+            return None;
+        };
+        cloud
+            .as_ref()
+            .is_some_and(|visit| visit.request == request && visit.context == context)
+            .then_some(cloud)
+    }) else {
+        return;
+    };
+    match result {
+        Ok(playlist) => {
+            if let Some(selected) = cloud.as_mut() {
+                selected.details = Some(playlist);
+            }
+        }
+        Err(error) => {
+            *cloud = None;
+            if active {
+                store.toast("error", error.to_string());
+            }
+        }
+    }
+}
+
+pub(crate) fn refresh_cloud_playlist(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    let remote = app.store.remote_context();
+    if app.store.account.signed_in
+        && let Some(selection) = app.store.pages.cloud_selection()
+        && selection.context != remote
+    {
+        select_cloud_playlist(app, selection.id.clone(), cx);
+    }
+}
+
+pub(crate) fn clear_cloud_playlist(store: &mut AppStore) {
+    if let Place::Library { cloud, .. } = &mut store.pages.current_mut().place {
+        *cloud = None;
+    }
 }
 
 /// Asks again for the page on screen, after a failure.
@@ -579,6 +766,139 @@ mod tests {
             history::step(&mut store, Step::Back),
             Some(Screen::Music(MusicView::Home))
         );
+    }
+
+    #[test]
+    fn a_local_playlist_leaves_the_search_one_step_back_with_its_scroll() {
+        let (_rt, mut store) = test_store();
+        store.palette_open = true;
+        store.palette_query = "ヨルシカ".into();
+        store
+            .palette_search
+            .overlay_scroll()
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(-240.)));
+        store.playlists.push(playlist("local"));
+        keep_search(&mut store);
+        store.palette_open = false;
+        history::open(
+            &mut store,
+            Visit::new(Place::Library {
+                tab: LibraryTab::Playlists,
+                playlist: Some("local".into()),
+                cloud: None,
+            }),
+        );
+        history::show_current(&mut store);
+        store.show_library_tab(LibraryTab::Playlists);
+        follow(&mut store);
+
+        assert_eq!(store.selected_playlist.as_ref().unwrap().id, "local");
+        assert_eq!(
+            history::step(&mut store, Step::Back),
+            Some(Screen::Music(MusicView::Search))
+        );
+        assert_eq!(store.palette_query, "ヨルシカ");
+        assert_eq!(store.pages.scroll().offset().y, gpui::px(-240.));
+        assert_eq!(
+            history::step(&mut store, Step::Back),
+            Some(Screen::Music(MusicView::Home))
+        );
+    }
+
+    fn playlist(id: &str) -> Playlist {
+        Playlist {
+            id: id.into(),
+            name: id.into(),
+            description: None,
+            cover_url: None,
+            tracks: vec![Track {
+                id: id.into(),
+                ..Default::default()
+            }],
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn cloud_playlist_history_restores_the_selection_and_its_playable_tracks_together() {
+        let (_rt, mut store) = test_store();
+        let tab = LibraryTab::CloudPlaylists;
+        store.show_library_tab(tab);
+        follow(&mut store);
+        let first = begin_cloud_playlist(&mut store, "A".into()).unwrap();
+        store.music_view = MusicView::Home;
+        follow(&mut store);
+        store.show_library_tab(tab);
+        follow(&mut store);
+        let second = begin_cloud_playlist(&mut store, "B".into()).unwrap();
+        finish_cloud_playlist(&mut store, second, Ok(playlist("B")));
+        finish_cloud_playlist(&mut store, first, Ok(playlist("A")));
+        assert_eq!(store.cloud_playlist().unwrap().tracks[0].id, "B");
+
+        assert_eq!(
+            history::step(&mut store, Step::Back),
+            Some(Screen::Music(MusicView::Home))
+        );
+        assert_eq!(
+            history::step(&mut store, Step::Back),
+            Some(Screen::Library(tab))
+        );
+        assert_eq!(store.pages.cloud_selection().unwrap().id, "A");
+        assert_eq!(store.cloud_playlist().unwrap().tracks[0].id, "A");
+        store.mark_liked("A", true);
+        assert!(store.cloud_playlist().unwrap().tracks[0].is_liked);
+
+        store.apply_auth_change(Default::default());
+        assert_eq!(store.pages.cloud_selection().unwrap().id, "A");
+        assert!(store.cloud_playlist().is_none());
+        assert_eq!(
+            history::step(&mut store, Step::Forward),
+            Some(Screen::Music(MusicView::Home))
+        );
+        assert_eq!(
+            history::step(&mut store, Step::Forward),
+            Some(Screen::Library(tab))
+        );
+        assert_eq!(store.pages.cloud_selection().unwrap().id, "B");
+        assert!(store.cloud_playlist().is_none());
+    }
+
+    #[test]
+    fn returning_to_an_artist_after_sign_out_reloads_the_same_visit() {
+        let (_rt, mut store) = test_store();
+        open_test_artist(&mut store, "UCa", "Artist");
+        let (_, request) = prepare_remote_page(&mut store).unwrap();
+        finish_artist(
+            &mut store,
+            request,
+            Ok(ArtistPage {
+                id: "UCa".into(),
+                name: "Old result".into(),
+                ..Default::default()
+            }),
+        );
+        store
+            .pages
+            .scroll()
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(-240.)));
+        store.music_view = MusicView::Home;
+        follow(&mut store);
+        store.apply_auth_change(Default::default());
+
+        assert_eq!(
+            history::step(&mut store, Step::Back),
+            Some(Screen::Music(MusicView::Artist))
+        );
+        let (_, reloaded) = prepare_remote_page(&mut store).unwrap();
+        assert_ne!(request, reloaded);
+        assert!(prepare_remote_page(&mut store).is_none());
+        assert_eq!(store.pages.scroll().offset().y, gpui::px(-240.));
+        let visit = store.pages.artist().unwrap();
+        assert_eq!(visit.known.id, "UCa");
+        assert!(matches!(visit.page, Load::Loading));
+        finish_artist(&mut store, request, Ok(ArtistPage::default()));
+        assert!(matches!(store.pages.artist().unwrap().page, Load::Loading));
     }
 
     #[test]

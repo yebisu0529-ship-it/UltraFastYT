@@ -17,7 +17,10 @@ use crate::{
     GpuiDesktopConfig, WindowAction,
     i18n::{Locale, Text, tr_pair},
     navigation::History,
-    views::{home::first_run::SoundCard, palette::PaletteSearch},
+    views::{
+        home::first_run::SoundCard,
+        palette::{PaletteSearch, PlaylistSearchKeys},
+    },
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -715,6 +718,13 @@ impl RecommendationVisibility {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RemoteContext {
+    account: u64,
+    language: u64,
+    locale: Locale,
+}
+
 pub struct AppStore {
     pub runtime: Handle,
     pub server_state: Arc<ServerState>,
@@ -728,6 +738,7 @@ pub struct AppStore {
     pub music_view: MusicView,
     pub yt_view: YtView,
     pub(crate) pages: History,
+    axis_follows_playback: bool,
     pub copilot_open: bool,
     pub palette_open: bool,
     pub settings_open: bool,
@@ -755,6 +766,7 @@ pub struct AppStore {
     pub config: AppConfig,
     pub account: AccountStatus,
     pub(crate) auth_generation: u64,
+    language_generation: u64,
     pub audio_output: AudioOutputState,
     pub update_status: UpdateStatus,
     pub sleep_timer: SleepTimerStatus,
@@ -820,6 +832,7 @@ pub struct AppStore {
     pub discover_reroll: u64,
     pub liked: Vec<Track>,
     pub playlists: Vec<Playlist>,
+    pub(crate) playlist_search_keys: PlaylistSearchKeys,
     pub selected_playlist_id: Option<String>,
     pub selected_playlist: Option<Playlist>,
     pub confirm_delete_playlist_id: Option<String>,
@@ -829,7 +842,6 @@ pub struct AppStore {
     pub cloud_liked: Vec<Track>,
     pub cloud_playlists: Vec<MusicShelfPlaylist>,
     /// The YouTube Music playlist open in the library.
-    pub(crate) cloud_playlist: Option<Playlist>,
     pub cloud_history: Vec<Track>,
     pub yt_home: Option<YouTubeHomeData>,
     pub yt_subs: Vec<ChannelSubscription>,
@@ -854,6 +866,7 @@ pub struct AppStore {
     pub cinema_search_query: String,
     pub(crate) cinema_search_status: YtSearchStatus,
     cinema_search_generation: u64,
+    pub(crate) cinema_search_context: Option<RemoteContext>,
     pub ai_messages: Vec<AiUiMessage>,
     pub ai_reply_context: Option<String>,
     pub ai_message_seq: u64,
@@ -916,6 +929,7 @@ impl AppStore {
             music_view: MusicView::Home,
             yt_view: YtView::Home,
             pages: History::starting_at(cfg.initial_axis),
+            axis_follows_playback: true,
             copilot_open: false,
             palette_open: false,
             settings_open: false,
@@ -942,6 +956,7 @@ impl AppStore {
             config: config.clone(),
             account: AccountStatus::default(),
             auth_generation: 0,
+            language_generation: 0,
             audio_output: AudioOutputState::default(),
             update_status: UpdateStatus::default(),
             sleep_timer: SleepTimerStatus::default(),
@@ -1009,6 +1024,7 @@ impl AppStore {
             discover_reroll: 0,
             liked: Vec::new(),
             playlists: Vec::new(),
+            playlist_search_keys: PlaylistSearchKeys::default(),
             selected_playlist_id: None,
             selected_playlist: None,
             confirm_delete_playlist_id: None,
@@ -1017,7 +1033,6 @@ impl AppStore {
             cache_summary: None,
             cloud_liked: Vec::new(),
             cloud_playlists: Vec::new(),
-            cloud_playlist: None,
             cloud_history: Vec::new(),
             yt_home: None,
             yt_subs: Vec::new(),
@@ -1042,6 +1057,7 @@ impl AppStore {
             cinema_search_query: String::new(),
             cinema_search_status: YtSearchStatus::Ready,
             cinema_search_generation: 0,
+            cinema_search_context: None,
             ai_messages: Vec::new(),
             ai_reply_context: None,
             ai_message_seq: 0,
@@ -1103,6 +1119,7 @@ impl AppStore {
 
     pub(crate) fn begin_video_search(&mut self, query: &str) -> u64 {
         self.cinema_search_generation = self.cinema_search_generation.wrapping_add(1);
+        self.cinema_search_context = Some(self.remote_context());
         self.cinema_search_query = query.to_owned();
         self.yt_search_results.clear();
         self.cinema_search_status = if query.is_empty() {
@@ -1119,6 +1136,7 @@ impl AppStore {
         results: Option<Vec<VideoItem>>,
     ) -> bool {
         if self.cinema_search_generation != generation
+            || self.cinema_search_context != Some(self.remote_context())
             || self.cinema_search_status != YtSearchStatus::Loading
         {
             return false;
@@ -1162,12 +1180,7 @@ impl AppStore {
         ] {
             mark(list);
         }
-        for playlist in self
-            .playlists
-            .iter_mut()
-            .chain(&mut self.selected_playlist)
-            .chain(&mut self.cloud_playlist)
-        {
+        for playlist in self.playlists.iter_mut().chain(&mut self.selected_playlist) {
             mark(&mut playlist.tracks);
         }
         if let Some(home) = &mut self.home {
@@ -1678,6 +1691,25 @@ impl AppStore {
         self.runtime.spawn(async move { operation(backend).await })
     }
 
+    pub(crate) fn remote_context(&self) -> RemoteContext {
+        RemoteContext {
+            account: self.auth_generation,
+            language: self.language_generation,
+            locale: self.locale,
+        }
+    }
+
+    pub(crate) fn select_axis(&mut self, axis: AppAxis) {
+        self.axis = axis;
+        self.axis_follows_playback = false;
+    }
+
+    pub(crate) fn cloud_playlist(&self) -> Option<&Playlist> {
+        self.pages
+            .cloud_selection()?
+            .playlist(self.remote_context())
+    }
+
     pub fn set_config(&mut self, config: AppConfig) {
         let old = &self.config.talk_translate;
         let new = &config.talk_translate;
@@ -1687,7 +1719,17 @@ impl AppStore {
         {
             self.talk_translate_generation = self.talk_translate_generation.wrapping_add(1);
         }
-        self.locale = Locale::resolve(&config.locale);
+        let locale = Locale::resolve(&config.locale);
+        if self.locale != locale {
+            self.language_generation = self.language_generation.wrapping_add(1);
+            self.locale = locale;
+            self.recommendation_generation = self.recommendation_generation.wrapping_add(1);
+            self.charts = None;
+            self.mixes.clear();
+            self.explore_loading = false;
+            self.discover = None;
+            self.discover_loading = false;
+        }
         if config.waveform_fx_mode == WaveformFxMode::Off {
             self.clear_waveform_transients();
         }
@@ -1706,12 +1748,15 @@ impl AppStore {
         self.recommendation_generation = self.recommendation_generation.wrapping_add(1);
         self.home = None;
         self.discover = None;
+        self.charts = None;
+        self.mixes.clear();
+        self.explore_loading = false;
+        self.discover_loading = false;
         self.home_visibility = Default::default();
         self.discover_visibility = Default::default();
         self.account = account;
         self.cloud_liked.clear();
         self.cloud_playlists.clear();
-        self.cloud_playlist = None;
         self.cloud_history.clear();
         self.yt_subs.clear();
         self.yt_watch_later.clear();
@@ -1763,7 +1808,8 @@ impl AppStore {
                 self.chord_chart_loading_for = None;
                 self.chord_chart_transcribe_for = None;
             }
-            if video_changed
+            if self.axis_follows_playback
+                && video_changed
                 && snapshot.axis == AppAxis::YouTube
                 && snapshot.current_video.is_some()
             {
@@ -1800,7 +1846,9 @@ impl AppStore {
         if was_playing && snapshot.status != PlaybackStatus::Playing {
             self.clear_waveform_transients();
         }
-        self.axis = snapshot.axis;
+        if self.axis_follows_playback {
+            self.axis = snapshot.axis;
+        }
         self.playback = snapshot;
         self.playback_received_at = now;
     }
@@ -2160,7 +2208,7 @@ impl AppStore {
             }
             WsEvent::Toast { level, message } => self.toast(level, message),
             WsEvent::Handoff(payload) => {
-                self.axis = payload.to_axis;
+                self.select_axis(payload.to_axis);
                 if payload.to_axis == AppAxis::YouTube {
                     self.yt_view = YtView::Cinema;
                 }
@@ -2588,7 +2636,6 @@ pub(crate) mod tests {
         store.cloud_history = songs().into();
         store.playlists = vec![playlist()];
         store.selected_playlist = Some(playlist());
-        store.cloud_playlist = Some(playlist());
         store.home = Some(MusicHomeData {
             quick_picks: songs().into(),
             sections: vec![shelf()],
@@ -2615,7 +2662,6 @@ pub(crate) mod tests {
                 &store.cloud_history,
                 &store.playlists[0].tracks,
                 &store.selected_playlist.as_ref().unwrap().tracks,
-                &store.cloud_playlist.as_ref().unwrap().tracks,
                 &home.quick_picks,
                 &home.sections[0].items,
                 &store.home_personal[0].items,

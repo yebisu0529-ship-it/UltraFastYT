@@ -39,14 +39,13 @@ pub(super) struct Style {
 pub(super) fn row(
     app: &UltraFastApp,
     row: ResultRow,
-    index: usize,
     selected: bool,
     style: Style,
     cx: &Context<UltraFastApp>,
 ) -> AnyElement {
     let hover = cx.theme().accent;
     let frame = div()
-        .id(("command-result", index))
+        .id(row.action.element_id())
         .flex()
         .items_center()
         .gap_0p5()
