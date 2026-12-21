@@ -878,7 +878,7 @@
       queueTrack: (tr) => addTrackToQueue(tr, "end"),
       toggleLike: (tr) => toggleLikeTrack(tr),
       startRadio: (tr) => tr && startSmartRadio(tr),
-      playTracks: async (tracks) => playQueueTracks(tracks, { autoplayRadio: true }),
+      playTracks: async (tracks) => playQueueTracks(tracks),
       onSnapshot: (snap) => {
         if (snap) applySnapshot(snap);
       },
@@ -4874,7 +4874,7 @@
 
     el.querySelector("#explorePlayAllBtn")?.addEventListener("click", () => {
       if (displayedTracks.length) {
-        playQueueTracks(displayedTracks, { autoplayRadio: true });
+        playQueueTracks(displayedTracks);
       }
     });
 
@@ -7802,20 +7802,22 @@
     if (track) loadTrackLyrics(track);
   }
 
-  async function playQueueTracks(tracks, { autoplayRadio = false, openLyrics = true } = {}) {
+  async function playQueueTracks(tracks, { openLyrics = true } = {}) {
     if (!Array.isArray(tracks) || !tracks.length) return null;
+    return startMusic(tracks[0], openLyrics, async () => {
+      await RYTM.api.updateQueue({ tracks, play_now: true });
+      return RYTM.api.getPlayerState();
+    });
+  }
+
+  async function startMusic(first, openLyrics, start) {
     try {
       hideAndDetachCornerMini({ pauseIfPlaying: true });
       setAxisUI("music");
       if (openLyrics) {
-        openLyricsPlayerForTrack(tracks[0]);
+        openLyricsPlayerForTrack(first);
       }
-      const payload = { tracks, play_now: true };
-      if (autoplayRadio) payload.autoplay_radio = true;
-      const snap = await changeMusicTrack(async () => {
-        await RYTM.api.updateQueue(payload);
-        return RYTM.api.getPlayerState();
-      });
+      const snap = await changeMusicTrack(start);
       if (snap) applySnapshot(snap);
       if (openLyrics && snap?.current_track) {
         loadTrackLyrics(snap.current_track);
@@ -7934,10 +7936,8 @@
   }
 
   async function startSmartRadio(track) {
-    const res = await RYTM.api.getMusicRadio(track.id).catch(() => ({ tracks: [] }));
-    const tracks = [track, ...(res.tracks || []).filter((t) => t.id !== track.id)];
-    await playQueueTracks(tracks, { autoplayRadio: true, openLyrics: true });
-    showToast("info", RYTM.i18n.t("toast_smart_radio_seeded", { title: track.title }));
+    const snap = await startMusic(track, true, () => RYTM.api.startRadio(track));
+    if (snap) showToast("info", RYTM.i18n.t("toast_smart_radio_seeded", { title: track.title }));
   }
 
   function withKnownDuration(track) {
@@ -9087,7 +9087,9 @@
     document.getElementById("smartRadioToggle")?.addEventListener("click", async () => {
       const q = state.snapshot?.queue || { items: [], autoplay_radio: true };
       try {
-        const next = await RYTM.api.updateQueue({ tracks: [], autoplay_radio: !q.autoplay_radio });
+        const next = await RYTM.api.setAutoplay(!q.autoplay_radio);
+        // The settings form saves this whole object, so it must not bring the old choice back.
+        if (next && state.config) state.config.autoplay_radio = next.autoplay_radio;
         if (next && state.snapshot) { state.snapshot.queue = next; syncQueueUI(); }
       } catch (err) {
         showToast("error", err?.message || RYTM.i18n.t("err_playback"));

@@ -319,7 +319,8 @@ function createServer(tracks, current) {
         queue.items.splice(index, 1);
         if (queue.current_index > index) queue.current_index--;
       }),
-      reorderQueue: async (from, to) => answer("reorderQueue", [from, to], () => queue.items.splice(to, 0, ...queue.items.splice(from, 1)))
+      reorderQueue: async (from, to) => answer("reorderQueue", [from, to], () => queue.items.splice(to, 0, ...queue.items.splice(from, 1))),
+      getPlayerState: async () => null
     },
     // A full playback snapshot: the only message that carries the server's own idea of the next track.
     snapshot(extra = {}) {
@@ -367,10 +368,10 @@ function openPage({ locale = "ja", tracks = [A, B, C, D], current = 1 } = {}) {
   sandbox.matchMedia = () => ({ matches: false, addEventListener() {} });
   const run = (file, transform = (source) => source) => vm.runInContext(transform(readUi(file)), sandbox, { filename: file });
   run("js/i18n.js", (source) => source.replace("const LOCALE_STORAGE_KEY", "window.localeTables = DICT; const LOCALE_STORAGE_KEY"));
-  Object.assign(sandbox.RYTM, { api: server.api, miniPlayer: { enabled: false }, svgArt: () => "placeholder-art" });
+  Object.assign(sandbox.RYTM, { api: server.api, miniPlayer: { enabled: false }, youtubeAxis: { deactivate() {} }, svgArt: () => "placeholder-art" });
   run("js/app.js", (source) => source.replace(
     'document.addEventListener("DOMContentLoaded", boot);',
-    "window.testApp = { state, syncQueueUI, syncDockUI, queueOutlook, filterQueueRows, addTrackToQueue, openTrackMenu, setQueueDrawer, toggleShuffle, updateProgressTick, trackRowHtml, bindTrackRows, openShortcutsModal };"
+    "window.testApp = { state, syncQueueUI, syncDockUI, queueOutlook, filterQueueRows, addTrackToQueue, openTrackMenu, setQueueDrawer, toggleShuffle, updateProgressTick, trackRowHtml, bindTrackRows, openShortcutsModal, playQueueTracks };"
   ));
   const app = sandbox.testApp;
   const $ = (id) => doc.getElementById(id);
@@ -670,6 +671,13 @@ for (const locale of ["ja", "en"]) {
     assert.deepEqual(rows.find(([, keys]) => keys === "Alt+↑ / Alt+↓"), [text.reorderShortcut, "Alt+↑ / Alt+↓"]);
   });
 }
+
+test("starting a list leaves the autoplay choice to its switch", async () => {
+  const page = openPage();
+  page.arrive();
+  await page.app.playQueueTracks([X], { openLyrics: false });
+  assert.deepEqual(page.server.calls, [["updateQueue", { tracks: [X], play_now: true }]]);
+});
 
 test("with nothing playing the card is hidden and Previous and Next are off, without stranding keyboard focus", () => {
   const page = openPage({ tracks: [] });

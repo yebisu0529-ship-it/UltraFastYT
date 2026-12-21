@@ -1001,6 +1001,8 @@
     playLocalFile(path) { return this.request("POST", "/api/player/play-file", { path }); }
     getQueue() { return this.request("GET", "/api/player/queue"); }
     updateQueue(payload) { return this.request("POST", "/api/player/queue", payload); }
+    setAutoplay(on) { return this.request("PUT", "/api/player/autoplay", { on: Boolean(on) }); }
+    startRadio(track) { return this.request("POST", "/api/player/radio", { track }); }
     playNext(track) {
       const body = track && typeof track === "object" && "track" in track ? track : { track };
       return this.request("POST", "/api/queue/play-next", body);
@@ -1759,6 +1761,34 @@
           snap.position_ms = Math.max(0, Math.round(body.position_ms));
         }
         return { ok: true, position_ms: snap.position_ms };
+      }
+      if (pn === "/api/player/autoplay" && method === "PUT") {
+        const queue = snap.queue;
+        queue.autoplay_radio = Boolean(body?.on);
+        p.config.autoplay_radio = queue.autoplay_radio;
+        if (!queue.autoplay_radio && queue.radio_from != null) {
+          queue.items.length = Math.max(queue.radio_from, (queue.current_index ?? -1) + 1);
+          if (queue.radio_from >= queue.items.length) queue.radio_from = null;
+          queue.revision++;
+        }
+        this.emit("state", snap);
+        return queue;
+      }
+      if (pn === "/api/player/radio" && method === "POST") {
+        const track = body.track;
+        const similar = p.tracks.filter((item) => item.id !== track.id);
+        snap.axis = "music";
+        snap.current_video = null;
+        snap.current_track = track;
+        snap.audio_media_id = track.id;
+        snap.duration_ms = track.duration_ms || 0;
+        snap.position_ms = 0;
+        snap.status = { state: "playing" };
+        snap.palette = p.palettes[track.id] || snap.palette;
+        Object.assign(snap.queue, { items: [track, ...similar], current_index: 0, radio_from: similar.length ? 1 : null });
+        snap.queue.revision++;
+        this.emit("state", snap);
+        return snap;
       }
       if (pn === "/api/queue/play-next" && method === "POST") {
         const tr = body && (body.track || body);
