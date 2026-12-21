@@ -631,18 +631,29 @@ test("the track waveform lights the cover with no live FFT and a silent beat gri
   assert.equal(render(1 / 255).flat().length, 0);
 });
 
-test("changing tracks or pausing clears the previous cover's particles", () => {
-  for (const pause of [true, false]) {
-    const opts = {
-      fxSource: "state", seconds: 1.5, silenceFrame: FPS,
-      onFrame(f, env) {
-        env.wave = { playing: !pause || f < FPS, trackId: pause || f < FPS ? "first" : "next" };
-      }
-    };
-    const dots = dotsOf(playStage(opts), playStage({ ...opts, halo: false }));
-    assert.ok(dots[FPS - 1].length);
-    assert.equal(dots.slice(FPS).flat().length, 0);
-  }
+test("changing tracks clears the previous cover's particles", () => {
+  const opts = {
+    fxSource: "state", seconds: 1.5, silenceFrame: FPS,
+    onFrame(f, env) {
+      env.wave = { playing: true, trackId: f < FPS ? "first" : "next" };
+    }
+  };
+  const dots = dotsOf(playStage(opts), playStage({ ...opts, halo: false }));
+  assert.ok(dots[FPS - 1].length);
+  assert.equal(dots.slice(FPS).flat().length, 0);
+});
+
+test("pausing fades the cover halo even while spectrum frames arrive", () => {
+  const opts = {
+    fxSource: "state", seconds: 4,
+    onFrame(f, env) {
+      env.wave = { playing: f < FPS, trackId: "first" };
+    }
+  };
+  const dots = dotsOf(playStage(opts), playStage({ ...opts, halo: false }));
+  assert.ok(dots[FPS - 1].length);
+  assert.ok(dots[FPS].length, "the first paused frame still shows the halo");
+  assert.equal(dots.slice(3 * FPS).flat().length, 0, "the halo finishes fading while paused");
 });
 
 test("an effect failure is isolated to one track without retrying on every frame", () => {
