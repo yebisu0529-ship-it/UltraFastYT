@@ -188,22 +188,6 @@ pub(crate) fn is_time_like(text: &str) -> bool {
     (2..=3).contains(&parts) && parse_hms_to_ms(text).is_some()
 }
 
-/// Split a `Artist • Album` byline into `(artist, album)` parts.
-pub(crate) fn split_bullet(s: &str) -> (String, String) {
-    let mut parts = s.split(['•', '·']).map(str::trim).filter(|p| !p.is_empty());
-    let first = parts.next().unwrap_or("").to_string();
-    let second = parts.next().unwrap_or("").to_string();
-    (strip_auto_topic(first), second)
-}
-
-/// `"Artist - Topic"` (auto-generated channel names) become `"Artist"`.
-fn strip_auto_topic(mut s: String) -> String {
-    if let Some(stripped) = s.strip_suffix(" - Topic") {
-        s = stripped.to_string();
-    }
-    s
-}
-
 /// Maximum InnerTube JSON response body size (16 MiB).
 pub(crate) const MAX_INNERTUBE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -359,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn splits_mime_and_bullets() {
+    fn splits_mime() {
         assert_eq!(
             split_mime("audio/mp4; codecs=\"mp4a.40.2\""),
             ("audio/mp4".to_string(), "mp4a.40.2".to_string())
@@ -369,13 +353,6 @@ mod tests {
             ("video/webm".to_string(), String::new())
         );
         assert_eq!(split_mime(""), (String::new(), String::new()));
-
-        let (a, b) = split_bullet("Rick Astley • Whenever You Need Somebody");
-        assert_eq!(a, "Rick Astley");
-        assert_eq!(b, "Whenever You Need Somebody");
-        let (a, b) = split_bullet("Rick Astley - Topic");
-        assert_eq!(a, "Rick Astley");
-        assert_eq!(b, "");
     }
 
     #[test]

@@ -1,0 +1,31 @@
+{
+ "contents": {
+  "singleColumnMusicWatchNextResultsRenderer": {
+   "tabbedRenderer": {
+    "watchNextTabbedResultsRenderer": {
+     "tabs": [
+      {
+       "tabRenderer": {
+        "content": {
+         "musicQueueRenderer": {
+          "content": {
+           "playlistPanelRenderer": {
+            "contents": [
+             {"playlistPanelVideoRenderer": {"title": {"runs": [{"text": "MAD HEAD LOVE"}]}, "longBylineText": {"runs": [{"text": "米津玄師", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCC_OGcKdYY-aWFvVMFVGbzw", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": " • "}, {"text": "YANKEE", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_NnSQrGZDyMk", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}}, {"text": " • "}, {"text": "2014年"}]}, "thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/x35pQltTJ4MZULsMAfNdNKR5jIytavtdWSw_Jdregx3UXx9vzLcO2miKFIMC80iUcCauihe0tV_WFrLbyw=w60-h60-l90-rj", "width": 60, "height": 60}, {"url": "https://yt3.googleusercontent.com/x35pQltTJ4MZULsMAfNdNKR5jIytavtdWSw_Jdregx3UXx9vzLcO2miKFIMC80iUcCauihe0tV_WFrLbyw=w544-h544-l90-rj", "width": 544, "height": 544}]}, "lengthText": {"runs": [{"text": "3:38"}]}, "navigationEndpoint": {"watchEndpoint": {"videoId": "kvvpD5ol4jM", "playlistId": "RDEMkgC1iDAF0gy_j4DIpgz7ew", "index": 0, "params": "OAHyAQIIAQ%3D%3D", "playlistSetVideoId": "56B44F6D10557CC6", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"hasPersistentPlaylistPanel": true, "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}}}}, "videoId": "kvvpD5ol4jM", "shortBylineText": {"runs": [{"text": "米津玄師"}]}, "playlistSetVideoId": "56B44F6D10557CC6"}},
+             {"playlistPanelVideoRenderer": {"title": {"runs": [{"text": "抜錨 / ナナホシ管弦楽団 -Cover- ウォルピスカーター"}]}, "longBylineText": {"runs": [{"text": "ウォルピスカーター", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCPUEgxCu5JomJ74fXaBGZnw", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}]}, "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/k1d3E1zeVzI/hqdefault.jpg?sqp=-oaymwEWCJADEOEBIAQqCggAEOADGC0guwJIWg&rs=AMzJL3kuNlVYSZXclRcqWj6Pm414CJL5ZQ", "width": 400, "height": 225}, {"url": "https://i.ytimg.com/vi/k1d3E1zeVzI/hq720.jpg?sqp=-oaymwEKCNUGEN8DIABIWg&rs=AMzJL3mGunH1IQUC5XOZTOjeMlbtsQeYww", "width": 853, "height": 479}]}, "lengthText": {"runs": [{"text": "3:25"}]}, "navigationEndpoint": {"watchEndpoint": {"videoId": "k1d3E1zeVzI", "playlistId": "RDEMkgC1iDAF0gy_j4DIpgz7ew", "index": 3, "params": "OAHyAQUIAZgBCA%3D%3D", "playlistSetVideoId": "52152B4946C2F73F", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"hasPersistentPlaylistPanel": true, "musicVideoType": "MUSIC_VIDEO_TYPE_PODCAST_EPISODE"}}}}, "videoId": "k1d3E1zeVzI", "shortBylineText": {"runs": [{"text": "ウォルピスカーター"}]}, "playlistSetVideoId": "52152B4946C2F73F"}},
+             {"playlistPanelVideoRenderer": {"title": {"runs": [{"text": "メトロシティ"}]}, "longBylineText": {"runs": [{"text": "なとり", "navigationEndpoint": {"browseEndpoint": {"browseId": "UC5hhaaGgz7LKt_abggs0qWQ", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": "、"}, {"text": "imase", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCw1vXKD-vMvGcy2gvMMAFsQ", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": " • "}, {"text": "メトロシティ", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_DPkab6qe97B", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}}, {"text": " • "}, {"text": "2024年"}]}, "thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/1Zflw3LQpAfHui_jscuEadz_bO_aYRNQYhJ0EFt2us4yqRI5ZZa2g1ur2N2WeaKt-NphXJxaWjq4Gn6kow=w60-h60-l90-rj", "width": 60, "height": 60}, {"url": "https://yt3.googleusercontent.com/1Zflw3LQpAfHui_jscuEadz_bO_aYRNQYhJ0EFt2us4yqRI5ZZa2g1ur2N2WeaKt-NphXJxaWjq4Gn6kow=w544-h544-l90-rj", "width": 544, "height": 544}]}, "lengthText": {"runs": [{"text": "3:21"}]}, "navigationEndpoint": {"watchEndpoint": {"videoId": "vxPmk8ueQ1c", "playlistId": "RDEMkgC1iDAF0gy_j4DIpgz7ew", "index": 5, "params": "OAHyAQIIAQ%3D%3D", "playlistSetVideoId": "12EFB3B1C57DE4E1", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"hasPersistentPlaylistPanel": true, "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}}}}, "videoId": "vxPmk8ueQ1c", "shortBylineText": {"runs": [{"text": "なとり"}, {"text": "、"}, {"text": "imase"}]}, "playlistSetVideoId": "12EFB3B1C57DE4E1"}}
+            ],
+            "playlistId": "RDEMkgC1iDAF0gy_j4DIpgz7ew",
+            "isInfinite": true
+           }
+          }
+         }
+        }
+       }
+      }
+     ]
+    }
+   }
+  }
+ }
+}

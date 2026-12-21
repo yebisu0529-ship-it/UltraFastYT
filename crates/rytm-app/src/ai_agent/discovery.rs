@@ -17,8 +17,9 @@ const ECHO_CHARS: usize = 120;
 const TITLE_CHARS: usize = 80;
 const BYLINE_CHARS: usize = 40;
 const SUBTITLE_CHARS: usize = 60;
-const LABELS: [(&str, usize); 4] = [
+const LABELS: [(&str, usize); 5] = [
     ("title", TITLE_CHARS),
+    ("name", BYLINE_CHARS),
     ("artist", BYLINE_CHARS),
     ("channel", BYLINE_CHARS),
     ("subtitle", SUBTITLE_CHARS),
@@ -33,7 +34,15 @@ type Shape = (
 
 fn shape(name: &str) -> Option<Shape> {
     Some(match name {
-        "search_music" => ("query", &[("tracks", Some("music")), ("playlists", None)]),
+        "search_music" => (
+            "query",
+            &[
+                ("tracks", Some("music")),
+                ("albums", None),
+                ("artists", None),
+                ("playlists", None),
+            ],
+        ),
         "search_youtube" => ("query", &[("items", Some("youtube"))]),
         "get_charts" => (
             "country",
@@ -48,7 +57,7 @@ fn shape(name: &str) -> Option<Shape> {
 
 /// Shrinks a successful `search_music`, `search_youtube` or `get_charts` reply in place.
 ///
-/// Entries keep `id`, `title`, `artist` or `channel`, `subtitle`, `duration_ms` and the
+/// Entries keep `id`, `title` or `name`, `artist` or `channel`, `subtitle`, `duration_ms` and the
 /// `is_explicit` and `is_short` flags when true. Everything else goes: URLs, images, descriptions,
 /// chapters, like and cache state, local paths and local files. Every list keeps its first
 /// entries, cut from the tail until the whole reply fits in 10 KiB, and `truncated` at the end
@@ -263,8 +272,8 @@ fn attaches(c: char) -> bool {
 mod tests {
     use super::*;
     use rytm_core::{
-        Chapter, MediaSource, MusicChartsData, MusicSearchResults, MusicShelfPlaylist, Track,
-        VideoItem,
+        AlbumCard, ArtistCard, Chapter, MediaSource, MusicChartsData, MusicSearchResults,
+        MusicShelfPlaylist, Track, VideoItem,
     };
     use rytm_server::MockBackend;
 
@@ -402,6 +411,19 @@ mod tests {
                 subtitle: Some("Playlist • 50 songs".into()),
                 thumbnail_url: "https://i.ytimg.com/p.jpg".into(),
             }],
+            albums: vec![AlbumCard {
+                id: "MPREb_1".into(),
+                title: "THE BOOK".into(),
+                artist: Some("YOASOBI".into()),
+                thumbnail_url: "https://i.ytimg.com/a.jpg".into(),
+                ..AlbumCard::default()
+            }],
+            artists: vec![ArtistCard {
+                id: "UC1".into(),
+                name: "米津玄師".into(),
+                subtitle: None,
+                thumbnail_url: "https://i.ytimg.com/b.jpg".into(),
+            }],
             ..Default::default()
         });
 
@@ -417,6 +439,8 @@ mod tests {
                     {"id": "lmnopqrstuv", "title": "Lemon", "artist": "米津玄師",
                      "duration_ms": 261000},
                 ],
+                "albums": [{"id": "MPREb_1", "title": "THE BOOK", "artist": "YOASOBI"}],
+                "artists": [{"id": "UC1", "name": "米津玄師"}],
                 "playlists": [
                     {"id": "VLPL123", "title": "Night Drive", "subtitle": "Playlist • 50 songs"},
                 ],

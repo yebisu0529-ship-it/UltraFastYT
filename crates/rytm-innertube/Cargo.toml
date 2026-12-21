@@ -21,6 +21,7 @@ urlencoding.workspace = true
 parking_lot.workspace = true
 chrono.workspace = true
 sha1.workspace = true
+icu_normalizer.workspace = true
 
 [lints]
 workspace = true

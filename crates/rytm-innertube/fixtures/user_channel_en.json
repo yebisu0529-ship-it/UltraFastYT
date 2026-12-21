@@ -1,0 +1,72 @@
+{
+ "contents": {
+  "singleColumnBrowseResultsRenderer": {
+   "tabs": [
+    {
+     "tabRenderer": {
+      "content": {
+       "sectionListRenderer": {
+        "contents": [
+         {
+          "musicCarouselShelfRenderer": {
+           "header": {
+            "musicCarouselShelfBasicHeaderRenderer": {
+             "title": {"runs": [{"text": "Videos"}]},
+             "headerStyle": "MUSIC_CAROUSEL_SHELF_BASIC_HEADER_STYLE_DISPLAY_TWO"
+            }
+           },
+           "contents": [
+            {"musicTwoRowItemRenderer": {"thumbnailRenderer": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/Rcghy7wiqLg/hqdefault.jpg?sqp=-oaymwEWCJADEOEBIAQqCggAEOADGC0guwJIWg&rs=AMzJL3lXNolSVe9YfLgSDPFJt6dipGjDYg", "width": 400, "height": 225}, {"url": "https://i.ytimg.com/vi/Rcghy7wiqLg/hq720.jpg?sqp=-oaymwEKCKAGEMIDIABIWg&rs=AMzJL3nIuwh-xMKz-UAqsTpv2Nu63opyPw", "width": 800, "height": 450}]}}}, "aspectRatio": "MUSIC_TWO_ROW_ITEM_THUMBNAIL_ASPECT_RATIO_RECTANGLE_16_9", "title": {"runs": [{"text": "U2 FULL Thanksgiving Eve Halftime Show"}]}, "subtitle": {"runs": [{"text": "NFL", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCDVYQ4Zhbm3S2dlz7P1GBDg", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_USER_CHANNEL"}}}}}, {"text": " • "}, {"text": "1.7M views"}]}, "navigationEndpoint": {"watchEndpoint": {"videoId": "Rcghy7wiqLg", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_UGC"}}}}, "thumbnailOverlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchEndpoint": {"videoId": "Rcghy7wiqLg", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_UGC"}}}}}}}}}},
+            {"musicTwoRowItemRenderer": {"thumbnailRenderer": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/HfN76j5y19o/hqdefault.jpg?sqp=-oaymwEWCJADEOEBIAQqCggAEOADGC0guwJIWg&rs=AMzJL3kLgatQC_RmYQ-CZGs-kG3WWerLTQ", "width": 400, "height": 225}, {"url": "https://i.ytimg.com/vi/HfN76j5y19o/hq720.jpg?sqp=-oaymwEKCKAGEMIDIABIWg&rs=AMzJL3n4mN20e0b553UpffiKbATRsmDajw", "width": 800, "height": 450}]}}}, "aspectRatio": "MUSIC_TWO_ROW_ITEM_THUMBNAIL_ASPECT_RATIO_RECTANGLE_16_9", "title": {"runs": [{"text": "Miranda Lambert's FULL Thanksgiving Halftime Performance"}]}, "subtitle": {"runs": [{"text": "NFL", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCDVYQ4Zhbm3S2dlz7P1GBDg", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_USER_CHANNEL"}}}}}, {"text": " • "}, {"text": "596K views"}]}, "navigationEndpoint": {"watchEndpoint": {"videoId": "HfN76j5y19o", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_UGC"}}}}, "thumbnailOverlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchEndpoint": {"videoId": "HfN76j5y19o", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_UGC"}}}}}}}}}}
+           ]
+          }
+         },
+         {
+          "musicCarouselShelfRenderer": {
+           "header": {
+            "musicCarouselShelfBasicHeaderRenderer": {
+             "title": {"runs": [{"text": "Playlists"}]},
+             "headerStyle": "MUSIC_CAROUSEL_SHELF_BASIC_HEADER_STYLE_DISPLAY_TWO"
+            }
+           },
+           "contents": [
+            {"musicTwoRowItemRenderer": {"thumbnailRenderer": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/G6FuWd4wNd8/hqdefault.jpg?sqp=-oaymwEWCJADEOEBIAQqCggAEOADGC0guwJIWg&rs=AMzJL3knltl0a7P5yBZspTB4iAmrFAooBA", "width": 400, "height": 225}, {"url": "https://i.ytimg.com/vi/G6FuWd4wNd8/hq720.jpg?sqp=-oaymwEKCKAGEMIDIABIWg&rs=AMzJL3ngwTRnyYxc1ZqzaeqgvS7QsblslQ", "width": 800, "height": 450}]}}}, "aspectRatio": "MUSIC_TWO_ROW_ITEM_THUMBNAIL_ASPECT_RATIO_SQUARE", "title": {"runs": [{"text": "Super Bowl LX Live", "navigationEndpoint": {"browseEndpoint": {"browseId": "VLPLRdw3IjKY2gmNR3ukdpJRoJRVPXhCebA6", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_PLAYLIST"}}}}}]}, "subtitle": {"runs": [{"text": "Playlist"}, {"text": " • "}, {"text": "NFL", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCDVYQ4Zhbm3S2dlz7P1GBDg", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_USER_CHANNEL"}}}}}, {"text": " • "}, {"text": "406K views"}]}, "navigationEndpoint": {"browseEndpoint": {"browseId": "VLPLRdw3IjKY2gmNR3ukdpJRoJRVPXhCebA6", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_PLAYLIST"}}}}, "thumbnailOverlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "PLRdw3IjKY2gmNR3ukdpJRoJRVPXhCebA6", "params": "wAEB"}}}}}}}}
+           ]
+          }
+         }
+        ]
+       }
+      }
+     }
+    }
+   ]
+  }
+ },
+ "header": {
+  "musicVisualHeaderRenderer": {
+   "title": {"runs": [{"text": "NFL"}]},
+   "subscriptionButton": {
+    "subscribeButtonRenderer": {
+     "subscriberCountText": {"runs": [{"text": "17M"}]},
+     "channelId": "UCDVYQ4Zhbm3S2dlz7P1GBDg",
+     "longSubscriberCountText": {"runs": [{"text": "17M subscribers"}]}
+    }
+   },
+   "thumbnail": {
+    "musicThumbnailRenderer": {
+     "thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/RU7rLAc7s1dLuWIm6BWsLTTX6OWFd2twFM4h5Xz5i_ZTUNYAJ5aDNny_2jVUdplMDLZ4vH_vVfU=w540-h225-p-l90-rj", "width": 540, "height": 225}, {"url": "https://yt3.googleusercontent.com/RU7rLAc7s1dLuWIm6BWsLTTX6OWFd2twFM4h5Xz5i_ZTUNYAJ5aDNny_2jVUdplMDLZ4vH_vVfU=w2120-h883-p-l90-rj", "width": 2120, "height": 883}]}
+    }
+   },
+   "foregroundThumbnail": {
+    "musicThumbnailRenderer": {
+     "thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/mTNz2WARw0gLIz_BM5cuB6oRAQCTapuIwiiAAHd-IeWMCfE_zNcRVOXt4N6c4YxJbQ_kibWOFg=w60-c-h60-k-c0x00ffffff-no-l90-rj", "width": 60, "height": 60}, {"url": "https://yt3.googleusercontent.com/mTNz2WARw0gLIz_BM5cuB6oRAQCTapuIwiiAAHd-IeWMCfE_zNcRVOXt4N6c4YxJbQ_kibWOFg=w544-c-h544-k-c0x00ffffff-no-l90-rj", "width": 544, "height": 544}]}
+    }
+   }
+  }
+ },
+ "microformat": {
+  "microformatDataRenderer": {
+   "urlCanonical": "https://music.youtube.com/@NFL"
+  }
+ }
+}

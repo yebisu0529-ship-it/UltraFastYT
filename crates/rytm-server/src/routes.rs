@@ -76,6 +76,9 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         .route("/api/music/search", get(music_search))
         .route("/api/music/radio/{id}", get(music_radio))
         .route("/api/music/playlist/{id}", get(music_playlist))
+        .route("/api/music/artist", get(music_artist))
+        .route("/api/music/artist/releases", get(music_artist_releases))
+        .route("/api/music/album/{id}", get(music_album))
         .route("/api/music/palette/{id}", get(music_palette))
         .route("/api/music/discover", get(music_discover))
         .route("/api/music/mixes", get(music_mixes))
@@ -563,6 +566,36 @@ async fn music_playlist(
     Path(id): Path<String>,
 ) -> Result<Json<rytm_core::Playlist>, BackendError> {
     Ok(Json(state.backend.music_playlist(id).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtistParams {
+    id: Option<String>,
+    name: Option<String>,
+}
+
+async fn music_artist(
+    State(state): State<Arc<ServerState>>,
+    Query(params): Query<ArtistParams>,
+) -> Result<Json<rytm_core::ArtistPage>, BackendError> {
+    Ok(Json(
+        state.backend.music_artist(params.id, params.name).await?,
+    ))
+}
+
+async fn music_artist_releases(
+    State(state): State<Arc<ServerState>>,
+    Query(more): Query<rytm_core::CatalogMore>,
+) -> Result<Json<Value>, BackendError> {
+    let items = state.backend.music_artist_releases(more).await?;
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn music_album(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Result<Json<rytm_core::AlbumPage>, BackendError> {
+    Ok(Json(state.backend.music_album(id).await?))
 }
 
 #[derive(Debug, Deserialize)]

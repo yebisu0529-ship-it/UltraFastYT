@@ -109,9 +109,23 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
 - `GET /api/music/hidden` returns an array of `{id, title, artist}`, most recently hidden first.
 - `PUT /api/music/hidden` accepts `{"track":{"id":"AbCd0123-_Z","title":"Song","artist":"Artist"},"hidden":true}` and returns `{"ok":true}`. Use `hidden:false` with the same ID to restore it. Titles and artists are optional display labels, each limited to 512 characters. The case-sensitive track ID accepts 1–256 ASCII letters, digits, hyphens, underscores, dots or colons. Requests are idempotent. The local library filters Quick Picks, song shelves and individual discovery suggestions on this device. Search, charts, saved tracks, playlists, history, the queue and the YouTube account are unaffected.
 - `GET /api/music/charts?country=JP` -> `<MusicChartsData>`
-- `GET /api/music/search?q=<query>&filter=<all|songs|videos|playlists>` -> `<MusicSearchResults>`
+- `GET /api/music/search?q=<query>&filter=<all|songs|videos|playlists|albums|artists>` -> `<MusicSearchResults>`
+  - `MusicSearchResults`: `{ "query": String, "tracks": Vec<Track>, "playlists": Vec<MusicShelfPlaylist>, "albums": Vec<AlbumCard>, "artists": Vec<ArtistCard>, "top"?: MusicSearchTop }`
+  - `top` is YouTube Music's best match, `{ "kind": "artist" | "album" | "track", ...fields of that card or track }`. Its album or artist is not repeated in `albums` or `artists`. Podcast episodes are not returned.
+  - `albums` and `artists` run YouTube Music's filtered search; `songs`, `videos` and `playlists` drop `top`, `albums` and `artists`.
+  - `ArtistCard`: `{ "id": String, "name": String, "subtitle"?: String, "thumbnail_url": String }` (`id` is a channel id, `UC...`)
+  - `AlbumCard`: `{ "id": String, "title": String, "artist"?: String, "artist_id"?: String, "year"?: String, "release_kind"?: String, "thumbnail_url": String }` (`id` is `MPREb_...`; `year` and `release_kind` are in the request language)
+  - `Track.artists` (when the source names them one by one): `[{ "name": String, "id"?: String }]`
+- `GET /api/music/artist?id=<UC...>&name=<name>` -> `<ArtistPage>`. `id` wins; a `name` without an id opens only an artist of exactly that name (full-width, case, spacing, punctuation and bracketed parts ignored), else `404`. A channel without music has a name and picture, no `top_tracks` and no `radio_id`.
+  - `ArtistPage`: `{ "id": String, "name": String, "thumbnail_url": String, "audience"?: String, "description"?: String, "top_tracks": Vec<Track>, "top_tracks_id"?: String, "shelves": Vec<ArtistShelf>, "radio_id"?: String, "shuffle_id"?: String }`
+  - `ArtistShelf`: `{ "title": String, "items": Vec<CatalogCard>, "more"?: { "id": String, "params"?: String } }`; `CatalogCard` is `{ "kind": "album" | "artist" | "playlist" | "track", ... }`
+  - `radio_id` (`RDEM...`) plays through `GET /api/music/radio/:id`.
+- `GET /api/music/artist/releases?id=<more.id>&params=<more.params>` -> `{ "items": Vec<CatalogCard> }`, the rest of a shelf (percent-encode `params`, which already contains `%3D`).
+- `GET /api/music/album/:id` -> `<AlbumPage>` for an `MPREb_...` album or an album playlist id (`OLAK5uy_...`, `VLOLAK5uy_...`). Music-video rows carry the audio recording's id when the album has one. Rows this account cannot play stay with `playable: false`.
+  - `AlbumPage`: `{ "id": String, "title": String, "artist": String, "artist_id"?: String, "artists": Vec<ArtistRef>, "year"?: String, "release_kind"?: String, "description"?: String, "thumbnail_url": String, "playlist_id"?: String, "tracks": [{ "number": u32, "playable": bool, "track": Track }] }`
+  - `404` for an unknown or removed id, `400` for an id of another kind.
 - `GET /api/music/radio/:id` -> `{ "tracks": Vec<Track> }`
-- `GET /api/music/playlist/:id` -> `<Playlist>`
+- `GET /api/music/playlist/:id` -> `<Playlist>`. All pages of a long playlist. An `MPREb_...` album id returns that album's playable tracks under its title and cover. A page YouTube Music answers with nothing is `404`, never an empty playlist.
 - `GET /api/music/palette/:id?url=<encoded_thumb_url>` -> `<AdaptivePalette>`
 - `GET /api/music/discover?mode=<unheard_radar|new_artists|taste_bridge>&mood=<mood>&new_artists_only=<bool>&reroll=<u64>` -> `<DiscoveryFeed>` (`{ "mode": String, "mood": Option<String>, "excluded_known_count": usize, "tracks": Vec<DiscoveryTrack>, "mixes": Vec<PopularMix> }`)
   - `DiscoveryTrack`: `{ "track": Track, "reason": String, "is_new_artist": bool, "seed_label": Option<String> }`
@@ -260,6 +274,7 @@ UltraFastYT exposes 21 tools and 4 resources over both stdio (`UltraFastYT.exe m
   - Supported methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`
   - Response: `200 OK` JSON-RPC 2.0 response `{ "jsonrpc": "2.0", "id": Value, "result" | "error": Value }`, or `204 No Content` with empty body for notifications (requests omitting `id`)
 - Exposed tools (21): `get_player_state`, `control_playback`, `search_music`, `play_music`, `enqueue_tracks`, `search_youtube`, `play_youtube_video`, `get_charts`, `get_lyrics`, `list_playlists`, `propose_playlist`, `create_playlist`, `add_to_playlist`, `remove_from_playlist`, `delete_playlist`, `set_eq`, `set_theme`, `copilot_action`, `ui_snapshot`, `ui_act`, `run_ai_task`.
+- `search_music` replies with `tracks` and `playlists` as above, plus `albums` (`id`, `title`, `artist`, `year`, `release_kind`) and `artists` (`id`, `name`); YouTube Music's best match comes first in its list. `limit` caps every list.
 - `copilot_action` accepts one local ID, for example `{"action":"eq_balance"}`. Its reply contains the action, an explanation and optional measurements or a draft count. The player receives the approval card separately. The tool does not accept an offer ID or an approval operation. Timers, loops and playback rates from this tool are suggestions. Ordinary MCP sessions receive the full queue from `get_player_state`. A Copilot session uses the bounded player view.
 - Exposed resources (4): `ultrafastyt://state`, `ultrafastyt://queue`, `ultrafastyt://playlists`, `ultrafastyt://ui/tree`.
 
