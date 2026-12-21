@@ -189,14 +189,21 @@ impl LiveBackend {
     ) -> Result<(String, ResolvedStream), PlayFailure> {
         let resolve = self.resolve_song(track);
         tokio::pin!(resolve);
-        tokio::select! {
-            outcome = &mut resolve => return outcome,
-            () = tokio::time::sleep(SLOW_START) => {}
+        let outcome = tokio::select! {
+            outcome = &mut resolve => outcome,
+            () = tokio::time::sleep(SLOW_START) => {
+                if !self.youtube_answers().await {
+                    return Err(PlayFailure::Offline);
+                }
+                resolve.await
+            }
+        };
+        match outcome {
+            // The host of this one stream is down, and waiting for the connection would never
+            // end. Other songs come from other hosts.
+            Err(PlayFailure::Offline) if self.youtube_answers().await => Err(PlayFailure::Broken),
+            outcome => outcome,
         }
-        if !self.youtube_answers().await {
-            return Err(PlayFailure::Offline);
-        }
-        resolve.await
     }
 
     async fn find_stand_in(&self, track: &Track) -> Option<Track> {
@@ -415,13 +422,10 @@ impl LiveBackend {
                 format!("「{title}」を再生できませんでした。"),
             ),
         };
-        let next = {
-            let mut player = self.inner.player.write();
-            match player.next() {
-                Advance::Advanced => player.snapshot.current_track.clone(),
-                Advance::Restarted | Advance::Stopped => None,
-            }
-        };
+        let next = self.step_in_queue(|player| match player.next() {
+            Advance::Advanced => player.snapshot.current_track.clone(),
+            Advance::Restarted | Advance::Stopped => None,
+        });
         if let Some(next) = next {
             self.tell(
                 "warn",
@@ -542,6 +546,35 @@ mod tests {
             "{toasts:?}"
         );
         assert!((1..=2).contains(&toasts.len()), "{toasts:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dead_stream_host_costs_one_song_and_not_the_evening() {
+        let mut bench = Bench::new(6);
+        bench.youtube.dead_hosts.lock().insert("one".into());
+        play_list(
+            &bench,
+            vec![song("one", "One", "A", 6), song("two", "Two", "B", 6)],
+        )
+        .await;
+        bench
+            .until("the next song plays", |snap| {
+                snap.queue.current_index == Some(1) && snap.status == PlaybackStatus::Playing
+            })
+            .await;
+        assert_eq!(
+            bench.youtube.asked_for("audio one"),
+            2,
+            "it gets a second chance"
+        );
+        assert!(
+            bench.backend.inner.unplayable_ids.read().is_empty(),
+            "nothing was said about the song itself"
+        );
+        assert_eq!(
+            bench.toasts(),
+            ["「One」を再生できませんでした。次の曲を再生します。"]
+        );
     }
 
     #[tokio::test]
