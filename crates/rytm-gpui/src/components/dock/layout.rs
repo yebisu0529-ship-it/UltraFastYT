@@ -1,12 +1,14 @@
 //! Which controls the dock shows at a window width, and how its single row is shared out.
 
+use crate::components::volume::RailSize;
+
 pub(super) const EDGE: f32 = 16.0;
 pub(super) const STACKED_EDGE: f32 = 8.0;
 pub(super) const ZONE_GAP: f32 = 16.0;
 pub(super) const COVER: f32 = 48.0;
 pub(super) const TRACK_GAP: f32 = 10.0;
 pub(super) const ICON_BUTTON: f32 = 28.0;
-pub(super) const CINEMA_BUTTON: f32 = 42.0;
+pub(super) const VIDEO_BUTTON: f32 = 58.0;
 pub(super) const CENTER_MAX: f32 = 620.0;
 pub(super) const TOOL_GAP: f32 = 4.0;
 /// Fixed, so a change of output format relabels the badge without moving the scrubber.
@@ -24,6 +26,9 @@ const CENTER_COMFORT: f32 = 400.0;
 pub(super) enum DockLayout {
     Stacked,
     Compact,
+    /// The volume can be set. The buttons that open pages wait for more room, because the
+    /// sidebar beside them opens the same pages.
+    Volume,
     Navigation,
     Full,
     Wide,
@@ -35,6 +40,8 @@ impl DockLayout {
             Self::Stacked
         } else if width < 760.0 {
             Self::Compact
+        } else if width < 820.0 {
+            Self::Volume
         } else if width < 920.0 {
             Self::Navigation
         } else if width < 1200.0 {
@@ -44,12 +51,22 @@ impl DockLayout {
         }
     }
 
+    pub(super) fn video_button(self) -> bool {
+        self >= Self::Volume
+    }
+
     pub(super) fn navigation(self) -> bool {
         self >= Self::Navigation
     }
 
-    pub(super) fn volume_rail(self) -> bool {
-        self >= Self::Full
+    pub(super) fn volume_rail(self) -> Option<RailSize> {
+        if self >= Self::Full {
+            Some(RailSize::Regular)
+        } else if self >= Self::Volume {
+            Some(RailSize::Compact)
+        } else {
+            None
+        }
     }
 
     pub(super) fn output_badge(self) -> bool {
@@ -57,13 +74,13 @@ impl DockLayout {
     }
 }
 
-fn track_chrome(cinema_button: bool) -> f32 {
-    let cinema = if cinema_button {
-        TRACK_GAP + CINEMA_BUTTON
+fn track_chrome(video_button: bool) -> f32 {
+    let video = if video_button {
+        TRACK_GAP + VIDEO_BUTTON
     } else {
         0.0
     };
-    COVER + 2.0 * TRACK_GAP + ICON_BUTTON + cinema
+    COVER + 2.0 * TRACK_GAP + ICON_BUTTON + video
 }
 
 /// Usual width of the right-hand controls. The scrubber takes up the difference when the speed
@@ -78,9 +95,13 @@ fn tools_width(layout: DockLayout, output_slot: bool) -> f32 {
         items += 2.0;
         width += 2.0 * ICON_BUTTON;
     }
-    if layout.volume_rail() {
-        items += 2.0;
-        width += DIVIDER + crate::components::volume::CANVAS_WIDTH;
+    if let Some(rail) = layout.volume_rail() {
+        items += 1.0;
+        width += rail.width();
+        if rail == RailSize::Regular {
+            items += 1.0;
+            width += DIVIDER;
+        }
     }
     if output_slot {
         items += 1.0;
@@ -102,11 +123,11 @@ impl DockRow {
     pub(super) fn plan(
         viewport_w: f32,
         layout: DockLayout,
-        cinema_button: bool,
+        video_button: bool,
         output_slot: bool,
     ) -> Self {
         let avail = viewport_w - 2.0 * (EDGE + ZONE_GAP);
-        let chrome = track_chrome(cinema_button);
+        let chrome = track_chrome(video_button);
         let tools = tools_width(layout, output_slot);
         let title = ((avail - chrome - tools) / 3.0).clamp(TITLE_MIN, TITLE_MAX);
         // The transport sits mid-window when the left zone is as wide as the tools, or wider
@@ -142,7 +163,7 @@ mod tests {
     #[derive(Debug)]
     struct Case {
         width: f32,
-        cinema_button: bool,
+        video_button: bool,
         output_slot: bool,
         row: DockRow,
     }
@@ -153,7 +174,7 @@ mod tests {
         }
 
         fn title(&self) -> f32 {
-            self.row.left - track_chrome(self.cinema_button)
+            self.row.left - track_chrome(self.video_button)
         }
 
         fn tools(&self) -> f32 {
@@ -169,18 +190,18 @@ mod tests {
     fn cases(width: f32) -> Vec<Case> {
         let layout = DockLayout::for_width(width);
         let mut cases = Vec::new();
-        for cinema_button in [false, true] {
+        for video_button in [false, true] {
             for output_slot in [false, true] {
-                if (cinema_button && !layout.navigation())
+                if (video_button && !layout.video_button())
                     || (output_slot && !layout.output_badge())
                 {
                     continue;
                 }
                 cases.push(Case {
                     width,
-                    cinema_button,
+                    video_button,
                     output_slot,
-                    row: DockRow::plan(width, layout, cinema_button, output_slot),
+                    row: DockRow::plan(width, layout, video_button, output_slot),
                 });
             }
         }
@@ -195,22 +216,26 @@ mod tests {
     fn each_tier_adds_controls_as_width_allows() {
         use DockLayout::*;
 
-        for (width, layout, navigation, volume_rail, output_badge) in [
-            (360.0, Stacked, false, false, false),
-            (639.0, Stacked, false, false, false),
-            (640.0, Compact, false, false, false),
-            (759.0, Compact, false, false, false),
-            (760.0, Navigation, true, false, false),
-            (919.0, Navigation, true, false, false),
-            (920.0, Full, true, true, false),
-            (1199.0, Full, true, true, false),
-            (1200.0, Wide, true, true, true),
-            (1920.0, Wide, true, true, true),
+        let (short, full) = (Some(RailSize::Compact), Some(RailSize::Regular));
+        for (width, layout, volume_rail, navigation, output_badge) in [
+            (360.0, Stacked, None, false, false),
+            (639.0, Stacked, None, false, false),
+            (640.0, Compact, None, false, false),
+            (759.0, Compact, None, false, false),
+            (760.0, Volume, short, false, false),
+            (819.0, Volume, short, false, false),
+            (820.0, Navigation, short, true, false),
+            (919.0, Navigation, short, true, false),
+            (920.0, Full, full, true, false),
+            (1199.0, Full, full, true, false),
+            (1200.0, Wide, full, true, true),
+            (1920.0, Wide, full, true, true),
         ] {
             let actual = DockLayout::for_width(width);
             assert_eq!(actual, layout, "{width}px");
-            assert_eq!(actual.navigation(), navigation, "{width}px");
             assert_eq!(actual.volume_rail(), volume_rail, "{width}px");
+            assert_eq!(actual.video_button(), volume_rail.is_some(), "{width}px");
+            assert_eq!(actual.navigation(), navigation, "{width}px");
             assert_eq!(actual.output_badge(), output_badge, "{width}px");
         }
     }
