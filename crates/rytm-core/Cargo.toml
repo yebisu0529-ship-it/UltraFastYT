@@ -16,6 +16,7 @@ thiserror.workspace = true
 image.workspace = true
 dirs.workspace = true
 tracing.workspace = true
+icu_normalizer.workspace = true
 
 [lints]
 workspace = true

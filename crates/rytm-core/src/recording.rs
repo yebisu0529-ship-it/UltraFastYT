@@ -1,0 +1,390 @@
+//! Tells whether two uploads hold the same recording.
+//!
+//! YouTube Music offers one recording under several IDs: the song, its video, an upload on the
+//! artist's own channel. Comparing IDs alone lets the same song play twice in a row.
+
+use icu_normalizer::ComposingNormalizerBorrowed;
+
+use crate::types::Track;
+
+/// Two uploads of one recording differ by a little silence at the ends, not by more.
+const MAX_LENGTH_DIFF_MS: u64 = 3_000;
+
+/// Marks of another version, found in the brackets of a title or in an album name. Latin
+/// words count only as whole words, so "Discover" is not a cover.
+const VERSION_MARKS: [(&[&str], &[&str]); 6] = [
+    (&["live"], &["ライブ", "ライヴ", "first take"]),
+    (
+        &["cover", "covers", "covered", "tribute"],
+        &["カバー", "歌ってみた", "弾いてみた"],
+    ),
+    (
+        &["karaoke", "instrumental", "inst"],
+        &["カラオケ", "インスト", "オフボーカル", "off vocal"],
+    ),
+    (&["remix", "rmx", "mashup", "bootleg"], &["リミックス"]),
+    (&["sped", "slowed", "nightcore", "8d"], &[]),
+    (
+        &["acoustic", "unplugged", "demo"],
+        &["アコースティック", "弾き語り", "デモ"],
+    ),
+];
+
+/// What every upload of one recording shares: the title without its bracketed parts, and the
+/// lead artist. Equal keys mean the same recording.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RecordingKey {
+    title: String,
+    artist: String,
+}
+
+impl RecordingKey {
+    pub fn of(track: &Track) -> Self {
+        let title = if track.title.trim().is_empty() {
+            // Without a title there is nothing to compare, so the track equals only itself.
+            format!("id:{}", track.id)
+        } else {
+            base_text(&track.title)
+        };
+        Self {
+            title,
+            artist: base_text(&lead_artist(track)),
+        }
+    }
+}
+
+/// The first credited artist. The list of credits wins over the line of text, because a name
+/// like "Tyler, The Creator" contains a separator of its own.
+pub fn lead_artist(track: &Track) -> String {
+    let credited = track.artists.first().map(|artist| nfkc(&artist.name));
+    let name = credited
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| first_credit(&nfkc(&track.artist)).to_owned());
+    let name = name.trim();
+    name.strip_suffix(" - Topic")
+        .unwrap_or(name)
+        .trim()
+        .to_owned()
+}
+
+/// Whether `candidate` may play in place of `wanted`, an upload that cannot be played. It has
+/// to be the same recording in the same version and equally long: anything less puts on a
+/// song nobody asked for.
+pub fn can_stand_in(wanted: &Track, candidate: &Track) -> bool {
+    candidate.id != wanted.id
+        && wanted.duration_ms > 0
+        && candidate.duration_ms > 0
+        && wanted.duration_ms.abs_diff(candidate.duration_ms) <= MAX_LENGTH_DIFF_MS
+        && RecordingKey::of(wanted) == RecordingKey::of(candidate)
+        && version_marks(wanted) == version_marks(candidate)
+}
+
+fn version_marks(track: &Track) -> [bool; VERSION_MARKS.len()] {
+    let mut text = split_brackets(&nfkc(&track.title).to_lowercase()).1;
+    if let Some(album) = &track.album {
+        text.push(' ');
+        text.push_str(&nfkc(album).to_lowercase());
+    }
+    VERSION_MARKS.map(|(words, phrases)| {
+        text.split(|c: char| !c.is_alphanumeric())
+            .any(|word| words.contains(&word))
+            || phrases.iter().any(|phrase| text.contains(phrase))
+    })
+}
+
+fn nfkc(text: &str) -> String {
+    ComposingNormalizerBorrowed::new_nfkc()
+        .normalize(text)
+        .into_owned()
+}
+
+/// Lowercase letters and digits only, without the bracketed parts. Text made of brackets or
+/// symbols alone keeps them, so "!!!" does not equal every other nameless title.
+fn base_text(text: &str) -> String {
+    let text = nfkc(text).to_lowercase();
+    let letters = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    [letters(&split_brackets(&text).0), letters(&text)]
+        .into_iter()
+        .find(|kept| !kept.is_empty())
+        .unwrap_or_else(|| text.trim().to_owned())
+}
+
+/// The text outside and inside of brackets. A bracket that never closes is plain text.
+fn split_brackets(text: &str) -> (String, String) {
+    const PAIRS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('【', '】')];
+    let (mut outside, mut inside) = (String::new(), String::new());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        let closing = PAIRS
+            .iter()
+            .find(|(open, _)| *open == c)
+            .and_then(|&(open, close)| matching_close(after, open, close));
+        match closing {
+            Some((at, len)) => {
+                inside.push_str(&after[..at]);
+                inside.push(' ');
+                rest = &after[at + len..];
+            }
+            None => {
+                outside.push(c);
+                rest = after;
+            }
+        }
+    }
+    (outside, inside)
+}
+
+fn matching_close(text: &str, open: char, close: char) -> Option<(usize, usize)> {
+    let mut depth = 0;
+    for (at, c) in text.char_indices() {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            if depth == 0 {
+                return Some((at, c.len_utf8()));
+            }
+            depth -= 1;
+        }
+    }
+    None
+}
+
+/// The first name in a line of credits such as "berlioz、Ted Jasper" or "A feat. B".
+fn first_credit(credits: &str) -> &str {
+    let end = credits
+        .char_indices()
+        .find(|&(at, c)| {
+            matches!(c, '、' | ',' | '&' | '×')
+                || (c.is_whitespace() && starts_with_joiner(&credits[at + c.len_utf8()..]))
+        })
+        .map_or(credits.len(), |(at, _)| at);
+    let first = credits[..end].trim();
+    if first.is_empty() { credits } else { first }
+}
+
+fn starts_with_joiner(rest: &str) -> bool {
+    let word_end = rest
+        .find(|c: char| c.is_whitespace() || c == '.')
+        .unwrap_or(rest.len());
+    let word = &rest[..word_end];
+    ["feat", "ft", "featuring"]
+        .iter()
+        .any(|joiner| word.eq_ignore_ascii_case(joiner))
+        // Lowercase only: "Lil Nas X & Jack Harlow" is not a "Lil Nas" song.
+        || (word == "x" && rest[word_end..].starts_with(char::is_whitespace))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ArtistRef;
+
+    fn track(id: &str, title: &str, artist: &str, secs: u64) -> Track {
+        Track {
+            id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            duration_ms: secs * 1_000,
+            ..Track::default()
+        }
+    }
+
+    fn same(a: (&str, &str), b: (&str, &str)) -> bool {
+        RecordingKey::of(&track("a", a.0, a.1, 0)) == RecordingKey::of(&track("b", b.0, b.1, 0))
+    }
+
+    /// Neighbours in a real listening history: each song played twice in a row, once per ID.
+    #[test]
+    fn songs_that_played_twice_in_one_evening_are_the_same_recording() {
+        for (first, second) in [
+            (
+                track("kBbnPzFcty8", "deep in it", "berlioz、Ted Jasper", 155),
+                track(
+                    "AiRd4E5SwmE",
+                    "deep in it",
+                    "berlioz、テッド・ジャスパー",
+                    155,
+                ),
+            ),
+            (
+                track("FWfNydbjFqY", "Swallows", "Hara Noda", 183),
+                track("EM9rpwZocSE", "Swallows", "Hara Noda", 183),
+            ),
+            (
+                track("NM3GortIxcE", "Largo", "Hara Noda", 256),
+                track("WNoFlll2I6c", "Largo", "Hara Noda", 257),
+            ),
+            (
+                track("Lmn_1ARKO-s", "Happy Hourrr", "ブッチャー・ブラウン", 68),
+                track("gjPQrAHK-ws", "Happy Hourrr", "ブッチャー・ブラウン", 68),
+            ),
+        ] {
+            assert_eq!(RecordingKey::of(&first), RecordingKey::of(&second));
+            assert!(can_stand_in(&first, &second));
+        }
+    }
+
+    #[test]
+    fn spelling_width_and_credits_do_not_tell_recordings_apart() {
+        for (a, b) in [
+            (("ＹＯＡＳＯＢＩ", "ｱｲﾄﾞﾙ"), ("yoasobi", "アイドル")),
+            (
+                ("奏(かなで)", "スキマスイッチ"),
+                ("奏（かなで）", "スキマスイッチ"),
+            ),
+            (
+                ("Closer 【MV】 [4K]", "SixTONES"),
+                ("closer", "SixTONES - Topic"),
+            ),
+            (("Song (a (b) c)", "One feat. Two"), ("Song", "One & Three")),
+            (
+                ("Song", "Kupla x Philanthrope"),
+                ("Song", "Kupla ft. Nobody"),
+            ),
+            (
+                ("Bling-Bang-Bang-Born", "Creepy Nuts"),
+                ("Bling Bang Bang Born", "CreepyNuts"),
+            ),
+        ] {
+            assert!(same(a, b), "{a:?} / {b:?}");
+        }
+    }
+
+    #[test]
+    fn different_songs_stay_different() {
+        for (a, b) in [
+            (("Swallows", "Hara Noda"), ("Largo", "Hara Noda")),
+            (("Closer", "SixTONES"), ("Closer", "The Chainsmokers")),
+            (
+                ("Industry Baby", "Lil Nas X & Jack Harlow"),
+                ("Industry Baby", "Lil Nas"),
+            ),
+            (("!!!", "Artist"), ("???", "Artist")),
+            (("(1)", "Artist"), ("(2)", "Artist")),
+            (("Open (bracket", "Artist"), ("Open", "Artist")),
+            (("", "Artist"), ("", "Artist")),
+        ] {
+            assert!(!same(a, b), "{a:?} / {b:?}");
+        }
+    }
+
+    #[test]
+    fn a_credited_name_with_a_comma_stays_whole() {
+        let mut song = track("a", "EARFQUAKE", "Tyler, The Creator", 190);
+        song.artists = vec![
+            ArtistRef {
+                name: "Tyler, The Creator".into(),
+                id: None,
+            },
+            ArtistRef {
+                name: "Playboi Carti".into(),
+                id: None,
+            },
+        ];
+        assert_eq!(lead_artist(&song), "Tyler, The Creator");
+        assert_eq!(
+            lead_artist(&track("b", "t", "berlioz、Ted Jasper", 1)),
+            "berlioz"
+        );
+    }
+
+    /// The titles and lengths are from a real history, where most of these had been put on in
+    /// place of the song that was asked for.
+    #[test]
+    fn only_the_same_version_of_a_song_may_stand_in_for_it() {
+        let wanted = |title, artist, secs| track("wanted", title, artist, secs);
+        let other = |title, artist, secs| track("other", title, artist, secs);
+        let live = "クリスマスソング (Live)";
+        for (wanted, candidate, allowed) in [
+            (
+                wanted("斜陽", "ヨルシカ", 201),
+                other("斜陽", "ヨルシカ", 203),
+                true,
+            ),
+            (
+                wanted(live, "back number", 341),
+                other(live, "back number", 338),
+                true,
+            ),
+            (
+                wanted("Live Forever", "Oasis", 276),
+                other("Live Forever (Remastered)", "Oasis", 277),
+                true,
+            ),
+            (
+                wanted("クリスマスソング", "back number", 341),
+                other(live, "back number", 338),
+                false,
+            ),
+            (
+                wanted(live, "back number", 338),
+                other("クリスマスソング", "back number", 341),
+                false,
+            ),
+            (
+                wanted("Live Forever", "Oasis", 276),
+                other("Live Forever (Live)", "Oasis", 276),
+                false,
+            ),
+            (
+                wanted("青のすみか", "キタニタツヤ", 199),
+                other("青のすみか (From 'THE FIRST TAKE')", "キタニタツヤ", 200),
+                false,
+            ),
+            (
+                wanted("まちがいさがし", "菅田将暉", 224),
+                other("まちがいさがし", "菅田将暉", 228),
+                false,
+            ),
+            (
+                wanted("踊り子", "Vaundy", 232),
+                other("踊り子", "ピアノ音楽館", 232),
+                false,
+            ),
+            (
+                wanted("踊り子", "Vaundy", 232),
+                other("踊り子 (歌ってみた)", "Vaundy", 232),
+                false,
+            ),
+            (
+                wanted("踊り子", "Vaundy", 0),
+                other("踊り子", "Vaundy", 232),
+                false,
+            ),
+            (
+                wanted("踊り子", "Vaundy", 232),
+                other("踊り子", "Vaundy", 0),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                can_stand_in(&wanted, &candidate),
+                allowed,
+                "{wanted:?} / {candidate:?}"
+            );
+        }
+
+        let mut on_a_live_album = other("踊り子", "Vaundy", 232);
+        on_a_live_album.album = Some("LIVE TOUR 2025".into());
+        assert!(!can_stand_in(
+            &wanted("踊り子", "Vaundy", 232),
+            &on_a_live_album
+        ));
+        on_a_live_album.album = Some("Discovery".into());
+        assert!(can_stand_in(
+            &wanted("踊り子", "Vaundy", 232),
+            &on_a_live_album
+        ));
+
+        let song = wanted("踊り子", "Vaundy", 232);
+        assert!(
+            !can_stand_in(&song, &song),
+            "the upload that failed is no replacement"
+        );
+    }
+}
