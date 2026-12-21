@@ -5,6 +5,7 @@ pub mod loading;
 pub mod motion;
 pub mod sidebar;
 pub mod titlebar;
+pub mod track_menu;
 pub(crate) mod visualizer;
 pub mod volume;
 pub mod waveform;

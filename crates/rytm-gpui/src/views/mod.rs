@@ -43,6 +43,7 @@ pub fn music_view(
         MusicView::Stage => stage::render(app, window, cx).into_any_element(),
         MusicView::Eq => eq::render(app, window, cx).into_any_element(),
         MusicView::Search => palette::render_inline_search(app, window, cx).into_any_element(),
+        MusicView::Artist | MusicView::Album => gpui::Empty.into_any_element(),
     }
 }
 

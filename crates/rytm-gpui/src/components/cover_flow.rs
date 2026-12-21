@@ -1879,6 +1879,7 @@ mod tests {
             shuffle,
             repeat,
             autoplay_radio: false,
+            radio_from: None,
         }
     }
 
@@ -2295,6 +2296,7 @@ mod tests {
             repeat: RepeatMode::One,
             shuffle,
             autoplay_radio: false,
+            radio_from: None,
         };
 
         // Linear mode: RepeatMode::One points prev/next to current_idx (1) with id "dup".

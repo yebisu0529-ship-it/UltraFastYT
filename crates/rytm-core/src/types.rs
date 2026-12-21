@@ -99,6 +99,10 @@ pub struct QueueState {
     pub shuffle: bool,
     pub repeat: RepeatMode,
     pub autoplay_radio: bool,
+    /// Where the radio tail starts: items from here on were added by the app, not the
+    /// listener. `None` while everything in the queue was chosen by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radio_from: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1336,6 +1340,9 @@ pub struct AppConfig {
     pub eq: EqSettings,
     #[serde(default = "default_true")]
     pub hide_shorts: bool,
+    /// Whether similar music follows when the queue runs out.
+    #[serde(default = "default_true")]
+    pub autoplay_radio: bool,
     #[serde(default)]
     pub album_art_adaptive_tint: bool,
     #[serde(default)]
@@ -1400,6 +1407,7 @@ impl Default for AppConfig {
             cache_max_mb: 2048,
             eq: EqSettings::default(),
             hide_shorts: true,
+            autoplay_radio: true,
             album_art_adaptive_tint: false,
             audio_output_device: None,
             wasapi_exclusive: false,
@@ -1604,6 +1612,91 @@ pub struct MusicSearchResults {
     pub query: String,
     pub tracks: Vec<Track>,
     pub playlists: Vec<MusicShelfPlaylist>,
+    /// YouTube Music's own best match, when it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<MusicSearchTop>,
+    #[serde(default)]
+    pub artists: Vec<ArtistCard>,
+    #[serde(default)]
+    pub albums: Vec<AlbumCard>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MusicSearchTop {
+    Artist(ArtistCard),
+    Album(AlbumCard),
+    Track(Box<Track>),
+}
+
+/// An artist as shown on a card. `id` is a YouTube channel ID (`UC…`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ArtistCard {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    pub thumbnail_url: String,
+}
+
+/// An album, EP or single as shown on a card. `id` is an album browse ID (`MPREb_…`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AlbumCard {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
+    /// アルバム, シングル or EP, in the language the page was requested in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_kind: Option<String>,
+    pub thumbnail_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ArtistPage {
+    pub id: String,
+    pub name: String,
+    pub thumbnail_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub top_tracks: Vec<Track>,
+    /// The playlist behind the popular songs, for the full list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_tracks_id: Option<String>,
+    #[serde(default)]
+    pub albums: Vec<AlbumCard>,
+    #[serde(default)]
+    pub singles: Vec<AlbumCard>,
+    #[serde(default)]
+    pub related: Vec<ArtistCard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radio_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AlbumPage {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub thumbnail_url: String,
+    pub tracks: Vec<Track>,
+    /// The album as a playlist (`OLAK5uy_…`), for sharing and saving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -20,6 +20,8 @@ pub(super) fn return_target(axis: AppAxis, music: MusicView, video: YtView) -> T
             MusicView::Stage => Text::Stage,
             MusicView::Eq => Text::Eq,
             MusicView::Search => Text::Search,
+            MusicView::Artist => Text::Artist,
+            MusicView::Album => Text::Album,
         },
         // Both axes have a Home, so the video one goes by the name of its axis.
         AppAxis::YouTube => match video {

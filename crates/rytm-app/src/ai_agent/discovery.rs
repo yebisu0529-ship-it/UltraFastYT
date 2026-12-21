@@ -401,6 +401,7 @@ mod tests {
                 subtitle: Some("Playlist • 50 songs".into()),
                 thumbnail_url: "https://i.ytimg.com/p.jpg".into(),
             }],
+            ..Default::default()
         });
 
         compact("search_music", &mut reply);
@@ -559,7 +560,7 @@ mod tests {
         let mut reply = wire(MusicSearchResults {
             query: "mock".into(),
             tracks,
-            playlists: vec![],
+            ..Default::default()
         });
 
         assert!(media("search_music", &reply).is_empty());

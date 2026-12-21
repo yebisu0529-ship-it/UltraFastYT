@@ -1174,6 +1174,7 @@ impl RytmBackend for MockBackend {
                 query,
                 tracks,
                 playlists,
+                ..Default::default()
             })
         })
     }

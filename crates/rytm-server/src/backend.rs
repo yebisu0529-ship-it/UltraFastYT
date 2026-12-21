@@ -15,10 +15,10 @@ use std::pin::Pin;
 
 use rytm_core::{ApplyHardwareSetupRequest, HardwareDiagnosis};
 use rytm_core::{
-    AccountStatus, AdaptivePalette, AppAxis, AppConfig, ApprovePlaylistProposalRequest,
-    ApprovePlaylistProposalResponse, AudioDeviceInfo, CacheSummary, ChannelSubscription,
+    AccountStatus, AdaptivePalette, AlbumPage, AppAxis, AppConfig, ApprovePlaylistProposalRequest,
+    ApprovePlaylistProposalResponse, ArtistPage, AudioDeviceInfo, CacheSummary, ChannelSubscription,
     ChannelVideosPage, ChordChartUpdate, DiscoveryFeed, EqSettings, HiddenRecommendation,
-    ListeningStats, LyricsBundle, MusicChartsData, MusicHomeData, MusicSearchResults,
+    ListeningStats, LyricsBundle, MusicChartsData, MusicHomeData, MusicHomeSection, MusicSearchResults,
     MusicShelfPlaylist, PlaybackSnapshot, Playlist, PlaylistProposal, PopularMix,
     ProposePlaylistRequest, QueueState, SheetSageStatus, SleepTimerStatus, SponsorSegment,
     TalkTranslateRequest, TalkTranslateResponse, TalkTranslateStatus, Track, UpdateStatus,
@@ -369,6 +369,34 @@ pub trait RytmBackend: Send + Sync + 'static {
     fn music_radio(&self, id: String) -> BoxedFut<'_, BackendResult<Vec<Track>>>;
     /// `GET /api/music/playlist/:id` payload.
     fn music_playlist(&self, id: String) -> BoxedFut<'_, BackendResult<Playlist>>;
+    /// `GET /api/music/artist?id=..&name=..`. A name without an ID opens the best match.
+    fn music_artist(
+        &self,
+        id: Option<String>,
+        name: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<ArtistPage>> {
+        let _ = (id, name);
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `GET /api/music/album/:id` payload (`MPREb_…`).
+    fn music_album(&self, id: String) -> BoxedFut<'_, BackendResult<AlbumPage>> {
+        let _ = id;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `GET /api/music/home/personal` -> shelves built from what was heard on this device.
+    fn music_home_personal(&self) -> BoxedFut<'_, BackendResult<Vec<MusicHomeSection>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// `POST /api/player/radio` -> plays the track and lets similar music follow it.
+    fn start_radio(&self, track: Track) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        let _ = track;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `PUT /api/player/autoplay` -> saves whether similar music follows the queue.
+    fn set_autoplay(&self, on: bool) -> BoxedFut<'_, BackendResult<QueueState>> {
+        let _ = on;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
     /// `GET /api/music/palette/:id?url=..` -> adaptive palette derived from artwork.
     fn palette_for_url(
         &self,

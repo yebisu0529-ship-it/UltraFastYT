@@ -5,6 +5,7 @@ pub mod http_client;
 pub mod i18n;
 pub mod icons;
 pub mod image_hq;
+pub mod navigation;
 pub mod state;
 pub mod theme;
 pub mod video;

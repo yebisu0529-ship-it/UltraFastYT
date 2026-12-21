@@ -2493,6 +2493,8 @@ impl UltraFastApp {
                 MusicView::Stage => "stage",
                 MusicView::Eq => "eq",
                 MusicView::Search => "search",
+                MusicView::Artist => "artist",
+                MusicView::Album => "album",
             },
             AppAxis::YouTube => match self.store.yt_view {
                 YtView::Home => "home",

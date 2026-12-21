@@ -33,6 +33,8 @@ labels! {
     Discover => "Discover", "ディスカバリー";
     Library => "Library", "ライブラリ";
     Search => "Search", "検索";
+    Artist => "Artist", "アーティスト";
+    Album => "Album", "アルバム";
     SearchOrPaste => "Search or paste a media URL", "検索またはメディア URL を貼り付け";
     SearchYouTube => "Search YouTube", "YouTube を検索";
     Liked => "Liked", "高評価";

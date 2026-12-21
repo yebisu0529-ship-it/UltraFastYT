@@ -2227,6 +2227,7 @@ mod tests {
             shuffle: true,
             repeat: RepeatMode::One,
             autoplay_radio: true,
+            radio_from: Some(1),
         };
         db.save_queue(&queue)?;
         assert_eq!(db.load_queue()?, Some(queue));

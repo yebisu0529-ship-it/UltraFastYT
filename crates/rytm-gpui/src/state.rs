@@ -29,6 +29,8 @@ pub enum MusicView {
     Stage,
     Eq,
     Search,
+    Artist,
+    Album,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1120,7 +1122,7 @@ impl AppStore {
                 MusicView::Discover => self.discover_loading,
                 MusicView::Library => self.library_loading,
                 MusicView::Stage => self.lyrics_loading_for.is_some(),
-                MusicView::Eq | MusicView::Search => false,
+                MusicView::Eq | MusicView::Search | MusicView::Artist | MusicView::Album => false,
             },
             AppAxis::YouTube => match self.yt_view {
                 YtView::Home => self.yt_home_loading,
