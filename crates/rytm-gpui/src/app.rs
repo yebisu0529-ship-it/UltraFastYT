@@ -1586,6 +1586,8 @@ impl UltraFastApp {
             req,
             move |app, config, cx| {
                 app.apply_config(config, cx);
+                // Whatever Home still asked about the sound has its answer now.
+                app.store.sound_card = None;
                 if app.store.finish_hardware_setup_apply(session)
                     && app.overlay() == Some(Overlay::HardwareSetup)
                 {
@@ -2347,9 +2349,6 @@ impl UltraFastApp {
                 }
                 self.window_focus.focus(window, cx);
                 self.window_action(WindowAction::Show, window, cx);
-                if self.store.pending_hardware_setup && self.store.first_run_hardware_setup_due() {
-                    views::home::first_run::begin(self, cx);
-                }
             }
             WindowAction::ToggleFullscreen => {
                 if self.store.mini_mode {

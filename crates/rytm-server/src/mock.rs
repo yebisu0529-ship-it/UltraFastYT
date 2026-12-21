@@ -921,14 +921,19 @@ impl RytmBackend for MockBackend {
         req: ApplyHardwareSetupRequest,
     ) -> BoxedFut<'_, BackendResult<AppConfig>> {
         Box::pin(async move {
-            Ok(self.with_inner(|inner| {
+            self.with_inner(|inner| {
+                let pinned = inner.config.audio_output_device.as_deref();
+                let active = rytm_core::hardware::active_audio_device(&inner.devices, pinned);
+                if !req.holds_for(active) {
+                    return Err(BackendError::bad_request("output_changed"));
+                }
                 req.apply_to(&mut inner.config);
                 rytm_core::config::sanitize_config(&mut inner.config);
                 if !inner.config.sheetsage.enabled {
                     inner.sheetsage_running = false;
                 }
-                inner.config.clone()
-            }))
+                Ok(inner.config.clone())
+            })
         })
     }
 

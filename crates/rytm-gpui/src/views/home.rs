@@ -1176,6 +1176,7 @@ pub fn render(
     {
         shelves::take_personal(&mut app.store, personal);
     }
+    first_run::follow_output(app, window, cx);
 
     let app = &*app;
     let scale = window.scale_factor();
