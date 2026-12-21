@@ -17,6 +17,9 @@ impl LiveBackend {
     pub(super) async fn ask_audio(&self, id: &str) -> Answer<ResolvedStream> {
         #[cfg(test)]
         if let Some(fake) = self.fake_youtube() {
+            while *fake.streams_hang.lock() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             return fake.audio(id);
         }
         self.innertube().resolve_audio(id).await
@@ -77,7 +80,9 @@ pub(super) mod fake {
         pub no_radio: Mutex<bool>,
         pub radio_hangs: Mutex<bool>,
         pub gone: Mutex<HashSet<String>>,
-        pub bot_check: Mutex<bool>,
+        pub streams_hang: Mutex<bool>,
+        /// Songs that YouTube answers with a bot check.
+        pub bot_check: Mutex<HashSet<String>>,
         /// Songs whose stream host does not answer, although YouTube does.
         pub dead_hosts: Mutex<HashSet<String>>,
         pub radios: Mutex<HashMap<String, Vec<Track>>>,
@@ -113,7 +118,7 @@ pub(super) mod fake {
 
         pub fn audio(&self, id: &str) -> Answer<ResolvedStream> {
             self.note(format!("audio {id}"))?;
-            if *self.bot_check.lock() {
+            if self.bot_check.lock().contains(id) {
                 return Err(InnerTubeError::BotCheck);
             }
             if self.dead_hosts.lock().contains(id) {
@@ -132,11 +137,17 @@ pub(super) mod fake {
                 codec: "pcm".into(),
                 is_video: false,
                 sample_rate: None,
-                loudness_lkfs: None,
+                loudness_lkfs: Some(Self::loudness(id)),
                 itag: None,
                 is_hls: false,
                 user_agent: None,
             })
+        }
+
+        /// Every song is the same silence. Its stated loudness tells which one the engine got.
+        pub fn loudness(id: &str) -> f32 {
+            let sum = id.bytes().fold(7_u32, |sum, b| (sum * 31 + u32::from(b)) % 1_009);
+            -10.0 - sum as f32 / 100.0
         }
 
         pub fn radio(&self, id: &str) -> Answer<Vec<Track>> {

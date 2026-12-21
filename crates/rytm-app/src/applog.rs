@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -24,6 +24,12 @@ const REDACTED: &str = "[redacted]";
 static LOG_FILE: OnceLock<LogFile> = OnceLock::new();
 /// Secrets of this session. They are removed wherever they turn up, whatever is around them.
 static SESSION_SECRETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The name of the listener's own profile folder.
+static PROFILE_NAME: LazyLock<Option<String>> = LazyLock::new(|| {
+    let name = std::env::home_dir()?.file_name()?.to_str()?.to_owned();
+    (!name.is_empty()).then_some(name)
+});
 
 /// Libraries that report every step they take at INFO.
 const DEFAULT_FILTER: &str = "info,wry=warn,tao=warn,hyper=warn,symphonia=warn";
@@ -236,12 +242,15 @@ fn scrub(text: &str) -> Cow<'_, str> {
             text = text.replace(secret.as_str(), REDACTED).into();
         }
     }
-    for clean in [shorten_addresses, strip_credentials, hide_profile_names] {
+    for clean in [shorten_addresses, strip_credentials] {
         if let Some(cleaned) = clean(&text) {
             text = cleaned.into();
         }
     }
-    text
+    match hide_profile_names(&text, PROFILE_NAME.as_deref()) {
+        Some(cleaned) => cleaned.into(),
+        None => text,
+    }
 }
 
 /// Leaves of every web address the host and the path: no login before it, no query after it.
@@ -266,8 +275,9 @@ fn shorten_addresses(text: &str) -> Option<String> {
 }
 
 /// Writes `C:\Users\~\Music` for `C:\Users\Taro Yamada\Music`: Windows names the folder after
-/// the person. `None` when there was nothing to hide.
-fn hide_profile_names(text: &str) -> Option<String> {
+/// the person. `own` is the name of the listener's folder. `None` when there was nothing to
+/// hide.
+fn hide_profile_names(text: &str, own: Option<&str>) -> Option<String> {
     const FOLDERS: [&str; 4] = ["\\\\users\\\\", "\\users\\", "/users/", "/home/"];
     let mut out = String::new();
     let mut rest = text;
@@ -279,16 +289,27 @@ fn hide_profile_names(text: &str) -> Option<String> {
             .min();
         let Some((_, name_at)) = found else { break };
         let (before, name) = rest.split_at(name_at);
+        let is_own = own.is_some_and(|own| {
+            let start = name.get(..own.len());
+            start.is_some_and(|start| start.eq_ignore_ascii_case(own))
+                && !name[own.len()..].starts_with(char::is_alphanumeric)
+        });
         let end = name
             .find(['\\', '/', '"', '\'', '\n'])
             .unwrap_or(name.len());
-        // Only a folder below it shows where a name with a space ends.
-        let end = if name[end..].starts_with(['\\', '/']) {
-            end
-        } else {
-            name[..end].find(char::is_whitespace).unwrap_or(end)
-        };
         out.push_str(before);
+        // Only a folder below it, or the end of the quotes around the path, shows where a name
+        // with a space ends.
+        let opened_before_the_path = |quote: char| {
+            let quoted = out.rfind(quote).map(|at| &out[at..]);
+            quoted.is_some_and(|path| !path.contains(char::is_whitespace))
+        };
+        let end = match name[end..].chars().next() {
+            _ if is_own => own.map_or(end, str::len),
+            Some('\\' | '/') => end,
+            Some(quote @ ('"' | '\'')) if opened_before_the_path(quote) => end,
+            _ => name[..end].find(char::is_whitespace).unwrap_or(end),
+        };
         out.push('~');
         rest = &name[end..];
     }
@@ -313,7 +334,7 @@ fn strip_credentials(text: &str) -> Option<String> {
         let name = rest[start..word_end].to_ascii_lowercase();
         let after = &rest[word_end..];
         let value = after
-            .trim_start_matches('"')
+            .trim_start_matches(['\\', '"'])
             .trim_start()
             .strip_prefix(['=', ':'])
             .map(str::trim_start);
@@ -366,14 +387,23 @@ fn credential_len(name: &str, value: &str) -> usize {
     if name.contains("cookie") || name.contains("authorization") {
         return value.find('\n').unwrap_or(value.len());
     }
-    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
-    let quoted = usize::from(quote.is_some());
-    let body = &value[quoted..];
-    let end = body.find(|c: char| match quote {
-        Some(quote) => c == quote,
-        None => c.is_whitespace() || matches!(c, ';' | ',' | '&' | '"' | '\'' | ')' | '}'),
-    });
-    quoted + end.map_or(body.len(), |at| at + quoted)
+    // Inside a quoted text every quote gets a backslash, inside that one three, and so on. A
+    // quote with as many as the first one ends the value, others belong to it.
+    let depth = value.len() - value.trim_start_matches('\\').len();
+    let Some(quote) = value[depth..].chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        let ends = |c: char| {
+            c.is_whitespace() || matches!(c, ';' | ',' | '&' | '"' | '\'' | ')' | '}' | '\\')
+        };
+        return value.find(ends).unwrap_or(value.len());
+    };
+    let mut backslashes = 0;
+    for (at, c) in value.char_indices().skip(depth + 1) {
+        if c == quote && backslashes % (2 * (depth + 1)) == depth {
+            return at + 1;
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+    }
+    value.len()
 }
 
 #[cfg(test)]
@@ -419,6 +449,8 @@ mod tests {
             "WARN path=\"C:\\\\Users\\\\Taro\\\\Music\\\\a.flac\" failed",
             "WARN no config in /home/taro/.config/rytm",
             "INFO data folder c:\\users\\taro",
+            "WARN config=\"C:\\\\Users\\\\Taro Yamada\" is a folder",
+            "WARN login failed password=\"ab\\\"LEAKED_END\" user=x",
         ] {
             log.append(&format!("{line}\n"));
         }
@@ -441,6 +473,8 @@ mod tests {
             "hunter2",
             "DEMO_FAKE",
             "two words",
+            "LEAKED_END",
+            "Yamada",
             "Taro",
             "taro",
         ] {
@@ -460,10 +494,41 @@ mod tests {
             "path=\"C:\\\\Users\\\\~\\\\Music\\\\a.flac\" failed",
             "/home/~/.config/rytm",
             "data folder c:\\users\\~\n",
+            "config=\"C:\\\\Users\\\\~\" is a folder",
+            "[redacted] user=x",
         ] {
             assert!(text.contains(useful), "{useful} is missing:\n{text}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_secret_inside_a_quoted_text_goes_with_its_quotes() {
+        for (line, clean) in [
+            (
+                r#"body="{\"access_token\":\"ya29\",\"expires_in\":3599}" x"#,
+                r#"body="{\"[redacted],\"expires_in\":3599}" x"#,
+            ),
+            (r#"password="ends with \\" next"#, "[redacted] next"),
+            (r#"password=\"a \\\"b\\\" c\" next"#, "[redacted] next"),
+            (r#"password="never closed"#, "[redacted]"),
+        ] {
+            assert_eq!(scrub(line), clean, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_name_of_the_listener_is_hidden_wherever_it_ends() {
+        for (line, clean) in [
+            (r"no folder C:\Users\Taro Yamada: denied", r"no folder C:\Users\~: denied"),
+            (r"data folder c:\users\TARO YAMADA", r"data folder c:\users\~"),
+            (r"C:\Users\Taro Yamadas\a and /home/hanako", r"C:\Users\~\a and /home/~"),
+            (r#"can't read "C:\Users\Ito Ken" now"#, r#"can't read "C:\Users\~" now"#),
+            (r"couldn't open 'C:\Users\Ito Ken' now", r"couldn't open 'C:\Users\~' now"),
+        ] {
+            let hidden = hide_profile_names(line, Some("Taro Yamada"));
+            assert_eq!(hidden.as_deref(), Some(clean), "{line}");
+        }
     }
 
     #[test]

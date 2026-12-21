@@ -3,6 +3,7 @@
 //! all wired to one live auth slot.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::auth::{shared_auth, YouTubeAuthSession};
 use crate::error::Result;
@@ -287,6 +288,11 @@ impl InnerTubeClient {
     /// Pre-warm `visitorData` ahead of the first playback request.
     pub async fn warm_visitor_data(&self) {
         self.resolver.warm_visitor_data().await;
+    }
+
+    /// See [`StreamResolver::forget_bot_check`].
+    pub fn forget_bot_check(&self, rest: Duration) {
+        self.resolver.forget_bot_check(rest);
     }
 
     /// Invalidate cached audio, video, and catalog entries for `video_id`.

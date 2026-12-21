@@ -256,6 +256,9 @@ fn table_at<'a>(root: &'a mut Table, path: &[String]) -> &'a mut Table {
     })
 }
 
+/// Settings without a default, which only ever get into the file by hand.
+const HAND_WRITTEN: [&str; 3] = ["invidious_url", "yt_dlp_path", "cookies_path"];
+
 /// Reads a document that is not valid TOML one statement at a time and skips
 /// the ones it cannot read.
 fn read_statements(text: &str, known: &Table, lost: &mut Vec<String>) -> Table {
@@ -278,13 +281,25 @@ fn read_statements(text: &str, known: &Table, lost: &mut Vec<String>) -> Table {
         } else if let Some(section) = &section {
             match statement.parse::<Table>() {
                 Ok(values) => table_at(&mut found, section).extend(values),
-                Err(_) if starts_with_key(&statement) => {
+                Err(_) => {
+                    let table = section
+                        .iter()
+                        .try_fold(known, |table, key| table.get(key)?.as_table());
+                    let word = name.split_whitespace().next().unwrap_or_default();
+                    let lost_name = if starts_with_key(&statement) {
+                        name
+                    } else if table.is_some_and(|table| table.contains_key(word))
+                        || section.is_empty() && HAND_WRITTEN.contains(&word)
+                    {
+                        word
+                    } else {
+                        // No setting. What it says stays out of the names, and so of the log.
+                        continue;
+                    };
                     let mut path = section.clone();
-                    path.push(name.to_owned());
+                    path.push(lost_name.to_owned());
                     lost.push(path.join("."));
                 }
-                // No setting. What it says is left out of the names, and so of the log.
-                Err(_) => {}
             }
         }
     }
@@ -310,18 +325,59 @@ fn split_statements(text: &str) -> Vec<String> {
     };
     let is_complete = |statement: &String| statement.parse::<Table>().is_ok();
     let mut statements: Vec<String> = Vec::new();
-    let mut in_long_text = false;
+    let mut long_text = None;
     for line in text.lines() {
-        if !in_long_text && starts_statement(line) || statements.last().is_none_or(is_complete) {
+        if long_text.is_none() && starts_statement(line)
+            || statements.last().is_none_or(is_complete)
+        {
             statements.push(String::new());
         }
-        let quotes = line.matches("\"\"\"").count() + line.matches("'''").count();
-        in_long_text ^= quotes % 2 == 1;
+        long_text = long_text_after(line, long_text);
         let statement = statements.last_mut().expect("pushed above");
         statement.push_str(line);
         statement.push('\n');
     }
     statements
+}
+
+/// The quotes of the long text that is still open after `line`, when `open` is
+/// what was open before it. Quotes in a comment or in an ordinary text open
+/// nothing.
+fn long_text_after(line: &str, mut open: Option<&'static str>) -> Option<&'static str> {
+    const LONG: [&str; 2] = ["\"\"\"", "'''"];
+    // What follows the closing `quotes`. A backslash protects the next character
+    // between double quotes.
+    fn after<'a>(text: &'a str, quotes: &str) -> Option<&'a str> {
+        let mut rest = text;
+        while !rest.starts_with(quotes) {
+            let mut chars = rest.chars();
+            if chars.next()? == '\\' && quotes.starts_with('"') {
+                chars.next();
+            }
+            rest = chars.as_str();
+        }
+        Some(&rest[quotes.len()..])
+    }
+    let mut rest = line;
+    loop {
+        if let Some(quotes) = open {
+            let Some(outside) = after(rest, quotes) else {
+                return open;
+            };
+            rest = outside;
+        }
+        let at = rest.find(['#', '"', '\''])?;
+        rest = &rest[at..];
+        if rest.starts_with('#') {
+            return None;
+        }
+        open = LONG.into_iter().find(|quotes| rest.starts_with(quotes));
+        rest = match open {
+            Some(quotes) => &rest[quotes.len()..],
+            // An ordinary text ends on its line, or is broken.
+            None => after(&rest[1..], &rest[..1])?,
+        };
+    }
 }
 
 pub fn normalize_output_device(id: Option<&str>) -> Option<&str> {
@@ -860,6 +916,21 @@ bass_boost = 0.0
                 ),
                 &[],
                 nothing,
+            ),
+            (
+                "three quotes in a comment, then a broken value",
+                with(
+                    "cache_max_mb = 4096",
+                    "cache_max_mb = lots # not \"\"\" a text",
+                ),
+                &["cache_max_mb"],
+                |c| c.cache_max_mb = 2048,
+            ),
+            (
+                "a setting without its equals sign",
+                with("autoplay_radio = false", "autoplay_radio false"),
+                &["autoplay_radio"],
+                |c| c.autoplay_radio = true,
             ),
             (
                 "a heading that never closes",

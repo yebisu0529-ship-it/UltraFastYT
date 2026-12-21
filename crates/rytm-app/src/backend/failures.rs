@@ -12,12 +12,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use rytm_core::recording::can_stand_in;
 use rytm_core::state::Advance;
-use rytm_core::{AppAxis, MediaSource, PlaybackStatus, Track, WsEvent};
+use rytm_core::{MediaSource, PlaybackSnapshot, PlaybackStatus, Track, WsEvent};
 use rytm_innertube::{InnerTubeError, ResolvedStream};
 use rytm_server::{BackendError, BoxedFut};
 
 use super::{
-    Checkpoint, LiveBackend, Locale, MAX_CONSECUTIVE_SKIP_FAILURES, MidtrackRetry, MusicStart,
+    Checkpoint, LiveBackend, Locale, MAX_CONSECUTIVE_SKIP_FAILURES, MidtrackRetry, Turn,
     map_innertube_err,
 };
 
@@ -70,6 +70,15 @@ impl PlayFailure {
         } else {
             Self::Broken
         }
+    }
+}
+
+/// Passes on what says nothing about the song: with no connection, or a bot check, another
+/// upload might still play later.
+fn about_the_connection(error: &InnerTubeError) -> Result<(), PlayFailure> {
+    match PlayFailure::of(error) {
+        failure @ (PlayFailure::Offline | PlayFailure::BotCheck) => Err(failure),
+        _ => Ok(()),
     }
 }
 
@@ -166,18 +175,21 @@ impl LiveBackend {
         }
         self.mark_unplayable(&audio_id);
         self.inner.recovery.lock().stand_ins.remove(&track.id);
-        if let Some(stand_in) = self.find_stand_in(track).await
-            && let Ok(stream) = self.ask_audio(&stand_in.id).await
-        {
-            tracing::info!(track_id = %track.id, audio_id = %stand_in.id, "another upload stands in");
-            self.inner.recovery.lock().stand_ins.insert(
-                track.id.clone(),
-                StandIn {
-                    audio_id: stand_in.id.clone(),
-                    told: false,
-                },
-            );
-            return Ok((stand_in.id, stream));
+        if let Some(stand_in) = self.find_stand_in(track).await? {
+            match self.ask_audio(&stand_in.id).await {
+                Ok(stream) => {
+                    tracing::info!(track_id = %track.id, audio_id = %stand_in.id, "another upload stands in");
+                    self.inner.recovery.lock().stand_ins.insert(
+                        track.id.clone(),
+                        StandIn {
+                            audio_id: stand_in.id.clone(),
+                            told: false,
+                        },
+                    );
+                    return Ok((stand_in.id, stream));
+                }
+                Err(error) => about_the_connection(&error)?,
+            }
         }
         let mut recovery = self.inner.recovery.lock();
         recovery.gone.insert(track.id.clone(), Instant::now());
@@ -190,6 +202,7 @@ impl LiveBackend {
         &self,
         track: &Track,
     ) -> Result<(String, ResolvedStream), PlayFailure> {
+        self.innertube().forget_bot_check(Duration::ZERO);
         let resolve = self.resolve_song(track);
         tokio::pin!(resolve);
         let outcome = tokio::select! {
@@ -209,13 +222,16 @@ impl LiveBackend {
         }
     }
 
-    async fn find_stand_in(&self, track: &Track) -> Option<Track> {
+    async fn find_stand_in(&self, track: &Track) -> Result<Option<Track>, PlayFailure> {
         let title = track.title.trim();
         let artist = track.artist.trim();
         if title.is_empty() || artist.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let results = self.ask_songs(&format!("{title} {artist}")).await.ok()?;
+        let results = match self.ask_songs(&format!("{title} {artist}")).await {
+            Ok(results) => results,
+            Err(error) => return about_the_connection(&error).map(|()| None),
+        };
         let mut wanted = track.clone();
         if wanted.duration_ms == 0 {
             // Some shelves give no length. The search often lists the upload itself with one.
@@ -223,9 +239,9 @@ impl LiveBackend {
             wanted.duration_ms = listed.map_or(0, |listed| listed.duration_ms);
         }
         let unplayable = self.inner.unplayable_ids.read();
-        results.into_iter().find(|candidate| {
+        Ok(results.into_iter().find(|candidate| {
             can_stand_in(&wanted, candidate) && !unplayable.contains(&candidate.id)
-        })
+        }))
     }
 
     fn mark_unplayable(&self, id: &str) {
@@ -234,53 +250,49 @@ impl LiveBackend {
         }
     }
 
-    /// Decides what follows after `track` failed at `position_ms`.
+    /// Decides what follows after the song of the playback `play_gen` failed where the player
+    /// shows it.
     pub(super) fn song_failed(
         &self,
         track: Track,
         failure: PlayFailure,
         play_gen: u64,
-        position_ms: u64,
     ) -> BoxedFut<'_, ()> {
         Box::pin(async move {
-            let superseded = || self.inner.play_generation.load(Ordering::Acquire) != play_gen;
-            if superseded() {
-                return;
-            }
             if failure == PlayFailure::BotCheck {
-                self.pause_for_bot_check(&track, play_gen, position_ms);
+                self.pause_for_bot_check(&track, play_gen);
                 return;
             }
+            let position_ms = {
+                let player = self.inner.player.read();
+                if self.inner.play_generation.load(Ordering::Acquire) != play_gen {
+                    return;
+                }
+                player.snapshot.position_ms
+            };
             let streamed = track.source != MediaSource::Local;
             if streamed
                 && failure == PlayFailure::Broken
                 && self.first_break(&track.id, position_ms)
             {
                 self.evict_broken_cache(&track.id);
-                let start = MusicStart::Recovery {
-                    position_ms,
-                    play_gen,
-                };
-                self.start_music_track_inner(track, start).await;
+                self.reload_song(play_gen).await;
                 return;
             }
             let offline = failure == PlayFailure::Offline
                 || (streamed && failure == PlayFailure::Broken && !self.youtube_answers().await);
-            if superseded() {
-                return;
-            }
             if offline {
-                self.hold_song(track, play_gen, position_ms).await;
+                self.hold_song(&track.id, play_gen).await;
             } else {
-                self.skip_song(track, failure).await;
+                self.skip_song(&track, failure, play_gen).await;
             }
         })
     }
 
     /// Every other song would get the same answer, and every question makes YouTube more
     /// suspicious. So the song waits, with its position, until the listener presses Play.
-    fn pause_for_bot_check(&self, track: &Track, play_gen: u64, position_ms: u64) {
-        {
+    fn pause_for_bot_check(&self, track: &Track, play_gen: u64) {
+        let position_ms = {
             let mut player = self.inner.player.write();
             if self.inner.play_generation.load(Ordering::Acquire) != play_gen {
                 return;
@@ -288,9 +300,9 @@ impl LiveBackend {
             // The engine would go on reporting the error it stopped with.
             self.inner.audio.stop();
             *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
-            player.snapshot.position_ms = position_ms;
             player.set_status(PlaybackStatus::Paused);
-        }
+            player.snapshot.position_ms
+        };
         tracing::warn!(track_id = %track.id, "YouTube asks for a bot check; the music waits");
         self.checkpoint_playback(Checkpoint::Seek {
             position_ms,
@@ -354,15 +366,28 @@ impl LiveBackend {
 
     /// Keeps the song and its position on screen and starts it again once YouTube answers.
     /// Any other action of the listener ends the wait. A pause keeps the position for Play.
-    async fn hold_song(&self, track: Track, play_gen: u64, position_ms: u64) {
+    async fn hold_song(&self, track_id: &str, play_gen: u64) {
+        let position_ms = {
+            let mut player = self.inner.player.write();
+            if self.inner.play_generation.load(Ordering::Acquire) != play_gen {
+                return;
+            }
+            // The engine would go on reporting the error it stopped with.
+            self.inner.audio.stop();
+            *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+            if player.snapshot.status != PlaybackStatus::Paused {
+                player.set_status(PlaybackStatus::Loading);
+            }
+            player.snapshot.position_ms
+        };
         let (tries, since) = {
             let mut recovery = self.inner.recovery.lock();
             let held = recovery
                 .held
                 .take()
-                .filter(|held| held.track_id == track.id);
+                .filter(|held| held.track_id == track_id);
             let held = recovery.held.insert(held.unwrap_or_else(|| Held {
-                track_id: track.id.clone(),
+                track_id: track_id.to_owned(),
                 position_ms,
                 tries: 0,
                 since: SystemTime::now(),
@@ -371,26 +396,13 @@ impl LiveBackend {
             held.tries += 1;
             (held.tries, held.since)
         };
-        {
-            let mut player = self.inner.player.write();
-            if self.inner.play_generation.load(Ordering::Acquire) != play_gen {
-                return;
-            }
-            // The engine would go on reporting the error it stopped with.
-            self.inner.audio.stop();
-            *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
-            player.snapshot.position_ms = position_ms;
-            if player.snapshot.status != PlaybackStatus::Paused {
-                player.set_status(PlaybackStatus::Loading);
-            }
-        }
         self.checkpoint_playback(Checkpoint::Seek {
             position_ms,
             generation: play_gen,
         });
         self.publish_state();
         if tries == 1 {
-            tracing::warn!(track_id = %track.id, position_ms, "connection lost; holding the song");
+            tracing::warn!(%track_id, position_ms, "connection lost; holding the song");
             self.tell(
                 "warn",
                 "No connection. The music goes on by itself once it is back.",
@@ -412,11 +424,7 @@ impl LiveBackend {
                 break;
             }
         }
-        let start = MusicStart::Recovery {
-            position_ms,
-            play_gen,
-        };
-        self.start_music_track_inner(track, start).await;
+        self.reload_song(play_gen).await;
     }
 
     /// Nobody expects sound from a computer that just woke up, so music from before stays
@@ -454,10 +462,31 @@ impl LiveBackend {
         self.inner.recovery.lock().held = None;
     }
 
-    async fn skip_song(&self, track: Track, failure: PlayFailure) {
+    async fn skip_song(&self, track: &Track, failure: PlayFailure, play_gen: u64) {
         let failures = &self.inner.consecutive_skip_failures;
-        if failures.fetch_add(1, Ordering::AcqRel) + 1 >= MAX_CONSECUTIVE_SKIP_FAILURES {
-            self.stop_after_failure();
+        let mut gives_up = false;
+        let turn = self.take_turn(Some(play_gen), |player| {
+            gives_up = failures.fetch_add(1, Ordering::AcqRel) + 1 >= MAX_CONSECUTIVE_SKIP_FAILURES;
+            if gives_up {
+                return Some(Turn::End);
+            }
+            // To repeat a song that cannot be played leads nowhere.
+            Some(match player.next() {
+                Advance::Restarted => Turn::End,
+                advance => Turn::after(advance, player),
+            })
+        });
+        let Some(turn) = turn else { return };
+        if matches!(turn.0, Turn::End) {
+            failures.store(0, Ordering::Release);
+            self.inner
+                .pending_pause_while_loading
+                .store(false, Ordering::Release);
+        }
+        if gives_up {
+            self.reset_music_recovery();
+            self.announce(turn.1, || self.stop_waveform_pipeline());
+            self.publish_state();
             self.tell(
                 "warn",
                 "Playback stopped: five songs in a row could not be played.",
@@ -480,52 +509,27 @@ impl LiveBackend {
                 format!("「{title}」を再生できませんでした。"),
             ),
         };
-        let next = self.step_in_queue(|player| match player.next() {
-            Advance::Advanced => player.snapshot.current_track.clone(),
-            Advance::Restarted | Advance::Stopped => None,
-        });
-        if let Some(next) = next {
+        if matches!(turn.0, Turn::End) {
+            self.tell("warn", en, ja);
+        } else {
             self.tell(
                 "warn",
                 format!("{en} Playing the next song."),
                 format!("{ja}次の曲を再生します。"),
             );
-            self.persist_queue_best_effort();
-            self.start_music_track(next, Some(0)).await;
-        } else {
-            self.tell("warn", en, ja);
-            self.stop_after_failure();
-            self.finish_music_queue(self.current_axis() == AppAxis::Music)
-                .await;
         }
-    }
-
-    fn stop_after_failure(&self) {
-        self.inner
-            .consecutive_skip_failures
-            .store(0, Ordering::Release);
-        self.inner
-            .pending_pause_while_loading
-            .store(false, Ordering::Release);
-        self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
-        self.reset_music_recovery();
-        self.inner.audio.stop();
-        *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
-        *self.inner.audio_media_id.write() = None;
-        self.stop_waveform_pipeline();
-        self.inner
-            .player
-            .write()
-            .set_status(PlaybackStatus::Stopped);
+        self.persist_queue_best_effort();
         self.publish_state();
+        self.follow(turn).await;
     }
 
     /// Sends the current state to every client and to Windows.
-    pub(super) fn publish_state(&self) {
+    pub(super) fn publish_state(&self) -> PlaybackSnapshot {
         let snap = self.current_snapshot();
         self.refresh_smtc_state(&snap);
         self.maybe_update_discord(&snap);
-        self.emit_ws(WsEvent::State(snap));
+        self.emit_ws(WsEvent::State(snap.clone()));
+        snap
     }
 }
 
@@ -638,8 +642,9 @@ mod tests {
     #[tokio::test]
     async fn a_bot_check_pauses_the_music_and_asks_youtube_only_once() {
         let mut bench = Bench::new(6);
-        *bench.youtube.bot_check.lock() = true;
-        let songs = ["one", "two", "three"].map(|id| song(id, id, "A", 6));
+        let ids = ["one", "two", "three"];
+        bench.youtube.bot_check.lock().extend(ids.map(String::from));
+        let songs = ids.map(|id| song(id, id, "A", 6));
         play_list(&bench, songs.to_vec()).await;
         bench
             .until("the music waits", |snap| {
@@ -660,7 +665,7 @@ mod tests {
             ["YouTube が、この回線からの再生を一時的に止めています。ログインするか、しばらく待ってから再生してください。"]
         );
 
-        *bench.youtube.bot_check.lock() = false;
+        bench.youtube.bot_check.lock().clear();
         bench.backend.resume().await.unwrap();
         bench
             .until("Play goes on with the same song", |snap| {
@@ -669,6 +674,57 @@ mod tests {
                     && snap.position_ms > 100
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn a_bot_check_for_the_stand_in_is_about_the_connection_too() {
+        let bench = Bench::new(6);
+        bench.youtube.gone.lock().insert("gone".into());
+        bench.youtube.bot_check.lock().insert("same".into());
+        *bench.youtube.songs.lock() = vec![song("same", "斜陽", "ヨルシカ", 201)];
+        play_list(
+            &bench,
+            vec![
+                song("gone", "斜陽", "ヨルシカ", 201),
+                song("two", "Two", "B", 6),
+            ],
+        )
+        .await;
+        bench
+            .until("the music waits", |snap| {
+                snap.status == PlaybackStatus::Paused
+            })
+            .await;
+        let snap = bench.backend.current_snapshot();
+        assert_eq!(snap.queue.current_index, Some(0));
+        assert_eq!(bench.youtube.asked_for("audio two"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_seek_while_the_song_loads_decides_where_it_starts() {
+        for outage in [false, true] {
+            let bench = Bench::new(6);
+            *bench.youtube.streams_hang.lock() = !outage;
+            *bench.youtube.offline.lock() = outage;
+            play_list(&bench, vec![song("one", "One", "A", 6)]).await;
+            if outage {
+                bench
+                    .until("the song is held", |_| {
+                        bench.backend.inner.recovery.lock().held.is_some()
+                    })
+                    .await;
+            }
+            bench.backend.seek(3_000).await.unwrap();
+            *bench.youtube.streams_hang.lock() = false;
+            *bench.youtube.offline.lock() = false;
+            bench
+                .until("the song plays", |snap| {
+                    snap.status == PlaybackStatus::Playing && snap.position_ms > 0
+                })
+                .await;
+            let position_ms = bench.backend.current_snapshot().position_ms;
+            assert!(position_ms >= 3_000, "outage={outage}: {position_ms}");
+        }
     }
 
     #[tokio::test]
@@ -804,12 +860,9 @@ mod tests {
             snap.status == PlaybackStatus::Playing && snap.position_ms > 100
         };
         bench.until("the cached song plays", playing).await;
-        let start = MusicStart::Recovery {
-            position_ms: 1_000,
-            play_gen: bench.backend.inner.play_generation.load(Ordering::Acquire),
-        };
-        let track = song("two", "Two", "B", 6);
-        bench.backend.start_music_track_inner(track, start).await;
+        bench.backend.seek(1_000).await.unwrap();
+        let play_gen = bench.backend.inner.play_generation.load(Ordering::Acquire);
+        bench.backend.reload_song(play_gen).await;
         bench
             .until("it goes on from the cache", |snap| {
                 snap.cache_hit && snap.status == PlaybackStatus::Playing && snap.position_ms > 1_000

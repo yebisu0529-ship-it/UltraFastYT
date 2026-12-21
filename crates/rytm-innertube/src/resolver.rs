@@ -148,6 +148,43 @@ fn tier_error_text(e: &InnerTubeError) -> String {
     }
 }
 
+/// Whether yt-dlp heard that YouTube wants to see that nobody is a bot.
+fn names_a_bot_check(ytdlp: &InnerTubeError) -> bool {
+    ytdlp.to_string().contains("not a bot")
+}
+
+/// Why the player clients gave no stream. Once all of them failed, the most telling reason counts.
+#[derive(Default)]
+struct Refusals {
+    /// Music Premium or a membership, heard with a login.
+    premium: Option<InnerTubeError>,
+    bot_check: bool,
+    /// There were streams, but none could be fetched. So the video itself is fine, whatever
+    /// another client says about it.
+    stream: Option<InnerTubeError>,
+    other: Option<InnerTubeError>,
+}
+
+impl Refusals {
+    fn client_said(&mut self, error: InnerTubeError, logged_in: bool) {
+        if matches!(error, InnerTubeError::BotCheck) {
+            self.bot_check = true;
+        } else if logged_in && is_premium_playability_error(&error) {
+            self.premium.get_or_insert(error);
+        } else {
+            self.other = Some(error);
+        }
+    }
+
+    fn into_error(self, video_id: &str) -> InnerTubeError {
+        self.premium
+            .or(self.bot_check.then_some(InnerTubeError::BotCheck))
+            .or(self.stream)
+            .or(self.other)
+            .unwrap_or_else(|| InnerTubeError::NoStream(video_id.to_string()))
+    }
+}
+
 /// Whether yt-dlp says that the video itself is the problem.
 fn blames_the_video(ytdlp: &InnerTubeError) -> bool {
     let text = ytdlp.to_string().to_ascii_lowercase();
@@ -180,9 +217,7 @@ fn combine_tier_errors(first: &InnerTubeError, second: &InnerTubeError) -> Inner
     match first {
         InnerTubeError::BotCheck => InnerTubeError::BotCheck,
         _ if first.is_unreachable() => InnerTubeError::Unreachable(detail),
-        InnerTubeError::HttpStatus(_) if second.to_string().contains("not a bot") => {
-            InnerTubeError::BotCheck
-        }
+        InnerTubeError::HttpStatus(_) if names_a_bot_check(second) => InnerTubeError::BotCheck,
         InnerTubeError::HttpStatus(status) if !blames_the_video(second) => {
             InnerTubeError::HttpStatus(*status)
         }
@@ -303,6 +338,9 @@ pub struct StreamResolver {
     in_flight_visitor: SingleFlight<Option<String>>,
     ytdlp_exe: RwLock<Option<PathBuf>>,
     visitor_data: RwLock<Option<(String, Instant)>>,
+    /// When YouTube last answered with a bot check. Every further question makes it more
+    /// suspicious, so nothing asks for a stream again until [`Self::forget_bot_check`].
+    bot_check: Mutex<Option<Instant>>,
     /// Live sign-in slot; shared with the other rytm clients when wired
     /// through [`crate::client::InnerTubeClient`].
     auth: SharedAuth,
@@ -333,6 +371,7 @@ impl StreamResolver {
             in_flight_visitor: SingleFlight::new(),
             ytdlp_exe: RwLock::new(None),
             visitor_data: RwLock::new(None),
+            bot_check: Mutex::new(None),
             auth,
         }
     }
@@ -350,7 +389,14 @@ impl StreamResolver {
         *self.auth.write() = session.clone();
         if previous != session {
             self.clear_cache();
+            self.forget_bot_check(Duration::ZERO);
         }
+    }
+
+    /// Asks YouTube again although it wanted to see that nobody is a bot, if that was at least
+    /// `rest` ago. For streams that the listener is waiting for.
+    pub fn forget_bot_check(&self, rest: Duration) {
+        self.bot_check.lock().take_if(|at| at.elapsed() >= rest);
     }
 
     /// True while a signed-in session is currently loaded.
@@ -742,7 +788,13 @@ impl StreamResolver {
                         return Ok(hit);
                     }
                 }
-                let first_err = match self.resolve_innertube_catalog(video_id).await {
+                let bot_check = self.bot_check.lock().is_some();
+                let answer = if bot_check {
+                    Err(InnerTubeError::BotCheck)
+                } else {
+                    self.resolve_innertube_catalog(video_id).await
+                };
+                let first_err = match answer {
                     Ok(entry) => return Ok(entry),
                     Err(e) => {
                         tracing::warn!(
@@ -761,7 +813,9 @@ impl StreamResolver {
                 // yt-dlp asks from the same connection. Without a login it only adds to the
                 // questions that made YouTube suspicious.
                 let logged_in = self.auth_snapshot().is_some() || self.config.cookies_path.is_some();
-                let ytdlp_err = if matches!(first_err, InnerTubeError::BotCheck) && !logged_in {
+                let ytdlp_err = if bot_check
+                    || matches!(first_err, InnerTubeError::BotCheck) && !logged_in
+                {
                     InnerTubeError::BotCheck
                 } else {
                     match self.resolve_ytdlp_candidates(video_id).await {
@@ -781,10 +835,14 @@ impl StreamResolver {
                         return Ok(entry);
                     }
                 }
-                match ytdlp_err {
-                    InnerTubeError::YtDlpNotFound(_) => Err(first_err),
-                    other => Err(combine_tier_errors(&first_err, &other)),
+                let error = match ytdlp_err {
+                    InnerTubeError::YtDlpNotFound(_) => first_err,
+                    other => combine_tier_errors(&first_err, &other),
+                };
+                if matches!(error, InnerTubeError::BotCheck) {
+                    self.bot_check.lock().get_or_insert_with(Instant::now);
                 }
+                Err(error)
             })
             .await
     }
@@ -1052,11 +1110,7 @@ impl StreamResolver {
         let had_cached_visitor = self.visitor_data.read().is_some();
         let mut refreshed_visitor = false;
         let mut cached_visitor_data: Option<String> = None;
-        // Meaningful gating reason captured from the authenticated attempts,
-        // preferred over a generic last error when every client fails.
-        let mut premium_err: Option<InnerTubeError> = None;
-        let mut bot_check = false;
-        let mut last_err: Option<InnerTubeError> = None;
+        let mut refusals = Refusals::default();
         let mut hls_fallback: Option<(Vec<StreamCandidate>, Vec<CaptionTrack>)> = None;
 
         if let Some(session) = auth.as_ref() {
@@ -1089,17 +1143,10 @@ impl StreamResolver {
                         );
                         match accepted.await {
                             Ok(entry) => return Ok(entry),
-                            Err(error) => last_err = Some(error),
+                            Err(error) => refusals.stream = Some(error),
                         }
                     }
-                    Err(InnerTubeError::BotCheck) => bot_check = true,
-                    Err(e) => {
-                        if is_premium_playability_error(&e) {
-                            premium_err.get_or_insert(e);
-                        } else {
-                            last_err = Some(e);
-                        }
-                    }
+                    Err(error) => refusals.client_said(error, true),
                 }
             }
         }
@@ -1127,11 +1174,10 @@ impl StreamResolver {
                         );
                         match accepted.await {
                             Ok(entry) => return Ok(entry),
-                            Err(error) => last_err = Some(error),
+                            Err(error) => refusals.stream = Some(error),
                         }
                     }
-                    Err(InnerTubeError::BotCheck) => bot_check = true,
-                    Err(e) => last_err = Some(e),
+                    Err(error) => refusals.client_said(error, false),
                 }
                 // Refresh a stale or previously-tainted visitorData once before
                 // dropping down to IOS (whose unauthenticated URLs can 403 past 1 MiB).
@@ -1152,10 +1198,7 @@ impl StreamResolver {
             self.catalog_cache_store(video_id.to_string(), entry.clone());
             return Ok(entry);
         }
-        Err(premium_err
-            .or(bot_check.then_some(InnerTubeError::BotCheck))
-            .or(last_err)
-            .unwrap_or_else(|| InnerTubeError::NoStream(video_id.to_string())))
+        Err(refusals.into_error(video_id))
     }
 
     // -----------------------------------------------------------------------
@@ -1267,6 +1310,9 @@ impl StreamResolver {
                     );
                     self.run_ytdlp_json(&exe, &music_url, fmt_spec, cookie_arg.as_deref())
                         .await?
+                } else if names_a_bot_check(&err) {
+                    // Without the login YouTube would only be more suspicious.
+                    return Err(err);
                 } else {
                     tracing::debug!(
                         video_id,
@@ -3378,6 +3424,53 @@ mod tests {
             let shared = FlightError::from_err(&combined).into_err();
             assert!(matches!(shared, InnerTubeError::BotCheck), "{first}: {shared}");
         }
+    }
+
+    /// With the check forgotten this would ask the real YouTube, so the test never does that.
+    #[tokio::test]
+    async fn after_a_bot_check_nothing_asks_again_until_someone_waits_for_it() {
+        let resolver = StreamResolver::new(ResolverConfig::default());
+        let remembered = || resolver.bot_check.lock().is_some();
+        *resolver.bot_check.lock() = Some(Instant::now());
+        for answer in [
+            resolver.resolve_audio("aaaaaaaaaaa").await.err(),
+            resolver.resolve_video("aaaaaaaaaaa").await.err(),
+            resolver.resolve_video_by_itag("aaaaaaaaaaa", Some(18), None).await.err(),
+            resolver.resolve_video_catalog("aaaaaaaaaaa").await.err(),
+        ] {
+            assert!(matches!(answer, Some(InnerTubeError::BotCheck)), "{answer:?}");
+        }
+        // The second question of the same click.
+        resolver.forget_bot_check(Duration::from_secs(30));
+        assert!(remembered());
+        // The next click.
+        resolver.forget_bot_check(Duration::ZERO);
+        assert!(!remembered());
+    }
+
+    #[test]
+    fn a_stream_that_did_not_answer_is_not_blamed_on_the_video() {
+        let unplayable = || InnerTubeError::NoStream("abc (UNPLAYABLE: not here)".into());
+        let silent = || InnerTubeError::Unreachable("timed out".into());
+        let mut refusals = Refusals {
+            stream: Some(silent()),
+            ..Refusals::default()
+        };
+        refusals.client_said(unplayable(), false);
+        assert!(refusals.into_error("abc").is_unreachable());
+
+        let mut refusals = Refusals {
+            stream: Some(silent()),
+            ..Refusals::default()
+        };
+        refusals.client_said(InnerTubeError::BotCheck, false);
+        assert!(matches!(refusals.into_error("abc"), InnerTubeError::BotCheck));
+
+        // With a login, "only for members" is the last word.
+        let mut refusals = Refusals::default();
+        refusals.client_said(unplayable(), true);
+        refusals.client_said(InnerTubeError::BotCheck, false);
+        assert!(is_premium_playability_error(&refusals.into_error("abc")));
     }
 
     #[test]

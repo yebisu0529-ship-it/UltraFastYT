@@ -11,7 +11,7 @@ UPDATE play_history SET listen_ms = (SELECT position_ms FROM queue_resume q WHER
 CREATE TEMP TABLE span (seq INTEGER PRIMARY KEY, track_id, listen_ms, gap, prev_id, prev_ms, run, need);
 INSERT INTO span
 SELECT seq, track_id, listen_ms,
-       (julianday(LEAD(played_at) OVER w) - julianday(played_at)) * 86400000.0,
+       CAST(ROUND((julianday(LEAD(played_at) OVER w) - julianday(played_at)) * 86400000.0) AS INTEGER),
        LAG(track_id)  OVER w,
        LAG(listen_ms) OVER w,
        seq - ROW_NUMBER() OVER (PARTITION BY track_id ORDER BY seq),
@@ -20,7 +20,7 @@ FROM (SELECT *, CASE WHEN json_valid(track_json) THEN json_extract(track_json, '
       FROM play_history)
 WINDOW w AS (ORDER BY seq);
 -- 1. a position longer than the time that passed, unless the row finishes a listen split by a restart
-UPDATE span SET listen_ms = CAST(MAX(gap, 0) AS INTEGER)
+UPDATE span SET listen_ms = MAX(gap, 0)
  WHERE listen_ms > gap + 5000 AND NOT (prev_id IS track_id AND prev_ms = 0);
 UPDATE play_history SET listen_ms = (SELECT listen_ms FROM span s WHERE s.seq = play_history.seq);
 -- 2. recorded, but too short for a play

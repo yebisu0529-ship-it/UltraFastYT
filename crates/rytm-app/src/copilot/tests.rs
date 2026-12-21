@@ -698,7 +698,7 @@ async fn natural_music_eof_respects_loop_start_until_the_sleep_timer_takes_prior
         player.set_status(PlaybackStatus::Playing);
     }
     backend.ai_action(ask("loop_next_15")).await.unwrap();
-    backend.handle_track_eof().await;
+    backend.song_ends().await;
     let snap = backend.current_snapshot();
     assert_eq!(snap.queue.current_index, Some(0));
     assert_eq!(snap.ab_loop, Some((12_000, 18_000)));
@@ -710,7 +710,7 @@ async fn natural_music_eof_respects_loop_start_until_the_sleep_timer_takes_prior
         .set_status(PlaybackStatus::Playing);
     backend.ai_action(ask("loop_track")).await.unwrap();
     backend.inner.audio.stop();
-    backend.handle_track_eof().await;
+    backend.song_ends().await;
     assert_eq!(backend.current_snapshot().queue.current_index, Some(0));
     assert_eq!(backend.current_snapshot().position_ms, 0);
     backend
@@ -720,7 +720,7 @@ async fn natural_music_eof_respects_loop_start_until_the_sleep_timer_takes_prior
         .set_status(PlaybackStatus::Playing);
     backend.ai_action(ask("sleep_end")).await.unwrap();
     backend.inner.audio.stop();
-    backend.handle_track_eof().await;
+    backend.song_ends().await;
     assert_eq!(backend.current_snapshot().status, PlaybackStatus::Paused);
     assert_eq!(backend.current_snapshot().queue.current_index, Some(0));
     assert!(!backend.compute_sleep_status().active);

@@ -13,7 +13,7 @@ use rytm_core::{MediaSource, PlaybackSnapshot, PlaybackStatus, QueueState, Track
 use rytm_innertube::InnerTubeError;
 use rytm_server::{BackendError, BackendResult, EnqueueRequest, RytmBackend};
 
-use super::LiveBackend;
+use super::{LiveBackend, Turn};
 
 const TAIL_LEN: usize = 25;
 /// With fewer new songs than this, the radio of a later song helps out.
@@ -82,28 +82,27 @@ impl LiveBackend {
         self.persist_queue_best_effort();
         self.emit_ws(WsEvent::State(self.current_snapshot()));
         let songs = self.similar_songs(&seeds).await;
-        let next = {
-            let mut player = self.inner.player.write();
-            if self.inner.play_generation.load(Ordering::Acquire) != play_gen
-                || player.snapshot.status != PlaybackStatus::Stopped
-            {
-                return;
+        let mut still_wanted = false;
+        let turn = self.take_turn(Some(play_gen), |player| {
+            still_wanted = player.snapshot.status == PlaybackStatus::Stopped;
+            if !still_wanted {
+                return None;
             }
             // An earlier request may have arrived in the meantime.
             if player.wants_radio()
                 && let Ok(songs) = &songs
             {
-                self.append_new(&mut player, songs.clone());
+                self.append_new(player, songs.clone());
             }
-            (player.next() == Advance::Advanced)
-                .then(|| player.snapshot.current_track.clone())
-                .flatten()
-        };
-        match (next, songs) {
-            (Some(next), _) => {
+            let advance = player.next();
+            (advance == Advance::Advanced).then(|| Turn::after(advance, player))
+        });
+        match (turn, songs) {
+            (Some(turn), _) => {
                 self.persist_queue_best_effort();
-                self.start_music_track(next, Some(0)).await;
+                self.follow(turn).await;
             }
+            _ if !still_wanted => {}
             (None, Err(error)) => {
                 tracing::warn!(%error, "similar songs did not load; the music ends");
                 if error.is_unreachable() {
@@ -605,6 +604,24 @@ mod tests {
             .unwrap();
         bench.backend.enqueue(late(second_click)).await.unwrap();
         assert!(current().0.starts_with("late-"));
+    }
+
+    #[tokio::test]
+    async fn a_list_that_loads_does_not_play_after_stop() {
+        let bench = Bench::new(6);
+        play(&bench, song("x", "X", "Me", 6)).await;
+        let click = bench.backend.begin_pick();
+        bench.backend.stop_playback();
+        let late = EnqueueRequest {
+            tracks: songs("late", 3),
+            play_now: Some(true),
+            pick: Some(click),
+            ..Default::default()
+        };
+        bench.backend.enqueue(late).await.unwrap();
+        let snap = bench.backend.current_snapshot();
+        assert_eq!(snap.status, PlaybackStatus::Stopped);
+        assert_eq!(snap.current_track.unwrap().id, "x");
     }
 
     #[tokio::test]

@@ -92,9 +92,9 @@ pub fn can_stand_in(wanted: &Track, candidate: &Track) -> bool {
 
 /// Whether the lead artists have different pages, although they share a name.
 fn are_namesakes(a: &Track, b: &Track) -> bool {
-    let page = |track: &Track| match track.artists.first() {
-        Some(lead) => lead.id.clone(),
-        None => track.artist_id.clone(),
+    let page = |track: &Track| {
+        let credited = track.artists.first().and_then(|lead| lead.id.clone());
+        credited.or_else(|| track.artist_id.clone())
     };
     matches!((page(a), page(b)), (Some(a), Some(b)) if a != b)
 }
@@ -108,14 +108,21 @@ fn title_details(track: &Track) -> BTreeSet<String> {
         "official", "music", "video", "audio", "lyric", "lyrics", "visualizer", "visualiser", "mv",
         "m", "v", "pv", "hd", "hq", "4k", "remaster", "remastered", "explicit",
     ];
-    let is_reading = |text: &str| {
-        text.chars()
-            .all(|c| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー' | '・' | ' '))
-    };
     let is_year = |word: &str| word.len() == 4 && word.bytes().all(|b| b.is_ascii_digit());
     let title = nfkc(&track.title).to_lowercase();
+    let (outside, brackets) = split_brackets(&title);
+    let has_kanji = outside
+        .chars()
+        .any(|c| matches!(c, '\u{4e00}'..='\u{9fff}' | '々'));
+    // 奏(かなで). In katakana a reading looks like any other word: 奏(ピアノ).
+    let is_reading = |text: &str| {
+        has_kanji
+            && text
+                .chars()
+                .all(|c| matches!(c, 'ぁ'..='ゖ' | 'ー' | '・' | ' '))
+    };
     let mut details = BTreeSet::new();
-    for bracket in split_brackets(&title).1 {
+    for bracket in brackets {
         let words: Vec<&str> = bracket
             .split(|c: char| !c.is_alphanumeric())
             .filter(|word| !word.is_empty())
@@ -435,6 +442,9 @@ mod tests {
             ("Song (feat. Someone Else)", "Song", true),
             ("Blue in Green (From \"Kind of Blue\")", "Blue in Green", true),
             ("奏", "奏(かなで)", true),
+            ("Home", "Home (ピアノ)", false),
+            ("奏", "奏(ピアノ)", false),
+            ("Home", "Home (ほーむ)", false),
         ] {
             assert_eq!(
                 can_stand_in(
@@ -482,5 +492,9 @@ mod tests {
         let mut older = track("older", "Home", "Joy", 200);
         older.artist_id = Some("UC-two".into());
         assert!(!can_stand_in(&wanted, &older));
+        // The name is credited without a page, but the song knows one.
+        let mut half_linked = by("half linked", None);
+        half_linked.artist_id = Some("UC-two".into());
+        assert!(!can_stand_in(&wanted, &half_linked));
     }
 }

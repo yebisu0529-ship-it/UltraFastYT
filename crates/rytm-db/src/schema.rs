@@ -545,6 +545,8 @@ mod tests {
             ("twice", "10:01:00", 0),
             ("quarter", "10:02:00", 15_000),
             ("half", "10:03:00", 30_000),
+            // Exactly thirty seconds by the clock, which no floating point number holds.
+            ("clock", "10:03:30", 0),
             ("unwritten-short", "10:04:00", 0),
             ("jingle", "10:04:20", 10_000),
             ("jingle-skipped", "10:05:00", 9_000),
@@ -563,6 +565,7 @@ mod tests {
             ("twice", 1),
             ("quarter", 0),
             ("half", 1),
+            ("clock", 1),
             ("unwritten-short", 0),
             ("jingle", 1),
             ("jingle-skipped", 0),
