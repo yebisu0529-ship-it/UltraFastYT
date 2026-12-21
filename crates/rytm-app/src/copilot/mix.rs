@@ -37,9 +37,10 @@ const PLACEHOLDERS: [&str; 8] = [
 /// - `queue_unique`: the whole queue in order, each id once, `current` included.
 ///   Reads nothing else.
 /// - `artist_mix`: tracks by the artist of `current`. Two tracks share an
-///   artist when both have an `artist_id` and the ids match, or when one has no
-///   id and the names are equal after folding case, width and spacing. Generic
-///   names such as "Unknown" match nothing and a partial name never matches.
+///   artist when their `artist_id`s match, or when the names of their first
+///   credited artists are equal after folding case, width and spacing (one
+///   artist can have two ids). Generic names such as "Unknown" match nothing
+///   and a partial name never matches.
 /// - `album_mix`: tracks from the album of `current`. Matches on `album_id`
 ///   when both have one, otherwise on the same album title by the same artist.
 /// - `rediscover`: liked tracks only. Tracks missing from `history` come first,
@@ -132,13 +133,10 @@ fn half_width(c: char) -> char {
 }
 
 fn same_artist(a: &Track, b: &Track) -> bool {
-    match (
-        a.artist_id.as_deref().and_then(id_key),
-        b.artist_id.as_deref().and_then(id_key),
-    ) {
-        (Some(x), Some(y)) => x == y,
-        _ => matches!((name_key(&a.artist), name_key(&b.artist)), (Some(x), Some(y)) if x == y),
-    }
+    let id = |t: &Track| t.artist_id.as_deref().and_then(id_key).map(str::to_string);
+    let name = |t: &Track| name_key(t.artists.first().map_or(&t.artist, |a| &a.name));
+    matches!((id(a), id(b)), (Some(x), Some(y)) if x == y)
+        || matches!((name(a), name(b)), (Some(x), Some(y)) if x == y)
 }
 
 fn same_album(a: &Track, b: &Track) -> bool {
@@ -307,7 +305,7 @@ fn focus(pool: Vec<&Track>) -> Vec<&Track> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rytm_core::MediaSource;
+    use rytm_core::{ArtistRef, MediaSource};
 
     const KINDS: [&str; 8] = [
         "queue_unique",
@@ -505,16 +503,16 @@ mod tests {
         let current = eve("now", "Eve", "UC_EVE");
         let queue = [
             eve("q1", "Eve", "UC_EVE"),
-            eve("q2", "Eve", "UC_OTHER_EVE"),
+            eve("q2", "Eve", "UC_EVE_TOPIC"),
             song("q3", "Ado", 200),
         ];
         let liked = [eve("l1", "EVE", "UC_EVE")];
         let history = [
             eve("h1", "Eve (live)", "UC_EVE"),
-            eve("h2", "Eve", "UC_OTHER_EVE"),
+            eve("h2", "Eve 2", "UC_OTHER"),
         ];
         let out = plan("artist_mix", Some(&current), &queue, &liked, &history);
-        assert_eq!(ids(&out), ["q1", "l1", "h1"]);
+        assert_eq!(ids(&out), ["q1", "q2", "l1", "h1"]);
     }
 
     #[test]
@@ -539,21 +537,33 @@ mod tests {
     }
 
     #[test]
-    fn artist_mix_falls_back_to_the_name_when_either_side_has_no_id() {
+    fn artist_mix_falls_back_to_the_name_of_the_first_credited_artist() {
+        let duet = Track {
+            artists: vec![
+                ArtistRef {
+                    name: "Eve".into(),
+                    id: None,
+                },
+                ArtistRef {
+                    name: "suis".into(),
+                    id: None,
+                },
+            ],
+            ..song("d", "Eve & suis", 200)
+        };
         let queue = [
             song("a", "Eve", 200),
             by_id(song("b", "Eve", 200), "UC_EVE"),
-            by_id(song("c", "Eve", 200), "UC_OTHER"),
+            by_id(song("c", "Eve", 200), "UC_EVE_TOPIC"),
+            duet,
         ];
-        let with_id = by_id(song("now", "Eve", 200), "UC_EVE");
-        assert_eq!(
-            ids(&queue_only("artist_mix", Some(&with_id), &queue)),
-            ["a", "b"],
-            "another Eve with a different id is a different person"
-        );
-        let without_id = song("now", "Eve", 200);
-        let out = queue_only("artist_mix", Some(&without_id), &queue);
-        assert_eq!(ids(&out), ["a", "b", "c"]);
+        for current in [
+            by_id(song("now", "Eve", 200), "UC_EVE"),
+            song("now", "Eve", 200),
+        ] {
+            let out = queue_only("artist_mix", Some(&current), &queue);
+            assert_eq!(ids(&out), ["a", "b", "c", "d"]);
+        }
     }
 
     #[test]
@@ -638,11 +648,11 @@ mod tests {
     }
 
     #[test]
-    fn album_mix_checks_artist_ids_when_it_falls_back_to_the_title() {
+    fn album_mix_checks_the_artist_when_it_falls_back_to_the_title() {
         let current = by_id(on_album("now", "Eve", "Hits", None), "UC1");
         let queue = [
-            by_id(on_album("a", "Eve", "Hits", None), "UC2"),
-            by_id(on_album("b", "Eve", "Hits", None), "UC1"),
+            by_id(on_album("a", "Ado", "Hits", None), "UC2"),
+            by_id(on_album("b", "Eve", "Hits", None), "UC3"),
         ];
         assert_eq!(ids(&queue_only("album_mix", Some(&current), &queue)), ["b"]);
     }

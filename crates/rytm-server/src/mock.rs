@@ -21,6 +21,10 @@ use rytm_core::{
     VideoStreamCatalog, WAVEFORM_VERSION, WaveformSection, WaveformSectionKind, WaveformUpdate,
     WsEvent, YouTubeComment, YouTubeHomeData, YouTubeSection,
 };
+use rytm_core::{
+    AlbumCard, AlbumPage, AlbumTrack, ArtistCard, ArtistPage, ArtistRef, ArtistShelf, CatalogCard,
+    CatalogMore, MusicSearchTop,
+};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
@@ -337,6 +341,51 @@ impl MockBackend {
 
     fn emit_state(&self, snapshot: &PlaybackSnapshot) {
         self.emit(WsEvent::State(snapshot.clone()));
+    }
+}
+
+impl MockBackend {
+    /// The artists behind the demo songs.
+    fn demo_artists() -> Vec<ArtistCard> {
+        let mut artists: Vec<ArtistCard> = Vec::new();
+        for track in Self::seed_tracks() {
+            let Some(id) = track.artist_id else { continue };
+            if !artists.iter().any(|artist| artist.id == id) {
+                artists.push(ArtistCard {
+                    id,
+                    name: track.artist,
+                    subtitle: Some("12K monthly listeners".to_string()),
+                    thumbnail_url: track.thumbnail_url,
+                });
+            }
+        }
+        artists
+    }
+
+    /// The albums behind the demo songs.
+    fn demo_albums() -> Vec<AlbumCard> {
+        Self::seed_tracks()
+            .into_iter()
+            .filter_map(|track| {
+                Some(AlbumCard {
+                    id: track.album_id?,
+                    title: track.album?,
+                    artist: Some(track.artist),
+                    artist_id: track.artist_id,
+                    year: Some("2026".to_string()),
+                    release_kind: Some("Album".to_string()),
+                    thumbnail_url: track.thumbnail_url,
+                })
+            })
+            .collect()
+    }
+
+    fn demo_releases(artist_id: &str) -> Vec<CatalogCard> {
+        Self::demo_albums()
+            .into_iter()
+            .filter(|album| album.artist_id.as_deref() == Some(artist_id))
+            .map(CatalogCard::Album)
+            .collect()
     }
 }
 
@@ -1165,6 +1214,21 @@ impl RytmBackend for MockBackend {
                 "videos" => tracks.retain(|track| track.source == MediaSource::YouTube),
                 _ => {}
             }
+            let mut artists = Vec::new();
+            let mut albums = Vec::new();
+            if matches!(filter.as_str(), "all" | "artists") {
+                artists = Self::demo_artists();
+                artists.retain(|artist| artist.name.to_lowercase().contains(&q));
+            }
+            if matches!(filter.as_str(), "all" | "albums") {
+                albums = Self::demo_albums();
+                albums.retain(|album| album.title.to_lowercase().contains(&q));
+            }
+            if matches!(filter.as_str(), "artists" | "albums") {
+                tracks.clear();
+            }
+            let top = (filter == "all" && !q.is_empty() && !artists.is_empty())
+                .then(|| MusicSearchTop::Artist(artists.remove(0)));
             let playlists = if matches!(filter.as_str(), "all" | "playlists") {
                 vec![MusicShelfPlaylist {
                     id: "pl-focus".to_string(),
@@ -1179,6 +1243,105 @@ impl RytmBackend for MockBackend {
                 query,
                 tracks,
                 playlists,
+                top,
+                artists,
+                albums,
+            })
+        })
+    }
+
+    fn music_artist(
+        &self,
+        id: Option<String>,
+        name: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<ArtistPage>> {
+        Box::pin(async move {
+            let artist = Self::demo_artists()
+                .into_iter()
+                .find(|artist| match &id {
+                    Some(id) => artist.id == *id,
+                    None => name
+                        .as_deref()
+                        .is_some_and(|name| artist.name.eq_ignore_ascii_case(name)),
+                })
+                .ok_or_else(|| BackendError::not_found("artist"))?;
+            let top_tracks = Self::seed_tracks()
+                .into_iter()
+                .filter(|track| track.artist_id.as_deref() == Some(artist.id.as_str()))
+                .collect();
+            let releases = Self::demo_releases(&artist.id);
+            let shelves = if releases.is_empty() {
+                Vec::new()
+            } else {
+                vec![ArtistShelf {
+                    title: "Albums".to_string(),
+                    items: releases,
+                    more: None,
+                }]
+            };
+            Ok(ArtistPage {
+                radio_id: Some(format!("RDEM{}", artist.id)),
+                id: artist.id,
+                name: artist.name,
+                thumbnail_url: artist.thumbnail_url,
+                audience: artist.subtitle,
+                top_tracks,
+                shelves,
+                ..Default::default()
+            })
+        })
+    }
+
+    fn music_artist_releases(
+        &self,
+        more: CatalogMore,
+    ) -> BoxedFut<'_, BackendResult<Vec<CatalogCard>>> {
+        Box::pin(async move {
+            let releases = Self::demo_releases(&more.id);
+            if releases.is_empty() {
+                return Err(BackendError::not_found("releases"));
+            }
+            Ok(releases)
+        })
+    }
+
+    fn music_album(&self, id: String) -> BoxedFut<'_, BackendResult<AlbumPage>> {
+        Box::pin(async move {
+            let album = Self::demo_albums()
+                .into_iter()
+                .find(|album| album.id == id)
+                .ok_or_else(|| BackendError::not_found(format!("album {id}")))?;
+            let mut songs: Vec<Track> = Self::seed_tracks()
+                .into_iter()
+                .filter(|track| track.album_id.as_deref() == Some(id.as_str()))
+                .collect();
+            // One row the listener cannot play, so pages can show it greyed out.
+            let mut locked = stub_track(&format!("{id}-bonus"));
+            locked.title = "Bonus Track".to_string();
+            songs.push(locked);
+            let tracks = songs
+                .into_iter()
+                .enumerate()
+                .map(|(index, track)| AlbumTrack {
+                    number: index as u32 + 1,
+                    playable: !track.id.ends_with("-bonus"),
+                    track,
+                })
+                .collect();
+            let artist = album.artist.unwrap_or_default();
+            Ok(AlbumPage {
+                id: album.id,
+                title: album.title,
+                artists: vec![ArtistRef {
+                    name: artist.clone(),
+                    id: album.artist_id.clone(),
+                }],
+                artist,
+                artist_id: album.artist_id,
+                year: album.year,
+                release_kind: album.release_kind,
+                thumbnail_url: album.thumbnail_url,
+                tracks,
                 ..Default::default()
             })
         })

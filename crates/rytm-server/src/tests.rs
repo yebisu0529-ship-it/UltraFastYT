@@ -474,6 +474,32 @@ async fn music_endpoints_match_contract() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&bytes)["name"], "Playlist xyz");
 
+    let (status, bytes) = call(&app, get_auth("/api/music/search?q=ivory&filter=all")).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json_body(&bytes);
+    assert_eq!(body["top"]["kind"], "artist");
+    assert_eq!(body["top"]["name"], "Ivory Static");
+
+    let (status, bytes) = call(&app, get_auth("/api/music/artist?name=nova%20club")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["id"], "ar-nova");
+    let (status, _) = call(&app, get_auth("/api/music/artist?id=ar-nobody")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let releases = "/api/music/artist/releases?id=ar-luna&params=ggMIegYIAhoCAQI%253D";
+    let (status, bytes) = call(&app, get_auth(releases)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["items"][0]["kind"], "album");
+
+    let (status, bytes) = call(&app, get_auth("/api/music/album/al-midnight")).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json_body(&bytes);
+    assert_eq!(body["title"], "Midnight Drive");
+    assert_eq!(body["tracks"][0]["number"], 1);
+    assert_eq!(body["tracks"][1]["playable"], false);
+    let (status, _) = call(&app, get_auth("/api/music/album/al-none")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     let (status, bytes) = call(&app, get_auth("/api/music/palette/t1?url=https%3A%2F%2Fimg")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(json_body(&bytes)["ambient_primary"].as_str().unwrap().starts_with("oklch("));

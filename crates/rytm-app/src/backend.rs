@@ -14,6 +14,7 @@ use rytm_audio::engine::{LiveWaveformSnapshot, MediaSeekResult};
 use rytm_audio::vocal_map::VocalEnvelope;
 use rytm_audio::waveform::LyricHooks;
 use rytm_audio::{AudioEngine, AudioInput, AudioMetrics};
+use rytm_core::{AlbumPage, ArtistPage, CatalogCard, CatalogMore};
 use rytm_core::{ApplyHardwareSetupRequest, HardwareDiagnosis};
 use rytm_core::config::ConfigManager;
 use rytm_core::i18n::Locale;
@@ -54,6 +55,8 @@ use crate::ai_agent::{AiRunResult, AiStepEvent};
 use crate::desktop::{DesktopSignal, DesktopSignalSender};
 use crate::updater::{self, InstallTarget, RelaunchOptions, ReleaseUpdate};
 
+#[path = "catalog.rs"]
+mod catalog;
 #[path = "copilot/mod.rs"]
 mod copilot;
 mod output_changes;
@@ -573,6 +576,7 @@ struct LiveInner {
     recommendation_write: Mutex<()>,
     home_cache: RwLock<Option<(Instant, u64, MusicHomeData)>>,
     charts_cache: RwLock<HashMap<(String, Option<String>), (Instant, u64, MusicChartsData)>>,
+    catalog: catalog::Catalog,
     feed_cache_gen: AtomicU64,
     home_fetch_lock: Arc<tokio::sync::Mutex<()>>,
     audio_watcher: Mutex<rytm_win::AudioOutputWatcher>,
@@ -865,6 +869,7 @@ impl LiveBackend {
                 recommendation_write: Mutex::new(()),
                 home_cache: RwLock::new(None),
                 charts_cache: RwLock::new(HashMap::new()),
+                catalog: catalog::Catalog::default(),
                 feed_cache_gen: AtomicU64::new(1),
                 home_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 audio_watcher: Mutex::new(rytm_win::AudioOutputWatcher::start()),
@@ -6080,7 +6085,7 @@ impl LiveBackend {
             let client = it.clone();
             let id = mix.id.clone();
             set.spawn(async move {
-                let res = client.music_playlist(&id).await.ok();
+                let res = client.music.playlist_first_page(&id).await.ok();
                 (idx, res)
             });
         }
@@ -6678,7 +6683,10 @@ fn map_db_err(err: rytm_db::DbError) -> BackendError {
 }
 
 fn map_innertube_err(err: rytm_innertube::InnerTubeError) -> BackendError {
-    BackendError::Upstream(err.to_string())
+    match err {
+        rytm_innertube::InnerTubeError::NotFound(what) => BackendError::not_found(what),
+        other => BackendError::Upstream(other.to_string()),
+    }
 }
 
 #[cfg(feature = "rustyoutube")]
@@ -7484,29 +7492,26 @@ impl RytmBackend for LiveBackend {
         query: String,
         filter: String,
     ) -> BoxedFut<'_, BackendResult<MusicSearchResults>> {
-        Box::pin(async move {
-            if query.trim().is_empty() {
-                return Ok(MusicSearchResults::default());
-            }
-            let mut results = self
-                .innertube()
-                .music_search(&query)
-                .await
-                .map_err(map_innertube_err)?;
-            self.filter_unplayable_tracks(&mut results.tracks);
-            self.hydrate_tracks(&mut results.tracks);
+        Box::pin(async move { self.catalog_search(&query, &filter).await })
+    }
 
-            match filter.trim().to_ascii_lowercase().as_str() {
-                "songs" => {
-                    results.playlists.clear();
-                }
-                "playlists" => {
-                    results.tracks.clear();
-                }
-                _ => {}
-            }
-            Ok(results)
-        })
+    fn music_artist(
+        &self,
+        id: Option<String>,
+        name: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<ArtistPage>> {
+        Box::pin(async move { self.catalog_artist(id, name).await })
+    }
+
+    fn music_artist_releases(
+        &self,
+        more: CatalogMore,
+    ) -> BoxedFut<'_, BackendResult<Vec<CatalogCard>>> {
+        Box::pin(async move { self.catalog_releases(more).await })
+    }
+
+    fn music_album(&self, id: String) -> BoxedFut<'_, BackendResult<AlbumPage>> {
+        Box::pin(async move { self.catalog_album(&id).await })
     }
 
     fn music_radio(&self, id: String) -> BoxedFut<'_, BackendResult<Vec<Track>>> {
@@ -7526,6 +7531,9 @@ impl RytmBackend for LiveBackend {
         Box::pin(async move {
             if let Ok(Some(local)) = self.inner.db.get_playlist(&id) {
                 return Ok(local);
+            }
+            if id.trim().starts_with("MPRE") {
+                return self.catalog_album_playlist(id.trim()).await;
             }
             let mut remote = self
                 .innertube()

@@ -709,7 +709,7 @@ pub fn tool_definitions_with_options(opts: McpServerOptions) -> Vec<Value> {
         ),
         tool_def(
             "search_music",
-            "Search YouTube Music tracks and playlists.",
+            "Search YouTube Music songs, albums, artists and playlists.",
             json!({
                 "query": {
                     "type": "string",
@@ -719,7 +719,7 @@ pub fn tool_definitions_with_options(opts: McpServerOptions) -> Vec<Value> {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 50,
-                    "description": "Maximum number of tracks/playlists to return."
+                    "description": "Maximum number of entries to return in each list."
                 }
             }),
             &["query"],
@@ -1802,11 +1802,44 @@ async fn tool_search_music(args: &Map<String, Value>, client: &McpBridgeClient) 
     let mut result = client
         .get_json_query("/api/music/search", &[("q", query), ("filter", "all")])
         .await?;
+    short_catalog_entries(&mut result);
     if let Some(max) = limit {
-        truncate_array_field(&mut result, "tracks", max);
-        truncate_array_field(&mut result, "playlists", max);
+        for list in ["tracks", "playlists", "albums", "artists"] {
+            truncate_array_field(&mut result, list, max);
+        }
     }
     Ok(result)
+}
+
+/// Albums and artists as short entries, with the best match (`top`) first in its list.
+fn short_catalog_entries(result: &mut Value) {
+    if let Some(mut top) = result.as_object_mut().and_then(|reply| reply.remove("top")) {
+        let list = match top.get("kind").and_then(Value::as_str) {
+            Some("album") => "albums",
+            Some("artist") => "artists",
+            _ => "tracks",
+        };
+        if let Some(entry) = top.as_object_mut() {
+            entry.remove("kind");
+        }
+        if let Some(entries) = result.get_mut(list).and_then(Value::as_array_mut)
+            && !entries.iter().any(|entry| entry["id"] == top["id"])
+        {
+            entries.insert(0, top);
+        }
+    }
+    let short: [(&str, &[&str]); 2] = [
+        ("albums", &["id", "title", "artist", "year", "release_kind"]),
+        ("artists", &["id", "name"]),
+    ];
+    for (list, keep) in short {
+        let entries = result.get_mut(list).and_then(Value::as_array_mut);
+        for entry in entries.into_iter().flatten() {
+            if let Some(fields) = entry.as_object_mut() {
+                fields.retain(|key, _| keep.contains(&key.as_str()));
+            }
+        }
+    }
 }
 
 fn truncate_array_field(obj: &mut Value, field: &str, max: usize) {
@@ -2797,6 +2830,37 @@ pub(crate) mod tests {
 
     fn test_client() -> McpBridgeClient {
         McpBridgeClient::new("http://127.0.0.1:0".to_string(), "test-token".to_string())
+    }
+
+    #[test]
+    fn search_replies_list_albums_and_artists_briefly_with_the_best_match_first() {
+        let mut reply = json!({
+            "query": "gnx",
+            "tracks": [],
+            "playlists": [],
+            "top": {"kind": "album", "id": "MPREb_1", "title": "GNX", "artist": "Kendrick Lamar",
+                    "year": "2024", "thumbnail_url": "https://cover"},
+            "albums": [{"id": "MPREb_2", "title": "DAMN.", "artist": "Kendrick Lamar",
+                        "artist_id": "UC1", "thumbnail_url": "https://cover"}],
+            "artists": [{"id": "UC1", "name": "Kendrick Lamar", "subtitle": "Artist • 138M",
+                         "thumbnail_url": "https://face"}],
+        });
+
+        short_catalog_entries(&mut reply);
+
+        assert_eq!(
+            reply,
+            json!({
+                "query": "gnx",
+                "tracks": [],
+                "playlists": [],
+                "albums": [
+                    {"id": "MPREb_1", "title": "GNX", "artist": "Kendrick Lamar", "year": "2024"},
+                    {"id": "MPREb_2", "title": "DAMN.", "artist": "Kendrick Lamar"},
+                ],
+                "artists": [{"id": "UC1", "name": "Kendrick Lamar"}],
+            })
+        );
     }
 
     #[tokio::test]
