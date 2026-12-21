@@ -133,7 +133,7 @@ impl LiveBackend {
         }
         .map_err(map_innertube_err)?;
 
-        if matches!(filter.as_str(), "songs" | "playlists") {
+        if matches!(filter.as_str(), "songs" | "videos" | "playlists") {
             results.top = None;
             results.artists.clear();
             results.albums.clear();

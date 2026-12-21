@@ -112,7 +112,7 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
 - `GET /api/music/search?q=<query>&filter=<all|songs|videos|playlists|albums|artists>` -> `<MusicSearchResults>`
   - `MusicSearchResults`: `{ "query": String, "tracks": Vec<Track>, "playlists": Vec<MusicShelfPlaylist>, "albums": Vec<AlbumCard>, "artists": Vec<ArtistCard>, "top"?: MusicSearchTop }`
   - `top` is YouTube Music's best match, `{ "kind": "artist" | "album" | "track", ...fields of that card or track }`. Its album or artist is not repeated in `albums` or `artists`. Podcast episodes are not returned.
-  - `albums` and `artists` run YouTube Music's filtered search; `songs` and `playlists` also drop `top`, `albums` and `artists`.
+  - `albums` and `artists` run YouTube Music's filtered search; `songs`, `videos` and `playlists` drop `top`, `albums` and `artists`.
   - `ArtistCard`: `{ "id": String, "name": String, "subtitle"?: String, "thumbnail_url": String }` (`id` is a channel id, `UC...`)
   - `AlbumCard`: `{ "id": String, "title": String, "artist"?: String, "artist_id"?: String, "year"?: String, "release_kind"?: String, "thumbnail_url": String }` (`id` is `MPREb_...`; `year` and `release_kind` are in the request language)
   - `Track.artists` (when the source names them one by one): `[{ "name": String, "id"?: String }]`
