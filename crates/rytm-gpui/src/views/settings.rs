@@ -1237,6 +1237,48 @@ fn updates(app: &UltraFastApp, ui: &gpui::Entity<SettingsUi>, cx: &AppCx<'_>) ->
                 cx,
             ))
         })
+        .child(group(
+            app.store.t("If something goes wrong", "困ったときは"),
+            help(app, cx),
+            cx,
+        ))
+}
+
+const REPORT_URL: &str = "https://github.com/yebisu0529-ship-it/UltraFastYT/issues/new";
+
+fn help(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(div().text_sm().child(app.store.t(
+            "The log shows what happened. Add it to your report and the cause is much easier to find. It holds no passwords and no account data.",
+            "何が起きたかはログに残っています。報告に添えると、原因がずっと見つけやすくなります。パスワードやアカウントの情報は含まれません。",
+        )))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    Button::new("help-open-log")
+                        .small()
+                        .label(app.store.t("Open the log folder", "ログの場所を開く"))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.run_backend(
+                                |backend| async move { backend.open_log_folder().await },
+                                |_, _, _| {},
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    Button::new("help-report")
+                        .small()
+                        .label(app.store.t("Report on GitHub", "GitHub で報告する"))
+                        .on_click(|_, _, cx| cx.open_url(REPORT_URL)),
+                ),
+        )
 }
 
 pub fn render(
@@ -1309,7 +1351,7 @@ pub fn render(
             "Security & paths",
             "セキュリティとパス",
         ),
-        (SettingsTab::Updates, "Updates", "更新"),
+        (SettingsTab::Updates, "Updates & help", "更新とサポート"),
     ];
     let top_inset = if app.store.fullscreen || app.store.focus_mode {
         0.0
