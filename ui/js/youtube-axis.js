@@ -98,6 +98,14 @@
     return '<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4 6.5v11l7.5-5.5zm8 0v11l7.5-5.5z"/></svg>';
   }
 
+  function svgCloseIcon() {
+    return '<svg width="12" height="12" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>';
+  }
+
+  function svgHeartIcon() {
+    return '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78Z"/></svg>';
+  }
+
   function clampNumber(value, min, max) {
     return Math.max(min, Math.min(max, value));
   }
@@ -4395,7 +4403,7 @@
                 <div class="yt-stats-head">
                   <span id="ytStatsTitle">${escapeHtml(statsTitle)}</span>
                   <button class="yt-stats-close" id="ytStatsCloseBtn" type="button" aria-label="${escapeAttr(closeLabel)}" title="${escapeAttr(closeLabel)}">
-                    <svg width="12" height="12" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+                    ${svgCloseIcon()}
                   </button>
                 </div>
                 <div class="yt-stats-body" id="ytStatsBody"></div>
@@ -4553,7 +4561,7 @@
         const metaParts = [];
         if (v.view_count_text) metaParts.push(escapeHtml(v.view_count_text));
         if (v.published_text) metaParts.push(escapeHtml(formatPublishedDate(v.published_text)));
-        if (this.videoMeta?.like_count_text) metaParts.push(`♥ ${escapeHtml(this.videoMeta.like_count_text)}`);
+        if (this.videoMeta?.like_count_text) metaParts.push(`${svgHeartIcon()} ${escapeHtml(this.videoMeta.like_count_text)}`);
         if (this.videoMeta?.is_live) metaParts.push("LIVE");
         const chanId = v.channel_id || null;
         const chanHtml = v.channel
@@ -5969,7 +5977,7 @@
               <span class="yt-talk-dot ${running ? "running" : ""}"></span>
               <span>Talk風Live翻訳</span>
             </span>
-            <button class="yt-talk-close" id="ytTalkCloseBtn" type="button" aria-label="Close">×</button>
+            <button class="yt-talk-close" id="ytTalkCloseBtn" type="button" aria-label="Close">${svgCloseIcon()}</button>
           </div>
           <div class="yt-talk-toolbar">
             ${installed && !running ? `<button class="btn btn-xs btn-accent" id="ytTalkStartBtn" type="button"${tt.starting ? " disabled" : ""}>${escapeHtml(tt.starting ? (isJa ? "起動中…" : "Starting…") : (isJa ? "PLaMo起動" : "Start PLaMo"))}</button>` : ""}

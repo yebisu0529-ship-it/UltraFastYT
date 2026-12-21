@@ -14,7 +14,6 @@ use crate::{
 const WAVE_SAMPLES: usize = 49;
 const WAVE_TRAVEL_PERIOD_S: f32 = 2.8;
 const WAVE_BREATH_PERIOD_S: f32 = 4.2;
-const VINYL_GLINT_PERIOD_S: f32 = 3.6;
 const VIEWFINDER_BREATH_PERIOD_S: f32 = 3.2;
 const SWEEP_MOVE_S: f32 = 1.6;
 const SWEEP_REST_S: f32 = 1.2;
@@ -212,14 +211,7 @@ pub fn music_wave_indicator(phase: f32, accent: u32, width: f32, height: f32) ->
     )
 }
 
-fn vinyl_groove_glint_with_colors(
-    phase: f32,
-    foreground: u32,
-    accent: u32,
-    is_dark: bool,
-    size_px: f32,
-    animated: bool,
-) -> Div {
+fn vinyl_groove_plate(foreground: u32, accent: u32, is_dark: bool, size_px: f32) -> Div {
     div().size(px(size_px)).flex_none().child(
         canvas(
             |_, _, _| (),
@@ -256,11 +248,7 @@ fn vinyl_groove_glint_with_colors(
                     rgb(accent).alpha(0.85),
                 ));
 
-                let start_angle = if animated {
-                    TAU * phase / VINYL_GLINT_PERIOD_S
-                } else {
-                    -70.0_f32.to_radians()
-                };
+                let start_angle = -70.0_f32.to_radians();
                 let arc_span = 42.0_f32.to_radians();
                 let glint_color: Background = if is_dark {
                     gpui::white().alpha(0.55).into()
@@ -286,11 +274,6 @@ fn vinyl_groove_glint_with_colors(
     )
 }
 
-/// Music: Minimal vinyl groove plate with a single calm rotating glint arc.
-pub fn vinyl_groove_glint(phase: f32, p: &RytmThemePalette, size_px: f32) -> Div {
-    vinyl_groove_glint_with_colors(phase, p.foreground, p.accent, p.dark, size_px, true)
-}
-
 /// Music: Sleek horizontal loading card with vinyl groove glint and breathing acoustic wave.
 pub fn music_loading_card(
     phase: f32,
@@ -309,14 +292,7 @@ pub fn music_loading_card(
         .flex()
         .items_center()
         .gap_3p5()
-        .child(vinyl_groove_glint_with_colors(
-            phase,
-            p.foreground,
-            p.accent,
-            p.dark,
-            36.0,
-            false,
-        ))
+        .child(vinyl_groove_plate(p.foreground, p.accent, p.dark, 36.0))
         .child(
             div()
                 .flex_1()

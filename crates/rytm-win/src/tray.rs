@@ -151,7 +151,7 @@ const JA_LABELS: TrayLabels = TrayLabels {
     next: "次の曲",
     prev: "前の曲",
     switch_axis: "Music ↔ YouTube 切替",
-    toggle_mini: "ミニプレーヤー切替",
+    toggle_mini: "ミニプレイヤー切替",
     hibernate_ui: "UI を休止",
     quit: "UltraFastYT 終了",
 };

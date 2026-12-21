@@ -1385,10 +1385,6 @@ async fn handle_resources_read(
 /// Run the newline-delimited JSON-RPC 2.0 MCP server on `stdin` / `stdout`.
 ///
 /// Diagnostics and errors are never written to `stdout`.
-pub async fn run_stdio_server(client: McpBridgeClient) -> Result<(), String> {
-    run_stdio_server_with_options(client, McpServerOptions::default()).await
-}
-
 pub async fn run_stdio_server_with_options(
     client: McpBridgeClient,
     opts: McpServerOptions,

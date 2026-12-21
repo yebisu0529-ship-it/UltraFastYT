@@ -39,6 +39,7 @@ AI Copilot では目的からサンプルを選べます。曲に合わせた EQ
 - **再生オプション** · 滑らかにフェードアウトするスリープタイマー、ローカル音声ファイルのドラッグ＆ドロップ再生、リピート切替（`off -> all -> one`）。
 - **曲間処理** · ギャップレス再生と等パワー・クロスフェード。
 - **前回の続き** · 曲とキュー、再生位置、アプリの音量とミュートを端末に保存します。起動時は停止したままです。ホームの「再開」または `Space` で続きを聴けます。
+- **自動再生** · 選んだ曲を聴き終えると、似た曲が続きます。キューには自動で追加された曲の先頭が表示されます。選んだ曲だけ聴くには、キューの「自動再生」をオフにします。
 - **音量の微調整** · 音楽の再生バーと動画の音量スライダーにマウスを重ねると、音量が数字で見えます。ホイールの一目盛りで1%ずつ変えられます。ミュート中にホイールを回しても音は出ません。
 - **キュー内を検索** · `Ctrl+F` で曲名・アーティスト・アルバムを絞り込みます。元の曲順と番号は変わりません。`↑` `↓` で選び、`Enter` で再生します。`Esc` で絞り込みを終了します。
 - **共有リンク** · `Ctrl+K` に YouTube または YouTube Music のリンクを貼り、音楽か動画を選んで `Enter` を押します。`?t=1m23s` なら1分23秒から再生します。YouTube の検索欄でも時刻を指定できます。配信曲や動画の再生中は `Ctrl+Shift+C` で今の位置のリンクをコピーできます。
@@ -82,7 +83,9 @@ AI Copilot では目的からサンプルを選べます。曲に合わせた EQ
 - **Discovery Lab** · `Unheard Radar`、`New Artists Only`、`Taste Bridge`、8 種のムードピル、ワンクリックの **Dive Into Unknown**。
 - **Popular Mixes** · 未聴率バッジとフィードキャッシュ（TTL 60s）。
 - **Explore & Global Charts** · `Top Tracks`、急上昇 MV、ジャンル。
-- **ホームとライブラリ** · Quick Picks、注目プレイリスト、ローカル・クラウドプレイリスト。
+- **ホームとライブラリ** · この端末で聴いた曲をもとに、聴き返す曲や好みに近い曲がホームに並びます。ライブラリでは「端末」と「YT Music」を切り替えられます。
+- **アーティストとアルバム** · 音楽の検索結果や曲のそばに出る名前から開けます。アーティストの人気曲や作品を探せます。アルバムは再生、シャッフル、キューへの追加、プレイリストへの保存ができます。
+- **曲のメニュー** · 曲を右クリックするか「…」を押します。次に再生したり、キューやプレイリストに追加したりできます。その曲のラジオを始める、高評価を付ける、アーティストやアルバムを開く、リンクをコピーする操作もここから選べます。
 - **YouTube Music 公式ログイン** · 独立した `--auth-window` サインイン用サブプロセスで `accounts.google.com` から `music.youtube.com` にサインイン。Google `AccountChooser` でアカウントを切替。
 - **セッションとライブラリ** · Windows DPAPI（プロセス間ロック保護付き）で `session.dpapi` を暗号化保存。`SAPISIDHASH` でクラウドライブラリ（**Liked**、**Playlists**、**History**）を取得し、いいねを双方向同期。
 - **Premium 判定** · `is_premium` で判定し、未ログイン時や非 Premium アカウントでは Premium 限定・再生不可の項目を自動除外。
@@ -95,7 +98,7 @@ AI Copilot では目的からサンプルを選べます。曲に合わせた EQ
 - **20 種のテーマ** · 既定の `studio-noir` から `kyoto-washi`、`aurora-glass` まで、テーマを選んで色を調整できます。
 - **ガラスモード** · テーマメニューか設定で、クリアガラスとダークガラスを選べます。オフにすると元の配色に戻ります。背景の光はアプリ内で描画し、OS の「視覚効果」でアニメーションを無効にすると動きを止めます。
 - **外観設定** · `ui_density` は `compact`、`standard`、`comfortable` の 3 段階。旧テーマ ID は自動移行し、`album_art_adaptive_tint` は既定でオフ。
-- **カスタム & 壁紙（Custom & Wallpaper）** · `CustomThemeConfig` で透過壁紙を URL・パス指定、またはアップロード（`/api/theme/wallpaper`、最大 15 MiB）。
+- **カスタムと壁紙** · 端末の画像を選ぶか、画像の URL を入力して壁紙にできます。
 - **壁紙の調整** · ぼかし、パネル不透明度、16 進カラーの上書き、カスタム CSS、JSON の入出力に対応。
 - **オフラインキャッシュ** · SQLite WAL と LRU でストリームとアートワークをキャッシュ。
 - **コマンドパレット** · `Ctrl+K` または `/` で開き、URL の指定時刻から再生したり、キュー、リピート、アカウント、テーマを操作したりできます。
@@ -103,7 +106,9 @@ AI Copilot では目的からサンプルを選べます。曲に合わせた EQ
 - **コンソール接続** · `--help`、`--version`、`--web`、`--print-url` や `play`、`pause`、`next`、`prev`、`status`、`search`、`yt` などの実行時は親コンソールに接続。`rytm.cmd` / `ryt.cmd` からも実行可能。
 - **単一インスタンス** · 再起動操作で既存のウィンドウを前面に表示。`--web` サーバーは並行して起動できます。
 - **デスクトップ操作** · SMTC メディアコントロール、システムトレイ、グローバルホットキー、Discord RPC、360x112 ミニプレイヤー。
-- **実測フットプリントとトレイ休止** · 58.3 MiB の単一ネイティブバイナリでホーム画面の作業メモリを **127.4 MB**（WebView2 子プロセス **0** 個、`--legacy-webview` 時の本体 + 子プロセス 6 個の計 **454.8 MB** から 72% 削減）に抑え、トレイ格納時も音声再生を維持したまま UI キャッシュを解放します。
+- **トレイ休止** · トレイに格納すると、音楽を再生したまま画面のキャッシュを解放できます。
+- **初回起動** · デスクトップ版は設定画面を挟まずに開きます。ホームのカードで音の設定を確認できます。ほかのアプリの音を止める排他出力は、確認してから有効にします。
+- **ログ** · 最近のログは `logs/ultrafastyt.log` とその過去分に保存します。設定の「更新とサポート」からログの場所を開けます。
 
 ### AI Copilot（`Ctrl+J`）と MCP サーバー
 
@@ -304,7 +309,7 @@ cargo build --release --no-default-features --features desktop -p rytm-app --bin
 | `rytm ai --samples --lang ja` | 日本語でサンプルと ID を表示（アプリの起動不要） |
 | `rytm ai --sample focus_25` | 25 分以内の選曲案を作成 |
 | `rytm ai <PROMPT>...` | 内蔵 AI アシスタントで自然言語タスクを実行 |
-| `ryt [QUERY_OR_URL]` | YouTube シネマを直接起動 |
+| `ryt [QUERY_OR_URL]` | YouTube シネマを開きます。動画の URL、または引用符で囲んだ検索語を指定すると再生できます。 |
 
 <details>
 <summary>CLI の詳細と自動化</summary>
@@ -326,9 +331,9 @@ cargo build --release --no-default-features --features desktop -p rytm-app --bin
 | `rytm axis <music\|youtube>` | アクティブなアプリケーション軸を切替 |
 | `rytm ui snapshot [--max-elements <N>]` | 数値 `data-ai-ref` ID 付きで対話可能 DOM スナップショットを取得 |
 | `rytm ui click [--ref <N>] [--selector <CSS>]` | `ref` または CSS セレクタで表示中の UI 要素をクリック |
-| `rytm ui type [--ref <N>] [--selector <CSS>] <TEXT> [--submit]` | 入力欄へテキストを入力（`--submit` で Enter 送信） |
-| `rytm ui select [--ref <N>] [--selector <CSS>] <VALUE>` | `<select>` 要素の選択肢を選択 |
-| `rytm ui scroll [--delta-y <PX>] [--selector <CSS>]` | アクティブビューまたは指定コンテナを縦スクロール |
+| `rytm ui type [--ref <N>] [--selector <CSS>] <TEXT> [--submit]` | 入力欄へ入力。`--submit` で送信（Web 表示のみ） |
+| `rytm ui select [--ref <N>] [--selector <CSS>] <VALUE>` | `<select>` の選択肢を選ぶ（Web 表示のみ） |
+| `rytm ui scroll [--delta-y <PX>] [--selector <CSS>]` | 表示中の画面や指定した領域をスクロール（Web 表示のみ） |
 | `rytm ui navigate [--view <VIEW>] [--axis <music\|youtube>]` | UI ビュー遷移および/または軸の切替 |
 
 </details>
@@ -343,6 +348,7 @@ macOSのネイティブ版では、検索、Copilot、キュー内検索、ガ�
 | `Ctrl+K` または `/` | コマンドパレット |
 | `Ctrl+F` | 再生キュー内を検索 |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 検索の絞り込みを次へ / 前へ（ネイティブ版） |
+| `Alt+←` / `Alt+→`、マウスの戻る・進むボタン | 前・次のページ（ネイティブ版）。macOS では `Cmd+[` / `Cmd+]` も使えます。 |
 | `Shift+P` / `Shift+N` | 前の曲 / 次の曲（音楽） |
 | `Ctrl+Shift+G` | ガラスモードを切り替える（標準 → クリアガラス → ダークガラス） |
 | `Ctrl+Shift+C` | 現在の再生位置のリンクをコピー |

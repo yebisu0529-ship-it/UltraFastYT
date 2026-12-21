@@ -14,7 +14,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-parking_lot.workspace = true
 tray-icon = { workspace = true, optional = true }
 global-hotkey = { workspace = true, optional = true }
 souvlaki = { workspace = true, optional = true }

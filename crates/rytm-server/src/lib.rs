@@ -1,9 +1,7 @@
 //! `rytm-server` — the local loopback HTTP + WebSocket server for RustYouTubeMusic (`rytm`).
 //!
 //! It exposes the REST/WS contract documented in `docs/API_CONTRACT.md` on top of a pluggable
-//! [`RytmBackend`]. During Wave 1 the backend is the in-memory [`MockBackend`]; in Wave 2 the
-//! desktop integrator (`neon-desktop-integrator`) wires `rytm_innertube`, `rytm_audio`,
-//! `rytm_db` and `rytm_services` behind the same trait without touching this crate.
+//! [`RytmBackend`]. The `test-support` feature exposes an in-memory backend for tests.
 //!
 //! ```ignore
 //! let state = ServerState::new(Arc::new(real_backend), session_token);
@@ -12,6 +10,7 @@
 
 pub mod auth;
 pub mod backend;
+#[cfg(any(test, feature = "test-support"))]
 pub mod mock;
 pub mod proxy;
 pub mod routes;
@@ -34,6 +33,7 @@ pub use backend::{
     AudioOutputState, BackendError, BackendResult, BoxedFut, EnqueueRequest, ExportFormat,
     PlayRequest, RytmBackend, SignInResponse, SpectrumFrame, StreamResolution, SyncPositionRequest,
 };
+#[cfg(any(test, feature = "test-support"))]
 pub use mock::MockBackend;
 pub use ws::{WsBroadcaster, SPECTRUM_INTERVAL};
 
@@ -195,7 +195,7 @@ pub type ServerResult<T> = Result<T, ServerError>;
 
 /// Shared state handed to every route, the auth middleware and the WebSocket sessions.
 pub struct ServerState {
-    /// Backend implementation (mock during Wave 1, real engine wiring in Wave 2).
+    /// Backend implementation for the server.
     pub backend: Arc<dyn RytmBackend>,
     /// Session token required on every `/api/*` and `/ws` request.
     pub token: String,
