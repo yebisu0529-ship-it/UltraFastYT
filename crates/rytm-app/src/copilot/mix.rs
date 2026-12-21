@@ -430,6 +430,7 @@ mod tests {
             title: format!("Title {id}"),
             artist: "Eve".into(),
             artist_id: Some("UC_EVE".into()),
+            artists: Vec::new(),
             album: Some("Album".into()),
             album_id: Some("MPREb_1".into()),
             duration_ms: secs * 1_000 + 250,
@@ -920,6 +921,7 @@ mod tests {
                     let k = n % 1_500;
                     Track {
                         artist_id: Some(format!("UC{}", k % 300)),
+                        artists: Vec::new(),
                         album: Some(format!("album {}", k % 90)),
                         ..song(
                             &format!("{prefix}{k}"),
@@ -961,6 +963,7 @@ mod tests {
             };
             Track {
                 artist_id: (n % 3 < 2).then(|| format!("UC{}", n % 7)),
+                artists: Vec::new(),
                 album: (n % 4 < 3).then(|| format!("album {}", n % 5)),
                 album_id: (n % 4 == 2).then(|| format!("MPREb_{}", n % 5)),
                 ..song(

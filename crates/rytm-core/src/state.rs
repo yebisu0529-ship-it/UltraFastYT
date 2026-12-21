@@ -1075,6 +1075,7 @@ mod tests {
             title: format!("Title {id}"),
             artist: "Artist".to_string(),
             artist_id: None,
+            artists: Vec::new(),
             album: None,
             album_id: None,
             duration_ms,

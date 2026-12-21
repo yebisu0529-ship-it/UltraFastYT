@@ -16,7 +16,7 @@ use std::pin::Pin;
 use rytm_core::{ApplyHardwareSetupRequest, HardwareDiagnosis};
 use rytm_core::{
     AccountStatus, AdaptivePalette, AlbumPage, AppAxis, AppConfig, ApprovePlaylistProposalRequest,
-    ApprovePlaylistProposalResponse, ArtistPage, AudioDeviceInfo, CacheSummary, ChannelSubscription,
+    ApprovePlaylistProposalResponse, ArtistPage, AudioDeviceInfo, CacheSummary, CatalogCard, CatalogMore, ChannelSubscription,
     ChannelVideosPage, ChordChartUpdate, DiscoveryFeed, EqSettings, HiddenRecommendation,
     ListeningStats, LyricsBundle, MusicChartsData, MusicHomeData, MusicHomeSection, MusicSearchResults,
     MusicShelfPlaylist, PlaybackSnapshot, Playlist, PlaylistProposal, PopularMix,
@@ -175,6 +175,10 @@ pub struct EnqueueRequest {
     pub tracks: Vec<Track>,
     /// Jump to the first appended track immediately.
     pub play_now: Option<bool>,
+    /// With `play_now`, the position in `tracks` that plays first. The tracks before it stay
+    /// in the queue as already passed.
+    #[serde(default)]
+    pub start_index: Option<usize>,
     /// Toggle shuffle.
     pub shuffle: Option<bool>,
     /// Override repeat mode.
@@ -376,6 +380,14 @@ pub trait RytmBackend: Send + Sync + 'static {
         name: Option<String>,
     ) -> BoxedFut<'_, BackendResult<ArtistPage>> {
         let _ = (id, name);
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `GET /api/music/artist/releases?id=..&params=..` -> the rest of an artist shelf.
+    fn music_artist_releases(
+        &self,
+        more: CatalogMore,
+    ) -> BoxedFut<'_, BackendResult<Vec<CatalogCard>>> {
+        let _ = more;
         Box::pin(async { Err(BackendError::not_found("not implemented")) })
     }
     /// `GET /api/music/album/:id` payload (`MPREb_…`).

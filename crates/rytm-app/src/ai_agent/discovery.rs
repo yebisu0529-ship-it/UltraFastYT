@@ -278,6 +278,7 @@ mod tests {
             ),
             artist: format!("アーティスト{n} & The Long Name Band {}", "あ".repeat(80)),
             artist_id: Some("UCartist".into()),
+            artists: Vec::new(),
             album: Some("アルバム Album".into()),
             album_id: Some("MPREb".into()),
             duration_ms: 180_000 + n as u64,
