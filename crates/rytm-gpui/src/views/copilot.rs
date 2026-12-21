@@ -915,7 +915,7 @@ fn tool_label(step: &Value, locale: rytm_core::i18n::Locale) -> String {
         return entry.localized(locale).title.into();
     }
     let (en, ja) = match tool {
-        "search_music" => ("Search music", "楽曲を検索"),
+        "search_music" => ("Search music", "曲を検索"),
         "search_youtube" => ("Search YouTube", "動画を検索"),
         "get_player_state" => ("Check playback", "再生状態を確認"),
         "get_lyrics" => ("Look up lyrics", "歌詞を取得"),
