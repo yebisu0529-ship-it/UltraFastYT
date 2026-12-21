@@ -1,7 +1,8 @@
 //! Which shelves earn a place on Home.
 //!
 //! The feed repeats itself: the songs of Quick Picks come back in "mixed for you" shelves under
-//! other titles. A shelf stays only when most of it is new to the page, and then shows what is.
+//! other titles. A shelf shows only what is new to the page. One that lost songs that way stays
+//! only when enough are left to look like a shelf.
 
 use std::collections::HashSet;
 
@@ -13,8 +14,8 @@ use crate::{state::AppStore, views::stage::queue_filter::fold};
 pub(super) const SHELF_SONGS: usize = 12;
 /// Quick Picks shown on the page, beside the hero and on their own shelf.
 pub(super) const QUICK_PICKS: usize = 16;
-/// A shelf with this share of songs from further up the page is left out.
-const REPEATS_PERCENT: usize = 60;
+/// What a shelf needs once its repeats are gone.
+const NEW_SONGS_FOR_A_SHELF: usize = 5;
 
 /// One recording under any of its uploads: the title without brackets, spaces and signs, and the
 /// lead artist.
@@ -73,8 +74,8 @@ fn drop_repeats(home: &mut MusicHomeData, personal: &[MusicHomeSection]) {
         shelf
             .items
             .retain(|track| !shown.contains(&recording(track)));
-        let repeats = songs - shelf.items.len();
-        let brings_news = repeats * 100 < songs * REPEATS_PERCENT;
+        let new = shelf.items.len();
+        let brings_news = new >= NEW_SONGS_FOR_A_SHELF || (new > 0 && new == songs);
         if brings_news {
             shown.extend(shelf.items.iter().take(SHELF_SONGS).map(recording));
         }
@@ -134,26 +135,28 @@ mod tests {
     }
 
     #[test]
-    fn a_shelf_goes_when_three_in_five_of_its_songs_repeat_and_else_shows_the_new_ones() {
+    fn a_shelf_shows_only_new_songs_and_goes_when_too_few_are_left() {
         let (_runtime, mut store) = test_store();
         let feed = MusicHomeData {
             quick_picks: shelf("", &["a", "b", "c"]).items,
             sections: vec![
-                shelf("60 %", &["a", "b", "c", "x", "y"]),
-                shelf("40 %", &["a", "b", "p", "q", "r"]),
+                shelf("mostly repeats", &["a", "b", "c", "x", "y"]),
+                shelf("a row of new ones", &["a", "b", "c", "p", "q", "r", "s", "t"]),
                 shelf("repeats the shelf above it", &["p", "q", "r", "s"]),
-                shelf("the first shelf never showed these", &["x", "y"]),
+                shelf("short, all new", &["x", "y"]),
                 shelf("empty", &[]),
             ],
             ..Default::default()
         };
         take_feed(&mut store, feed);
-        assert_eq!(
-            titles(&store),
-            ["40 %", "the first shelf never showed these"]
-        );
+        assert_eq!(titles(&store), ["a row of new ones", "short, all new"]);
         let songs = &store.home.as_ref().unwrap().sections[0].items;
-        assert!(songs.iter().map(|song| &song.title).eq(["p", "q", "r"]));
+        assert!(
+            songs
+                .iter()
+                .map(|song| &song.title)
+                .eq(["p", "q", "r", "s", "t"])
+        );
     }
 
     #[test]
