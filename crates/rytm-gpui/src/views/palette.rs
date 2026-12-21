@@ -222,7 +222,7 @@ pub(super) fn play_link(
 ) {
     let request = prepare_link(&mut app.store, request);
     if let Some(axis) = request.axis {
-        app.store.select_axis(axis);
+        app.store.axis = axis;
         if axis == AppAxis::YouTube {
             app.store.yt_view = YtView::Cinema;
         }

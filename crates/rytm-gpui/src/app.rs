@@ -1171,11 +1171,16 @@ impl UltraFastApp {
     }
 
     fn select_axis(&mut self, axis: AppAxis, cx: &mut Context<Self>) {
-        let changed = self.store.axis != axis;
-        self.store.select_axis(axis);
-        if changed {
-            self.playback(PlaybackCommand::Axis(axis), cx);
+        if self.store.axis == axis {
+            return;
         }
+        self.store.begin_axis_move(axis);
+        self.run_backend_with_err(
+            move |backend| async move { PlaybackCommand::Axis(axis).execute(&*backend).await },
+            |app, snapshot, _| app.store.finish_axis_move(Some(snapshot.axis_revision)),
+            |app, _| app.store.finish_axis_move(None),
+            cx,
+        );
     }
 
     pub fn dispatch(&mut self, action: ControlAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -2404,7 +2409,7 @@ impl UltraFastApp {
         if kind == "navigate" {
             match self.resolve_navigate_target(&action) {
                 Ok((axis, view, target)) if axis != self.store.axis => {
-                    self.store.select_axis(self.store.axis);
+                    self.store.begin_axis_move(self.store.axis);
                     let job = self.store.spawn_backend(move |backend| async move {
                         backend.switch_axis(axis).await
                     });
@@ -2413,13 +2418,16 @@ impl UltraFastApp {
                     cx.spawn(async move |view_handle, cx| {
                         let outcome = job.await;
                         let updated = view_handle.update(cx, |app, cx| {
+                            let confirmed = outcome.as_ref().ok().and_then(|o| o.as_ref().ok());
+                            app.store
+                                .finish_axis_move(confirmed.map(|snap| snap.axis_revision));
                             let payload = match outcome {
                                 Ok(Ok(snap)) if app.store.pages.revision() == revision => {
                                     app.store.close_popovers();
                                     app.video_engine.stop(None);
                                     app.store.cover_flow_animating = false;
                                     app.last_ui_controls = None;
-                                    app.store.select_axis(axis);
+                                    app.store.axis = axis;
                                     app.store.set_playback(snap);
                                     match target {
                                         ControlAction::Music(v) => app.store.music_view = v,

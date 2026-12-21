@@ -294,6 +294,10 @@ pub struct PlaybackSnapshot {
     pub video_mode: Option<CinemaVideoMode>,
     #[serde(default)]
     pub sync_epoch: u64,
+    /// Counts up when the player goes over to music or to video, and when a video starts. A
+    /// window follows only a higher count, so a message that comes late cannot take it back.
+    #[serde(default)]
+    pub axis_revision: u64,
     #[serde(default)]
     pub audio_media_id: Option<String>,
     #[serde(default)]
@@ -394,6 +398,7 @@ impl Default for PlaybackSnapshot {
             loudness: None,
             video_mode: None,
             sync_epoch: 0,
+            axis_revision: 0,
             audio_media_id: None,
             output_device: None,
             output_revision: 0,

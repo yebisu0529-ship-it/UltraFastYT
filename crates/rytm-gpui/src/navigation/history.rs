@@ -570,7 +570,7 @@ mod tests {
     use rytm_core::{AlbumCard, ArtistCard, Playlist, Track};
 
     use super::*;
-    use crate::state::tests::test_store;
+    use crate::state::tests::{test_store, video_snapshot};
 
     const HOME: Screen = Screen::Music(MusicView::Home);
     const EXPLORE: Screen = Screen::Music(MusicView::Explore);
@@ -598,7 +598,9 @@ mod tests {
 
     fn walk(store: &mut AppStore, to: Step) -> Option<Screen> {
         let screen = step(store, to)?;
-        store.select_axis(screen.axis());
+        if store.axis != screen.axis() {
+            store.begin_axis_move(screen.axis());
+        }
         put(store, screen);
         follow(store);
         Some(screen)
@@ -697,20 +699,41 @@ mod tests {
 
         let (_rt, mut store) = test_store();
         store.config.youtube_axis_enabled = true;
-        go(&mut store, CINEMA);
-        let video = PlaybackSnapshot {
-            axis: AppAxis::YouTube,
-            ..Default::default()
+        let hear = |store: &mut AppStore, axis, axis_revision| {
+            store.set_playback(PlaybackSnapshot {
+                axis,
+                axis_revision,
+                ..video_snapshot()
+            });
+            follow(store);
         };
-        store.set_playback(video.clone());
-        assert_eq!(walk(&mut store, Step::Back), Some(HOME));
-        store.set_playback(PlaybackSnapshot::default());
-        store.set_playback(video);
-        follow(&mut store);
+        // `ryt <link>` starts a video while Home is up: the window goes along.
+        hear(&mut store, AppAxis::YouTube, 1);
+        assert_eq!(store.pages.screens(), [HOME, CINEMA]);
 
+        // Back. What the player said before it heard of that comes late, twice.
+        assert_eq!(walk(&mut store, Step::Back), Some(HOME));
+        hear(&mut store, AppAxis::YouTube, 1);
+        store.finish_axis_move(Some(2));
+        hear(&mut store, AppAxis::YouTube, 1);
+        hear(&mut store, AppAxis::Music, 2);
         assert_eq!(Screen::of(&store), HOME);
         assert_eq!(store.pages.screens(), [HOME, CINEMA]);
+
+        // Forward and Back again before the player has answered either.
         assert_eq!(walk(&mut store, Step::Forward), Some(CINEMA));
+        assert_eq!(walk(&mut store, Step::Back), Some(HOME));
+        hear(&mut store, AppAxis::YouTube, 3);
+        store.finish_axis_move(Some(3));
+        hear(&mut store, AppAxis::YouTube, 3);
+        store.finish_axis_move(Some(4));
+        hear(&mut store, AppAxis::Music, 4);
+        assert_eq!(Screen::of(&store), HOME);
+        assert_eq!(store.pages.screens(), [HOME, CINEMA]);
+
+        // The same video, started from outside once more, is a new page all the same.
+        hear(&mut store, AppAxis::YouTube, 5);
+        assert_eq!(Screen::of(&store), CINEMA);
     }
 
     #[test]

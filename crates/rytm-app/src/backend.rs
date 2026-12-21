@@ -1492,7 +1492,7 @@ impl LiveBackend {
         }
         {
             let mut player = self.inner.player.write();
-            player.snapshot.axis = axis;
+            player.show_axis(axis);
         }
         let snap = self.current_snapshot();
         self.refresh_smtc_state(&snap);

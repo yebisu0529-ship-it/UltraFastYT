@@ -738,7 +738,10 @@ pub struct AppStore {
     pub music_view: MusicView,
     pub yt_view: YtView,
     pub(crate) pages: History,
-    axis_follows_playback: bool,
+    /// Moves of the listener between music and video that the player has not confirmed yet.
+    axis_moves: u32,
+    /// The latest change of side this window knows of, see `PlaybackSnapshot::axis_revision`.
+    axis_seen: u64,
     pub copilot_open: bool,
     pub palette_open: bool,
     pub settings_open: bool,
@@ -929,7 +932,8 @@ impl AppStore {
             music_view: MusicView::Home,
             yt_view: YtView::Home,
             pages: History::starting_at(cfg.initial_axis),
-            axis_follows_playback: true,
+            axis_moves: 0,
+            axis_seen: 0,
             copilot_open: false,
             palette_open: false,
             settings_open: false,
@@ -1699,9 +1703,17 @@ impl AppStore {
         }
     }
 
-    pub(crate) fn select_axis(&mut self, axis: AppAxis) {
+    /// The listener goes to `axis`. Until the player confirms it, its messages are about the
+    /// side they came from.
+    pub(crate) fn begin_axis_move(&mut self, axis: AppAxis) {
         self.axis = axis;
-        self.axis_follows_playback = false;
+        self.axis_moves += 1;
+    }
+
+    /// The player answered the move: with the count it gave it, or not at all.
+    pub(crate) fn finish_axis_move(&mut self, revision: Option<u64>) {
+        self.axis_moves = self.axis_moves.saturating_sub(1);
+        self.axis_seen = self.axis_seen.max(revision.unwrap_or_default());
     }
 
     pub(crate) fn cloud_playlist(&self) -> Option<&Playlist> {
@@ -1808,13 +1820,6 @@ impl AppStore {
                 self.chord_chart_loading_for = None;
                 self.chord_chart_transcribe_for = None;
             }
-            if self.axis_follows_playback
-                && video_changed
-                && snapshot.axis == AppAxis::YouTube
-                && snapshot.current_video.is_some()
-            {
-                self.yt_view = YtView::Cinema;
-            }
         }
         if media_changed || snapshot.sync_epoch > self.playback.sync_epoch {
             self.video_sync = None;
@@ -1846,8 +1851,13 @@ impl AppStore {
         if was_playing && snapshot.status != PlaybackStatus::Playing {
             self.clear_waveform_transients();
         }
-        if self.axis_follows_playback {
+        // Something else moved the player: the `ryt` command, Copilot, a song started from here.
+        if self.axis_moves == 0 && snapshot.axis_revision > self.axis_seen {
+            self.axis_seen = snapshot.axis_revision;
             self.axis = snapshot.axis;
+            if snapshot.axis == AppAxis::YouTube && snapshot.current_video.is_some() {
+                self.yt_view = YtView::Cinema;
+            }
         }
         self.playback = snapshot;
         self.playback_received_at = now;
@@ -2208,7 +2218,7 @@ impl AppStore {
             }
             WsEvent::Toast { level, message } => self.toast(level, message),
             WsEvent::Handoff(payload) => {
-                self.select_axis(payload.to_axis);
+                self.axis = payload.to_axis;
                 if payload.to_axis == AppAxis::YouTube {
                     self.yt_view = YtView::Cinema;
                 }
@@ -3102,6 +3112,7 @@ pub(crate) mod tests {
     fn late_audio_updates_do_not_pull_the_viewer_out_of_browse() {
         let (_rt, mut store) = test_store();
         let mut snapshot = video_snapshot();
+        snapshot.axis_revision = 1;
         store.set_playback(snapshot.clone());
         assert_eq!(store.yt_view, YtView::Cinema);
         store.yt_view = YtView::Home;
@@ -3113,11 +3124,12 @@ pub(crate) mod tests {
         store.set_playback(snapshot.clone());
         assert_eq!(store.yt_view, YtView::Home);
         snapshot.current_video.as_mut().unwrap().id = "v2".into();
+        snapshot.axis_revision = 2;
         store.set_playback(snapshot);
         assert_eq!(store.yt_view, YtView::Cinema);
     }
 
-    fn video_snapshot() -> PlaybackSnapshot {
+    pub(crate) fn video_snapshot() -> PlaybackSnapshot {
         PlaybackSnapshot {
             axis: AppAxis::YouTube,
             status: PlaybackStatus::Playing,

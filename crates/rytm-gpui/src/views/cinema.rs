@@ -2492,7 +2492,7 @@ fn start_video(
     end_gestures_leaving(app, cx);
     app.cinema.update(cx, |ui, _| ui.feedback.clear_seek());
     let requested_id = video.id.clone();
-    app.store.select_axis(AppAxis::YouTube);
+    app.store.axis = AppAxis::YouTube;
     app.store.yt_view = YtView::Cinema;
     crate::navigation::follow(&mut app.store);
     app.store.last_watch_video_id = None;

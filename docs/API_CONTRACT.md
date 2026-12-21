@@ -164,6 +164,7 @@ Return `403 Forbidden` `{ "error": "youtube_axis_disabled" }` if `!youtube_axis_
 - `loudness: Option<LoudnessMeterSnapshot>`
 - `video_mode: Option<CinemaVideoMode>` (`"synced_native" | "muxed_browser" | "audio_only"`)
 - `sync_epoch: u64`
+- `axis_revision: u64` counts up when the player goes over to music or to video, and when a video starts. Follow `axis` only when this number is higher than the last one you saw: a message that comes late then cannot take the listener back.
 - `audio_media_id: Option<String>`
 - `output_device: Option<String>`
 - `output_revision: u64` changes when the player refreshes the output route or device list. On change, request the device list again if visible.

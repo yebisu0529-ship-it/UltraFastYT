@@ -135,10 +135,18 @@ impl PlayerEngineState {
     /// axis is dropped; the queue is kept. Use [`Self::trigger_handoff`] for
     /// a continuity-preserving switch.
     pub fn set_axis(&mut self, axis: AppAxis) {
-        self.snapshot.axis = axis;
+        self.show_axis(axis);
         match axis {
             AppAxis::Music => self.snapshot.current_video = None,
             AppAxis::YouTube => self.snapshot.current_track = None,
+        }
+    }
+
+    /// Go over to the other axis and leave everything that is loaded alone.
+    pub fn show_axis(&mut self, axis: AppAxis) {
+        if self.snapshot.axis != axis {
+            self.snapshot.axis = axis;
+            self.snapshot.axis_revision += 1;
         }
     }
 
@@ -152,7 +160,7 @@ impl PlayerEngineState {
         track: Option<Track>,
         preserve_media: bool,
     ) {
-        self.snapshot.axis = to_axis;
+        self.show_axis(to_axis);
         if let Some(track) = track {
             if self.snapshot.duration_ms == 0 {
                 self.snapshot.duration_ms = track.duration_ms;
@@ -167,6 +175,7 @@ impl PlayerEngineState {
                 self.snapshot.duration_ms = video.duration_ms;
             }
             self.snapshot.current_video = Some(video);
+            self.snapshot.axis_revision += 1;
         } else if !preserve_media && to_axis == AppAxis::Music {
             self.snapshot.current_video = None;
         }
@@ -204,7 +213,7 @@ impl PlayerEngineState {
             self.snapshot.queue.current_index = Some(index);
             existing.is_none()
         };
-        self.snapshot.axis = AppAxis::Music;
+        self.show_axis(AppAxis::Music);
         self.snapshot.current_video = None;
         self.snapshot.duration_ms = track.duration_ms;
         self.snapshot.current_track = Some(track);
@@ -218,7 +227,9 @@ impl PlayerEngineState {
     /// later return) and resets transport state. Always returns `true`
     /// (videos are not queued).
     pub fn play_video(&mut self, video: VideoItem) -> bool {
+        // Counts also from one video to the next.
         self.snapshot.axis = AppAxis::YouTube;
+        self.snapshot.axis_revision += 1;
         self.snapshot.current_track = None;
         self.snapshot.duration_ms = video.duration_ms;
         self.snapshot.current_video = Some(video);
@@ -914,7 +925,7 @@ impl PlayerEngineState {
         if self.shuffle_order.len() != len || !self.shuffle_order.contains(&index) {
             self.rebuild_order();
         }
-        self.snapshot.axis = AppAxis::Music;
+        self.show_axis(AppAxis::Music);
         self.snapshot.current_video = None;
         let track = self.snapshot.queue.items[index].clone();
         self.snapshot.duration_ms = track.duration_ms;
@@ -964,7 +975,7 @@ impl PlayerEngineState {
         self.rebuild_order();
         match selected {
             Some(track) => {
-                self.snapshot.axis = AppAxis::Music;
+                self.show_axis(AppAxis::Music);
                 self.snapshot.current_video = None;
                 self.snapshot.duration_ms = track.duration_ms;
                 self.snapshot.current_track = Some(track.clone());
@@ -1097,7 +1108,7 @@ impl PlayerEngineState {
             position_ms: self.snapshot.position_ms,
             was_playing: self.snapshot.status == PlaybackStatus::Playing,
         };
-        self.snapshot.axis = to_axis;
+        self.show_axis(to_axis);
         self.snapshot.status = PlaybackStatus::Loading;
         Some(payload)
     }
@@ -1261,6 +1272,36 @@ mod tests {
         assert_eq!(state.snapshot.duration_ms, 90_000);
         assert_eq!(state.snapshot.position_ms, 0);
         assert!(state.snapshot.current_track.is_some());
+    }
+
+    #[test]
+    fn only_a_real_change_of_side_counts() {
+        let mut state = PlayerEngineState::new(1);
+        let count = |state: &PlayerEngineState, what: &str, changed: bool, seen: &mut u64| {
+            assert_eq!(state.snapshot.axis_revision > *seen, changed, "{what}");
+            *seen = state.snapshot.axis_revision;
+        };
+        let mut seen = 0;
+        state.play_track(track("a", 1));
+        count(&state, "a song while music is up", false, &mut seen);
+        state.play_video(video("v", 1));
+        count(&state, "a video", true, &mut seen);
+        state.play_video(video("v", 1));
+        count(&state, "the same video from the top", true, &mut seen);
+        state.set_position(1);
+        state.set_status(PlaybackStatus::Paused);
+        count(&state, "a pause", false, &mut seen);
+        state.show_axis(AppAxis::Music);
+        count(&state, "back to music", true, &mut seen);
+        state.show_axis(AppAxis::Music);
+        count(&state, "music again", false, &mut seen);
+        assert_eq!(state.snapshot.current_video.as_ref().unwrap().id, "v");
+        state.show_axis(AppAxis::YouTube);
+        count(&state, "browsing videos while the song goes on", true, &mut seen);
+        state.switch_axis_preserve_session(AppAxis::YouTube, Some(video("a", 1)), None, true);
+        count(&state, "the song goes on as its video", true, &mut seen);
+        state.jump_to_index(0);
+        count(&state, "a song from the queue", true, &mut seen);
     }
 
     #[test]
