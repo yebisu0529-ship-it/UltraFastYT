@@ -112,6 +112,7 @@ fn mk_track(id: &str, duration_ms: u64) -> Track {
         title: format!("Track {id}"),
         artist: "Test Artist".to_string(),
         artist_id: None,
+        artists: Vec::new(),
         album: None,
         album_id: None,
         duration_ms,

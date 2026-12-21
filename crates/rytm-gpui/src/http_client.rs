@@ -1189,6 +1189,7 @@ mod tests {
             title: "Song".into(),
             artist: "Artist".into(),
             artist_id: None,
+            artists: Vec::new(),
             album: None,
             album_id: None,
             duration_ms: 180_000,

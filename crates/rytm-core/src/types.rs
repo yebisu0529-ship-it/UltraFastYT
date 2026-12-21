@@ -31,6 +31,11 @@ pub struct Track {
     pub title: String,
     pub artist: String,
     pub artist_id: Option<String>,
+    /// Every credited artist, in order, when the source names them one by one.
+    /// `artist` is the same credit as one line of text; splitting that text is wrong
+    /// for names like "Tyler, The Creator".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artists: Vec<ArtistRef>,
     pub album: Option<String>,
     pub album_id: Option<String>,
     pub duration_ms: u64,
@@ -1629,6 +1634,14 @@ pub enum MusicSearchTop {
     Track(Box<Track>),
 }
 
+/// One credited artist. `id` is missing when the source gives only a name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ArtistRef {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
 /// An artist as shown on a card. `id` is a YouTube channel ID (`UC…`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct ArtistCard {
@@ -1669,14 +1682,47 @@ pub struct ArtistPage {
     /// The playlist behind the popular songs, for the full list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_tracks_id: Option<String>,
+    /// Albums, singles, videos, similar artists: in YouTube Music's order, under its titles.
+    /// Neither IDs nor page types tell an album from a single, only the shelf does.
     #[serde(default)]
-    pub albums: Vec<AlbumCard>,
-    #[serde(default)]
-    pub singles: Vec<AlbumCard>,
-    #[serde(default)]
-    pub related: Vec<ArtistCard>,
+    pub shelves: Vec<ArtistShelf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radio_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shuffle_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ArtistShelf {
+    pub title: String,
+    pub items: Vec<CatalogCard>,
+    /// Where the rest of the shelf is, when it is longer than what the page shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<CatalogMore>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CatalogMore {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CatalogCard {
+    Album(AlbumCard),
+    Artist(ArtistCard),
+    Playlist(MusicShelfPlaylist),
+    Track(Box<Track>),
+}
+
+/// One line of an album. A track this account cannot play stays on the page, greyed out.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AlbumTrack {
+    pub number: u32,
+    pub playable: bool,
+    pub track: Track,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1693,7 +1739,9 @@ pub struct AlbumPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub thumbnail_url: String,
-    pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub artists: Vec<ArtistRef>,
+    pub tracks: Vec<AlbumTrack>,
     /// The album as a playlist (`OLAK5uy_…`), for sharing and saving.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playlist_id: Option<String>,
