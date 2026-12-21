@@ -7,8 +7,10 @@ use gpui::{
     linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::tooltip::Tooltip;
-use rytm_core::{AppAxis, GlassMode, MusicHomeData, MusicShelfPlaylist, Track, VideoItem};
-use rytm_server::{EnqueueRequest, PlayRequest};
+use rytm_core::{
+    AppAxis, GlassMode, MusicHomeData, MusicShelfPlaylist, QueueState, Track, VideoItem,
+};
+use rytm_server::{BackendResult, EnqueueRequest, PlayRequest, RytmBackend};
 
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
@@ -264,22 +266,31 @@ pub(super) fn queue_track(
     );
 }
 
+/// Loads a playlist and plays it, unless the listener picked something else after `pick`.
+async fn start_playlist(
+    backend: &dyn RytmBackend,
+    id: String,
+    pick: u64,
+) -> BackendResult<Option<QueueState>> {
+    let playlist = backend.music_playlist(id).await?;
+    if playlist.tracks.is_empty() {
+        return Ok(None);
+    }
+    let queue = backend
+        .enqueue(EnqueueRequest {
+            tracks: playlist.tracks,
+            play_now: Some(true),
+            pick: Some(pick),
+            ..Default::default()
+        })
+        .await?;
+    Ok(Some(queue))
+}
+
 fn play_playlist(app: &UltraFastApp, playlist_id: String, cx: &mut Context<UltraFastApp>) {
+    let pick = app.store.server_state.backend.begin_pick();
     app.run_backend(
-        move |backend| async move {
-            let pl = backend.music_playlist(playlist_id).await?;
-            if pl.tracks.is_empty() {
-                return Ok(None);
-            }
-            let queue = backend
-                .enqueue(EnqueueRequest {
-                    tracks: pl.tracks,
-                    play_now: Some(true),
-                    ..Default::default()
-                })
-                .await?;
-            Ok(Some(queue))
-        },
+        move |backend| async move { start_playlist(&*backend, playlist_id, pick).await },
         |app, maybe_q, _| {
             if let Some(q) = maybe_q {
                 app.store.playback.queue = q;
@@ -472,49 +483,96 @@ pub(super) fn over_the_text(actions: Div, group: &'static str, style: SongStyle<
         }))
 }
 
-/// Who made a song and, when `with_length`, how long it is. Every artist is a door to their page.
-fn song_credit(
-    id: impl Into<ElementId>,
-    track: &Track,
-    with_length: bool,
-    cx: &Context<UltraFastApp>,
-) -> Div {
-    let length = Some(format_duration(track.duration_ms)).filter(|l| with_length && !l.is_empty());
-    let credited = !track.artist.trim().is_empty();
-    div()
-        .flex()
-        .min_w_0()
-        .when(credited, |line| line.child(artist_names(id, track, cx)))
-        .when_some(length, |line, length| {
-            let length = if credited { format!(" · {length}") } else { length };
-            line.child(div().flex_none().child(length))
-        })
+/// What the line under a song's title says.
+#[derive(Debug, PartialEq, Eq)]
+enum Fact {
+    Artist,
+    /// What the player will do with the song.
+    Status(&'static str),
+    Length(String),
 }
 
-/// The line under a song's title: what the player will do with the song, then who made it.
-fn song_meta(mark: Option<&'static str>, detail: Div, strong: Rgba, quiet: Rgba) -> Div {
+/// The facts known about a song, in the order they are read.
+fn song_facts(track: &Track, status: Option<&'static str>, with_length: bool) -> Vec<Fact> {
+    let artist = (!track.artist.trim().is_empty()).then_some(Fact::Artist);
+    let length = Some(format_duration(track.duration_ms)).filter(|l| with_length && !l.is_empty());
+    let facts = [artist, status.map(Fact::Status), length.map(Fact::Length)];
+    facts.into_iter().flatten().collect()
+}
+
+/// The line under a song's title. Every artist is a door to their page. A narrow line cuts the
+/// status, and the artist only where the line itself ends.
+fn song_meta(
+    id: impl Into<ElementId>,
+    track: &Track,
+    status: Option<&'static str>,
+    with_length: bool,
+    strong: Rgba,
+    quiet: Rgba,
+    cx: &Context<UltraFastApp>,
+) -> Div {
+    let id = id.into();
+    let facts = song_facts(track, status, with_length).into_iter();
     div()
         .flex()
-        .items_center()
-        .gap_1p5()
         .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
         .text_size(px(12.0))
         .line_height(px(16.0))
-        .when_some(mark, |line, mark| {
-            line.child(
-                div()
-                    .flex_none()
+        .text_color(quiet)
+        .children(facts.enumerate().flat_map(|(index, fact)| {
+            let separator = (index > 0).then(|| div().flex_none().child(" · "));
+            let fact = match fact {
+                Fact::Artist => {
+                    div()
+                        .flex_none()
+                        .max_w_full()
+                        .child(artist_names(id.clone(), track, cx))
+                }
+                Fact::Status(status) => div()
+                    .min_w_0()
+                    .truncate()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(strong)
-                    .child(mark),
-            )
-        })
-        .child(
-            detail
-                .flex_1()
-                .overflow_hidden()
-                .text_color(quiet),
-        )
+                    .child(status),
+                Fact::Length(length) => div().flex_none().child(length),
+            };
+            separator.into_iter().chain([fact])
+        }))
+}
+
+/// What the large card at the top of Home is about.
+#[derive(Debug, PartialEq)]
+enum HeroCard<'a> {
+    Song(&'a Track),
+    /// The listener hid every song that was here, so the card says how to get them back.
+    SongsHidden,
+    /// There is nothing to say, so there is no card and the shelves move up.
+    Absent,
+}
+
+impl<'a> HeroCard<'a> {
+    fn of(store: &'a AppStore) -> Self {
+        let feed = store.home.as_ref();
+        let shelves = store
+            .home_personal
+            .iter()
+            .chain(feed.iter().flat_map(|home| &home.sections));
+        let mut lists = feed
+            .iter()
+            .map(|home| &home.quick_picks)
+            .chain(shelves.map(|shelf| &shelf.items));
+        let mut visible = lists
+            .clone()
+            .flat_map(|songs| store.home_visibility.tracks(songs));
+        let loaded = store.playback.current_track.as_ref();
+        match loaded.or_else(|| visible.next()) {
+            Some(track) => Self::Song(track),
+            None if lists.any(|songs| !songs.is_empty()) => Self::SongsHidden,
+            None => Self::Absent,
+        }
+    }
 }
 
 fn render_quick_pick_row(
@@ -547,7 +605,15 @@ fn render_quick_pick_row(
 
     let art = sized_cover_url(&track.thumbnail_url, 40.0, scale);
     let title = track.title.clone();
-    let detail = song_credit(("home-qp-artist", idx), &track, true, cx);
+    let meta = song_meta(
+        ("home-qp-artist", idx),
+        &track,
+        state.standing.mark(locale),
+        true,
+        fg_sec,
+        fg_muted,
+        cx,
+    );
     let track = Rc::new(track);
 
     let actions = song_actions("home-qp", idx, &track, style, cx);
@@ -669,12 +735,7 @@ fn render_quick_pick_row(
                         .truncate()
                         .child(title),
                 )
-                .child(song_meta(
-                    state.standing.mark(locale),
-                    detail,
-                    fg_sec,
-                    fg_muted,
-                )),
+                .child(meta),
         )
         .when_some(state.pill, |row, pill| {
             let meter = render_active_waveform_pill(
@@ -728,10 +789,13 @@ fn render_track_card(
     let art = sized_cover_url(&track.thumbnail_url, width - 2.0 * CARD_PADDING, scale);
     let liked = track.is_liked;
     let title = track.title.clone();
-    let credit = song_credit(
+    let meta = song_meta(
         ElementId::Name(format!("hc-artist-{key}").into()),
         &track,
+        state.standing.mark(locale),
         false,
+        fg_sec,
+        fg_muted,
         cx,
     );
     let dur = format_duration(track.duration_ms);
@@ -894,12 +958,7 @@ fn render_track_card(
                         .truncate()
                         .child(title),
                 )
-                .child(song_meta(
-                    state.standing.mark(locale),
-                    credit,
-                    fg_sec,
-                    fg_muted,
-                )),
+                .child(meta),
         )
         .child(
             div()
@@ -1235,13 +1294,8 @@ pub fn render(
     let picks = visibility.tracks(&data.quick_picks);
     let pick_count = visibility.count(&data.quick_picks);
     let page = HomeLayout::new(app.content_width(window), pick_count);
-    let shelves = app.store.home_personal.iter().chain(&data.sections);
-    let is_empty = pick_count == 0
-        && data.featured_playlists.is_empty()
-        && shelves
-            .clone()
-            .all(|s| visibility.tracks(&s.items).next().is_none());
-    let nothing_to_show = is_empty && current_track.is_none();
+    let about = HeroCard::of(&app.store);
+    let nothing_to_show = data.featured_playlists.is_empty() && !matches!(about, HeroCard::Song(_));
 
     let header = div()
         .flex()
@@ -1427,10 +1481,6 @@ pub fn render(
     }
 
     if nothing_to_show {
-        let hid_what_was_here = shelves
-            .map(|section| &section.items)
-            .chain([&data.quick_picks])
-            .any(|songs| visibility.count(songs) != songs.len());
         // A failed request and a Home with nothing to recommend are told apart, so the listener
         // is not sent to look for hidden songs when the connection is the problem.
         let (glyph, headline, hint) = if failed {
@@ -1516,7 +1566,7 @@ pub fn render(
                                     app.store.t("Retry", "再試行")
                                 }),
                         )
-                        .when(!failed || hid_what_was_here, |actions| {
+                        .when(!failed || about == HeroCard::SongsHidden, |actions| {
                             actions.child(hidden_songs_button(
                                 "home-empty-hidden",
                                 hidden_label,
@@ -1529,14 +1579,10 @@ pub fn render(
                 ),
         );
     } else {
-        let hero_track = current_track
-            .cloned()
-            .or_else(|| picks.clone().next().cloned())
-            .or_else(|| {
-                shelves
-                    .clone()
-                    .find_map(|s| visibility.tracks(&s.items).next().cloned())
-            });
+        let hero_track = match about {
+            HeroCard::Song(track) => Some(track.clone()),
+            HeroCard::SongsHidden | HeroCard::Absent => None,
+        };
         let hero_menu = hero_track.clone();
         let portrait = page.portrait;
         let stack_picks = page.stack_picks;
@@ -2085,14 +2131,16 @@ pub fn render(
                     .children(pick_columns),
             );
 
-        content = content.child(
-            div()
-                .flex()
-                .when(stack_picks, |el| el.flex_col())
-                .gap(px(layout::GAP))
-                .child(hero)
-                .when(pick_count > 0, |row| row.child(qp_panel)),
-        );
+        if about != HeroCard::Absent {
+            content = content.child(
+                div()
+                    .flex()
+                    .when(stack_picks, |el| el.flex_col())
+                    .gap(px(layout::GAP))
+                    .child(hero)
+                    .when(pick_count > 0, |row| row.child(qp_panel)),
+            );
+        }
         // Below the music, so nothing the listener is about to press moves when it appears.
         content = content.children(first_run::card(&app.store, &palette, glass, radius_lg, cx));
 
@@ -2384,6 +2432,88 @@ mod tests {
         );
         assert_eq!(quick_pick_ids(&store), Some(vec!["b"]));
         assert_eq!(store.toasts.len(), 2);
+    }
+
+    #[test]
+    fn a_page_without_songs_speaks_of_hidden_ones_only_when_some_are_hidden() {
+        let (_runtime, mut store) = recommendations::test_store();
+        assert_eq!(HeroCard::of(&store), HeroCard::Absent);
+        let only_playlists = MusicHomeData {
+            featured_playlists: vec![MusicShelfPlaylist {
+                id: "RDCLAK".into(),
+                title: "J-Pop".into(),
+                subtitle: None,
+                thumbnail_url: String::new(),
+            }],
+            ..Default::default()
+        };
+        store.home = Some(only_playlists);
+        assert_eq!(HeroCard::of(&store), HeroCard::Absent);
+
+        store.home = Some(picks(&["a", "b"]));
+        assert_eq!(HeroCard::of(&store), HeroCard::Song(&song("a")));
+        store.apply_ws_event(visibility("a", true));
+        assert_eq!(HeroCard::of(&store), HeroCard::Song(&song("b")));
+        store.apply_ws_event(visibility("b", true));
+        assert_eq!(HeroCard::of(&store), HeroCard::SongsHidden);
+
+        store.playback.current_track = Some(song("a"));
+        assert_eq!(HeroCard::of(&store), HeroCard::Song(&song("a")));
+    }
+
+    #[test]
+    fn a_playlist_that_loads_slowly_does_not_replace_a_song_picked_after_it() {
+        let (runtime, store) = recommendations::test_store();
+        let backend = store.server_state.backend.clone();
+        runtime.block_on(async {
+            let click = backend.begin_pick();
+            let later = PlayRequest {
+                track: Some(song("later")),
+                axis: Some(AppAxis::Music),
+                ..Default::default()
+            };
+            backend.play(later).await.unwrap();
+            let queue = start_playlist(&*backend, "pl".into(), click).await.unwrap();
+            assert!(queue.unwrap().items.iter().map(|t| &t.id).eq(["later"]));
+
+            let click = backend.begin_pick();
+            let queue = start_playlist(&*backend, "pl".into(), click).await.unwrap();
+            assert!(queue.unwrap().items.iter().all(|t| t.id != "later"));
+        });
+    }
+
+    #[test]
+    fn the_artist_comes_first_and_the_players_status_after_it() {
+        let casiopea = Track {
+            artist: "CASIOPEA".into(),
+            duration_ms: 258_000,
+            ..Default::default()
+        };
+        let resumed = Some("前回の続き");
+        let length = || Fact::Length("4:18".into());
+        for (status, with_length, facts) in [
+            (
+                resumed,
+                false,
+                vec![Fact::Artist, Fact::Status("前回の続き")],
+            ),
+            (
+                resumed,
+                true,
+                vec![Fact::Artist, Fact::Status("前回の続き"), length()],
+            ),
+            (None, true, vec![Fact::Artist, length()]),
+        ] {
+            assert_eq!(song_facts(&casiopea, status, with_length), facts);
+        }
+        let unknown = Track {
+            artist: " ".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            song_facts(&unknown, resumed, true),
+            [Fact::Status("前回の続き")]
+        );
     }
 
     #[test]
