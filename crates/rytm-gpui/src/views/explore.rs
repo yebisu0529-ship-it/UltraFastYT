@@ -6,7 +6,7 @@ use gpui::{
     px, rgb,
 };
 use rytm_core::{AppAxis, MusicChartsData, PopularMix, Track};
-use rytm_server::{EnqueueRequest, PlayRequest};
+use rytm_server::{BackendResult, EnqueueRequest, PlayRequest, RytmBackend};
 
 use crate::{
     app::UltraFastApp,
@@ -131,33 +131,30 @@ fn play_track(app: &UltraFastApp, track: Track, cx: &mut Context<UltraFastApp>) 
     );
 }
 
-fn play_mix(app: &UltraFastApp, mix: PopularMix, cx: &mut Context<UltraFastApp>) {
+pub(super) fn play_mix(app: &UltraFastApp, mix: PopularMix, cx: &mut Context<UltraFastApp>) {
+    let pick = app.store.server_state.backend.begin_pick();
     app.run_backend(
-        move |backend| async move {
-            let tracks = if !mix.tracks.is_empty() {
-                mix.tracks
-            } else {
-                backend.music_playlist(mix.id).await?.tracks
-            };
-            if tracks.is_empty() {
-                return Ok(None);
-            }
-            let q = backend
-                .enqueue(EnqueueRequest {
-                    tracks,
-                    play_now: Some(true),
-                    ..Default::default()
-                })
-                .await?;
-            Ok(Some(q))
-        },
-        |app, maybe_q, _| {
-            if let Some(q) = maybe_q {
-                app.store.playback.queue = q;
-            }
-        },
+        move |backend| async move { start_mix(&*backend, pick, mix).await },
+        |_, _, _| {},
         cx,
     );
+}
+
+async fn start_mix(backend: &dyn RytmBackend, pick: u64, mix: PopularMix) -> BackendResult<()> {
+    let tracks = if mix.tracks.is_empty() {
+        backend.music_playlist(mix.id).await?.tracks
+    } else {
+        mix.tracks
+    };
+    backend
+        .enqueue(EnqueueRequest {
+            tracks,
+            play_now: Some(true),
+            pick: Some(pick),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
 }
 
 pub fn render(
@@ -868,6 +865,36 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::tests::test_store;
+
+    #[test]
+    fn a_mix_that_loads_slowly_never_replaces_what_was_picked_since() {
+        let (runtime, store) = test_store();
+        let backend = &*store.server_state.backend;
+        let mix = || PopularMix {
+            id: "mix".into(),
+            ..Default::default()
+        };
+        runtime.block_on(async {
+            let click = backend.begin_pick();
+            let track = Some(Track {
+                id: "mine".into(),
+                ..Default::default()
+            });
+            let request = PlayRequest {
+                track,
+                ..Default::default()
+            };
+            backend.play(request).await.unwrap();
+            start_mix(backend, click, mix()).await.unwrap();
+            let queue = backend.get_queue().await.unwrap().items;
+            assert_eq!((queue.len(), queue[0].id.as_str()), (1, "mine"));
+
+            let click = backend.begin_pick();
+            start_mix(backend, click, mix()).await.unwrap();
+            assert!(backend.get_queue().await.unwrap().items.len() > 1);
+        });
+    }
 
     #[test]
     fn rejects_stale_explore_generation_or_mismatched_filter() {

@@ -27,6 +27,7 @@ use crate::{
 };
 
 use super::{
+    explore::play_mix,
     home::{SongStyle, activate, over_the_text, song_actions},
     recommendations,
 };
@@ -185,35 +186,6 @@ fn finish_discover(
         }
     }
     false
-}
-
-fn play_mix(app: &UltraFastApp, mix: PopularMix, cx: &mut Context<UltraFastApp>) {
-    app.run_backend(
-        move |backend| async move {
-            let tracks = if !mix.tracks.is_empty() {
-                mix.tracks
-            } else {
-                backend.music_playlist(mix.id).await?.tracks
-            };
-            if tracks.is_empty() {
-                return Ok(None);
-            }
-            let q = backend
-                .enqueue(EnqueueRequest {
-                    tracks,
-                    play_now: Some(true),
-                    ..Default::default()
-                })
-                .await?;
-            Ok(Some(q))
-        },
-        |app, maybe_q, _| {
-            if let Some(q) = maybe_q {
-                app.store.playback.queue = q;
-            }
-        },
-        cx,
-    );
 }
 
 fn chip(text: impl Into<SharedString>, color: Rgba, fill: Rgba) -> Div {

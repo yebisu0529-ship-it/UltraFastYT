@@ -137,6 +137,7 @@ struct Inner {
     config: AppConfig,
     account: AccountStatus,
     player: rytm_core::state::PlayerEngineState,
+    picks: u64,
     snapshot: PlaybackSnapshot,
     liked: Vec<Track>,
     hidden_recommendations: Vec<HiddenRecommendation>,
@@ -225,6 +226,7 @@ impl MockBackend {
                     player.set_autoplay_radio(true);
                     player
                 },
+                picks: 0,
                 snapshot: PlaybackSnapshot::default(),
                 liked: Vec::new(),
                 hidden_recommendations: Vec::new(),
@@ -2091,6 +2093,9 @@ impl RytmBackend for MockBackend {
     fn play(&self, request: PlayRequest) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
             let snapshot = self.with_inner(|inner| {
+                if request.append_queue != Some(true) {
+                    inner.picks += 1;
+                }
                 apply_play(inner, request);
                 inner.snapshot.clone()
             });
@@ -2278,10 +2283,19 @@ impl RytmBackend for MockBackend {
         Box::pin(async move { Ok(self.with_inner(|inner| inner.snapshot.queue.clone())) })
     }
 
+    fn begin_pick(&self) -> u64 {
+        self.with_inner(|inner| {
+            inner.picks += 1;
+            inner.picks
+        })
+    }
+
     fn enqueue(&self, request: EnqueueRequest) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async move {
             let snapshot = self.with_inner(|inner| {
-                apply_enqueue(inner, request);
+                if request.pick.is_none_or(|pick| pick == inner.picks) {
+                    apply_enqueue(inner, request);
+                }
                 inner.snapshot.clone()
             });
             self.emit_state(&snapshot);
