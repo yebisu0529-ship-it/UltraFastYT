@@ -122,6 +122,17 @@ impl MusicClient {
         }
     }
 
+    /// This client with the account that is signed in now. Later sign-ins and sign-outs do not
+    /// reach it.
+    pub fn for_this_account(&self) -> Self {
+        let auth = crate::auth::shared_auth();
+        *auth.write() = self.auth_snapshot();
+        Self {
+            auth,
+            ..self.clone()
+        }
+    }
+
     /// Record whether the loaded account holds Music / YouTube Premium
     /// ([`MusicClient::account_menu`] refreshes this automatically).
     pub fn set_premium(&self, v: bool) {
@@ -3770,6 +3781,45 @@ mod tests {
                 "VLPLcommunity123".to_string()
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_for_one_account_never_goes_out_for_another() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = MusicClient::new("en-US").with_api_base(base);
+        let sign_in = |name: &str| {
+            let cookie = crate::auth::AuthCookie {
+                name: "SAPISID".into(),
+                value: name.into(),
+                domain: "youtube.com".into(),
+                path: "/".into(),
+                secure: true,
+                expires: None,
+            };
+            client.set_auth(Some(YouTubeAuthSession {
+                cookies: vec![cookie],
+                auth_user: 0,
+            }));
+        };
+        sign_in("first-account");
+        let first = client.for_this_account();
+        sign_in("second-account");
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 16 * 1024];
+            let length = socket.read(&mut request).await.unwrap();
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            socket.write_all(answer).await.unwrap();
+            String::from_utf8_lossy(&request[..length]).into_owned()
+        });
+        first.set_like_status("song", true).await.unwrap();
+        let request = server.await.unwrap();
+        assert!(request.contains("first-account"), "{request}");
+        assert!(!request.contains("second-account"), "{request}");
     }
 
     #[tokio::test]

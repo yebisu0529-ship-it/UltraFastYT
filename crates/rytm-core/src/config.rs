@@ -285,8 +285,7 @@ fn read_statements(text: &str, known: &Table, lost: &mut Vec<String>) -> Table {
                     let table = section
                         .iter()
                         .try_fold(known, |table, key| table.get(key)?.as_table());
-                    let word = name.split_whitespace().next().unwrap_or_default();
-                    let word = word.trim_end_matches(|c: char| !is_key_char(c));
+                    let word = name.split(|c| !is_key_char(c)).next().unwrap_or_default();
                     let lost_name = if starts_with_key(&statement) {
                         name
                     } else if table.is_some_and(|table| table.contains_key(word))
@@ -953,6 +952,12 @@ bass_boost = 0.0
             (
                 "a colon instead of the equals sign",
                 with("autoplay_radio = false", "autoplay_radio: false"),
+                &["autoplay_radio"],
+                |c| c.autoplay_radio = true,
+            ),
+            (
+                "a colon and no space",
+                with("autoplay_radio = false", "autoplay_radio:false"),
                 &["autoplay_radio"],
                 |c| c.autoplay_radio = true,
             ),

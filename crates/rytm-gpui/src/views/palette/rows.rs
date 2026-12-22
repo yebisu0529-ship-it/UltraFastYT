@@ -531,12 +531,12 @@ fn music(store: &AppStore, query: &str) -> Vec<ResultRow> {
 /// Playlists on this device whose name begins with the query. The listener knows them by name,
 /// so on the music side they come before everything that has to be searched for.
 fn own_playlists<'a>(store: &'a AppStore, query: &'a str) -> impl Iterator<Item = &'a Playlist> {
+    let first = store.axis == AppAxis::Music && !query.is_empty();
     store
         .playlists
         .iter()
-        .filter(move |playlist| playlist.name.to_lowercase().starts_with(query.trim()))
+        .filter(move |playlist| first && playlist.name.to_lowercase().starts_with(query))
         .take(OWN_PLAYLISTS)
-        .filter(|_| store.axis == AppAxis::Music)
 }
 
 fn playlists(store: &AppStore, query: &str) -> Vec<ResultRow> {

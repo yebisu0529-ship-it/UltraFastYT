@@ -787,6 +787,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn play_in_the_last_instant_of_a_paused_song_leads_to_the_next_one() {
+        let bench = open_bench();
+        let backend = &bench.backend;
+        backend
+            .enqueue(files(&bench, &["one", "two"], 2))
+            .await
+            .unwrap();
+        bench.until("the song plays", plays).await;
+        backend.pause().await.unwrap();
+        backend.seek(1_999).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        backend.ticker_step(1).await;
+        assert_eq!(backend.current_snapshot().status, PlaybackStatus::Paused);
+
+        backend.resume().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        for tick in 2..=6 {
+            backend.ticker_step(tick).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(on_screen(backend), "two");
+    }
+
+    #[tokio::test]
+    async fn a_seek_counts_when_the_same_song_has_just_started_over() {
+        let bench = open_bench();
+        let backend = &bench.backend;
+        let mut songs = files(&bench, &["one", "two"], 1);
+        songs.repeat = Some(rytm_core::RepeatMode::One);
+        let one = songs.tracks[0].clone();
+        backend.enqueue(songs).await.unwrap();
+        change_without_a_gap(backend, &one).await;
+        let shown = backend.seek(600).await.unwrap();
+        assert_eq!(on_screen(backend), "one");
+        assert_eq!(shown.position_ms, 600);
+    }
+
+    #[tokio::test]
     async fn repeat_switched_on_while_similar_songs_load_starts_the_music_again() {
         let bench = open_bench();
         let backend = &bench.backend;

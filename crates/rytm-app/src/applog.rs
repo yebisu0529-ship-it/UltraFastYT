@@ -232,56 +232,78 @@ impl MakeWriter<'_> for ToLogFile {
     }
 }
 
-/// Removes everything that identifies or authorizes: the session's own secrets, credentials
-/// by name, the listener's folder name, and what a web address says beyond where it leads.
-/// Stream addresses carry the listener's IP after the `?`, others a token.
-fn scrub(text: &str) -> Cow<'_, str> {
-    let mut text = Cow::Borrowed(text);
+/// What of an event may be written down. The secrets of this session and the listener's folder
+/// name are hidden wherever they are. Other secrets stand in texts of every kind, and nobody can
+/// tell where one ends: of a web address only its plain beginning is kept, and nothing is
+/// written after a login or a credential.
+fn scrub(event: &str) -> Cow<'_, str> {
+    let mut text = Cow::Borrowed(event);
     for secret in SESSION_SECRETS.lock().iter() {
         if text.contains(secret.as_str()) {
             text = text.replace(secret.as_str(), REDACTED).into();
         }
     }
-    // Credentials first: one that holds an address has to go as a whole.
-    for clean in [strip_credentials, shorten_addresses] {
-        if let Some(cleaned) = clean(&text) {
-            text = cleaned.into();
-        }
+    if let Some(cleaned) = hide_profile_names(&text, PROFILE_NAME.as_deref()) {
+        text = cleaned.into();
     }
-    match hide_profile_names(&text, PROFILE_NAME.as_deref()) {
-        Some(cleaned) => cleaned.into(),
-        None => text,
+    if let Some(cleaned) = shorten_addresses(&text) {
+        text = cleaned.into();
     }
+    if let Some(at) = find_credential(&text) {
+        text = format!("{}{REDACTED}", &text[..at]).into();
+    }
+    if event.ends_with('\n') && !text.ends_with('\n') {
+        text.to_mut().push('\n');
+    }
+    text
 }
 
-/// Leaves of every web address the host and the path: no login before it, no query after it.
-/// `None` when there was nothing to remove.
+/// Leaves of every web address its [`plain_beginning`]. Stream addresses carry the listener's IP
+/// after it, others a token. The text ends at an address with a login. `None` when there was
+/// nothing to remove.
 fn shorten_addresses(text: &str) -> Option<String> {
     let mut out = String::new();
     let mut rest = text;
     while let Some(at) = rest.find("://") {
         let (before, address) = rest.split_at(at + "://".len());
-        // A bracket ends the address only where the sentence around it goes on.
-        let closes = |rest: &str| {
-            let rest = rest.trim_start_matches([')', ',', '.', ';', ':', '"', '\'']);
-            rest.is_empty() || rest.starts_with(char::is_whitespace)
-        };
-        let ends = |&(at, c): &(usize, char)| {
-            c.is_whitespace()
-                || matches!(c, '"' | '\'' | '`' | '<' | '>')
-                || c == ')' && closes(&address[at + 1..])
-        };
-        let end = address.char_indices().find(ends);
-        let end = end.map_or(address.len(), |(at, _)| at);
-        let path_end = address[..end].find(['?', '#']).unwrap_or(end);
-        let authority = address[..path_end].split('/').next().unwrap_or_default();
-        let host = authority.rfind('@').map_or(0, |at| at + 1);
         out.push_str(before);
-        out.push_str(&address[host..path_end]);
+        let end = address.find(char::is_whitespace).unwrap_or(address.len());
+        let Some(plain) = plain_beginning(&address[..end]) else {
+            out.push_str(REDACTED);
+            return Some(out);
+        };
+        out.push_str(plain);
         rest = &address[end..];
     }
     out.push_str(rest);
     (out.len() < text.len()).then_some(out)
+}
+
+/// The host, the port and up to three steps of the path, as long as they are plain. `None` for
+/// an address that may hold a login.
+fn plain_beginning(address: &str) -> Option<&str> {
+    let is_login = |(at, _): (usize, &str)| !address[..at].ends_with("youtube.com/");
+    if address.match_indices('@').any(is_login) {
+        return None;
+    }
+    let is_host = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
+    let after_host = match address.strip_prefix('[') {
+        Some(ipv6) => ipv6.split_once(']')?.1,
+        None => address.trim_start_matches(is_host),
+    };
+    let after_port = after_host.strip_prefix(':').map_or(after_host, |port| {
+        port.trim_start_matches(|c: char| c.is_ascii_digit())
+    });
+    if after_port.starts_with(|c: char| c.is_alphanumeric() || "%_~!$&*+=".contains(c)) {
+        return None;
+    }
+    let mut steps = 0;
+    let ends = |c: char| {
+        steps += usize::from(c == '/');
+        steps > 3 || !(c.is_ascii_alphanumeric() || "/._~@-".contains(c))
+    };
+    let path_len = after_port.find(ends).unwrap_or(after_port.len());
+    Some(&address[..address.len() - after_port.len() + path_len])
 }
 
 /// Writes `C:\Users\~\Music` for `C:\Users\Taro Yamada\Music`: Windows names the folder after
@@ -330,46 +352,25 @@ fn hide_profile_names(text: &str, own: Option<&str>) -> Option<String> {
     Some(out)
 }
 
-/// Removes `name=value`, `name: value` and `"name":"value"` for every name of a credential.
-/// `None` when there was nothing to remove.
-fn strip_credentials(text: &str) -> Option<String> {
+/// Where the first credential begins: its name before a `=` or `:`, or the word that announces
+/// one, as in "Bearer abc".
+fn find_credential(text: &str) -> Option<usize> {
     let is_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
-    let mut out = String::new();
-    let mut rest = text;
-    let mut removed = false;
-    while let Some(start) = rest.find(is_name) {
-        let word_end = rest[start..]
+    let mut end = 0;
+    while let Some(skipped) = text[end..].find(is_name) {
+        let start = end + skipped;
+        end = text[start..]
             .find(|c| !is_name(c))
-            .map_or(rest.len(), |len| start + len);
-        let name = rest[start..word_end].to_ascii_lowercase();
-        let after = &rest[word_end..];
-        let value = after
-            .trim_start_matches(['\\', '"', '\''])
-            .trim_start()
-            .strip_prefix(['=', ':'])
-            .map(str::trim_start);
-        // "Bearer abc" and "SAPISIDHASH 123_abc" have no separator.
-        let scheme = matches!(name.as_str(), "bearer" | "sapisidhash");
-        let value = if scheme {
-            Some(after.trim_start())
-        } else {
-            value
-        };
-        match value.filter(|_| scheme || names_a_credential(&name)) {
-            Some(value) => {
-                out.push_str(&rest[..start]);
-                out.push_str(REDACTED);
-                rest = &value[credential_len(&name, value)..];
-                removed = true;
-            }
-            None => {
-                out.push_str(&rest[..word_end]);
-                rest = after;
-            }
+            .map_or(text.len(), |len| start + len);
+        let name = text[start..end].to_ascii_lowercase();
+        let after = text[end..].trim_start_matches(['\\', '"', '\'', ' ']);
+        if matches!(name.as_str(), "bearer" | "sapisidhash")
+            || after.starts_with(['=', ':']) && names_a_credential(&name)
+        {
+            return Some(start);
         }
     }
-    out.push_str(rest);
-    removed.then_some(out)
+    None
 }
 
 fn names_a_credential(name: &str) -> bool {
@@ -380,6 +381,9 @@ fn names_a_credential(name: &str) -> bool {
         "authorization",
         "secret",
         "password",
+        "signature",
+        "login_info",
+        "visitor_info",
         "api_key",
         "apikey",
         "api-key",
@@ -390,34 +394,6 @@ fn names_a_credential(name: &str) -> bool {
     .any(|part| name.contains(part))
         || matches!(name, "sid" | "hsid" | "ssid" | "apisid" | "lsid")
         || name.starts_with("__secure-")
-}
-
-fn credential_len(name: &str, value: &str) -> usize {
-    // A cookie or authorization header is one value to the end of the line.
-    if name.contains("cookie") || name.contains("authorization") {
-        return value.find('\n').unwrap_or(value.len());
-    }
-    // Inside a quoted text every quote gets a backslash, inside that one three, and so on. A
-    // quote with as many as the first one ends the value, others belong to it.
-    let depth = value.len() - value.trim_start_matches('\\').len();
-    let Some(quote) = value[depth..].chars().next().filter(|c| matches!(c, '"' | '\'')) else {
-        let ends = |c: char| {
-            c.is_whitespace() || matches!(c, ';' | ',' | '&' | '"' | '\'' | ')' | '}' | '\\')
-        };
-        return value.find(ends).unwrap_or(value.len());
-    };
-    let mut backslashes = 0;
-    let mut chars = value.char_indices().skip(depth + 1).peekable();
-    while let Some((at, c)) = chars.next() {
-        if c == quote && backslashes % (2 * (depth + 1)) == depth {
-            // Two in a row stand for one inside the text.
-            if chars.next_if(|&(_, next)| next == quote).is_none() {
-                return at + 1;
-            }
-        }
-        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
-    }
-    value.len()
 }
 
 #[cfg(test)]
@@ -465,6 +441,12 @@ mod tests {
             "INFO data folder c:\\users\\taro",
             "WARN config=\"C:\\\\Users\\\\Taro Yamada\" is a folder",
             "WARN login failed password=\"ab\\\"LEAKED_END\" user=x",
+            "WARN open https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/17/ip/203.0.113.7/sig/AOq0QJ8w failed",
+            "WARN no answer from https://alice:pa'ss@tube.example/x",
+            "WARN no answer (https://alice:abc&token=private@tube.example/x)",
+            "WARN no answer from https://alice:two words@tube.example/x",
+            "WARN access_token=https://tube.example/x?foo=1&sig=FAKE_SIGNATURE",
+            "DEBUG answer set-cookie LOGIN_INFO=AFmmF2sw; PREF=x",
         ] {
             log.append(&format!("{line}\n"));
         }
@@ -488,6 +470,10 @@ mod tests {
             "DEMO_FAKE",
             "two words",
             "LEAKED_END",
+            "FAKE_SIGNATURE",
+            "AFmmF2sw",
+            "alice",
+            "private",
             "Yamada",
             "Taro",
             "taro",
@@ -497,19 +483,15 @@ mod tests {
         // What helps to find a fault stays.
         for useful in [
             "seek failed url=https://rr3---sn-abc.googlevideo.com/videoplayback\n",
-            "(https://rr3---sn-abc.googlevideo.com/videoplayback)",
+            "for url (https://rr3---sn-abc.googlevideo.com/videoplayback\n",
             "ws://127.0.0.1:4123/ws\n",
-            "/api/player/state [redacted] status=200",
-            "\"expires_in\":3599",
-            "and retried",
-            "client=VISIONOS",
-            "invidious_url = \"https://tube.example/api\" # home",
+            "GET /api/player/state [redacted]\n",
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist failed\n",
             "could not open C:\\Users\\~\\AppData\\Roaming\\library.db: denied",
             "path=\"C:\\\\Users\\\\~\\\\Music\\\\a.flac\" failed",
             "/home/~/.config/rytm",
             "data folder c:\\users\\~\n",
             "config=\"C:\\\\Users\\\\~\" is a folder",
-            "[redacted] user=x",
         ] {
             assert!(text.contains(useful), "{useful} is missing:\n{text}");
         }
@@ -517,32 +499,81 @@ mod tests {
     }
 
     #[test]
-    fn a_secret_inside_a_quoted_text_goes_with_its_quotes() {
-        for (line, clean) in [
+    fn an_address_says_where_it_leads_and_nothing_else() {
+        for (line, kept) in [
             (
-                r#"body="{\"access_token\":\"ya29\",\"expires_in\":3599}" x"#,
-                r#"body="{\"[redacted],\"expires_in\":3599}" x"#,
+                "for url (https://tube.example/a?sig=b): timed out",
+                "for url (https://tube.example/a timed out",
             ),
-            (r#"password="ends with \\" next"#, "[redacted] next"),
-            (r#"password=\"a \\\"b\\\" c\" next"#, "[redacted] next"),
-            (r#"password="never closed"#, "[redacted]"),
-            (r#"body={'access_token': 'ya29'} x"#, "body={'[redacted]} x"),
-            (r#"password='don''t tell' x"#, "[redacted] x"),
-            (r#"password="https://a.example/b?c=d\"e" x"#, "[redacted] x"),
+            (
+                "open https://www.youtube.com/@someone/videos?view=0 now",
+                "open https://www.youtube.com/@someone/videos now",
+            ),
+            (
+                "from http://nas:3000: refused, from http://[::1]:80/a too",
+                "from http://nas:3000 refused, from http://[::1]:80/a too",
+            ),
+            (
+                "from https://me:hunter2@tube.example/api: refused\n",
+                "from https://[redacted]\n",
+            ),
         ] {
-            assert_eq!(scrub(line), clean, "{line}");
+            assert_eq!(scrub(line), kept, "{line}");
         }
     }
 
     #[test]
-    fn a_bracket_inside_an_address_does_not_end_it() {
-        for (line, clean) in [
-            ("https://me:a)b@tube.example/api x", "https://tube.example/api x"),
-            ("https://tube.example/a?q=(b)&sig=c x", "https://tube.example/a x"),
-            ("for url (https://tube.example/a?sig=b): timed out", "for url (https://tube.example/a): timed out"),
-            ("(see https://tube.example/a?sig=b).", "(see https://tube.example/a)."),
+    fn no_part_of_a_secret_is_written_whatever_it_looks_like() {
+        const PLACES: [&str; 9] = [
+            "no answer from https://me:SECRET@tube.example/api x",
+            "no answer (https://SECRET@tube.example/api): refused",
+            "seek failed url=https://tube.example/a?sig=SECRET x",
+            "open https://tube.example/api/manifest/hls/sig/SECRET x",
+            "password=SECRET x",
+            r#"body {"access_token":"SECRET","expires_in":3599} x"#,
+            r#"body="{\"refresh_token\":\"SECRET\"}" x"#,
+            "Cookie: SID=SECRET; HSID=SECRET",
+            "refused: Bearer SECRET x",
+        ];
+        const SIGNS: &[u8] = br#""'`()[]{}<>@/:?#%&=;,.\!|~$*+-_"#;
+        // The same numbers in every run.
+        let mut state = 2026_u32;
+        let mut below = |limit: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as usize % limit
+        };
+        for _ in 0..3_000 {
+            let secret: String = (0..12)
+                .map(|_| match below(3) {
+                    0 => SIGNS[below(SIGNS.len())],
+                    1 => b'0' + below(10) as u8,
+                    _ => b'a' + below(26) as u8,
+                })
+                .map(char::from)
+                .collect();
+            for place in PLACES {
+                let kept = scrub(&place.replace("SECRET", &secret)).into_owned();
+                for part in secret.as_bytes().windows(4) {
+                    let part = std::str::from_utf8(part).unwrap();
+                    assert!(!kept.contains(part), "{secret} in {place}: {kept}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_after_a_credential() {
+        for (line, kept) in [
+            (
+                r#"body="{\"access_token\":\"ya29\",\"expires_in\":3599}" x"#,
+                r#"body="{\"[redacted]"#,
+            ),
+            (r#"password="ends with \\" next"#, "[redacted]"),
+            ("body={'access_token': 'ya29'} x", "body={'[redacted]"),
+            ("with Cookie: SID=a\nHost: b\n", "with [redacted]\n"),
+            ("refused: Bearer ya29 and more\n", "refused: [redacted]\n"),
         ] {
-            assert_eq!(scrub(line), clean, "{line}");
+            assert_eq!(scrub(line), kept, "{line}");
         }
     }
 
@@ -566,6 +597,7 @@ mod tests {
             "2026-12-22T05:00:00Z  WARN song did not resolve track_id=kBbnPzFcty8 failure=Offline",
             "曲を再生しました: 斜陽 / ヨルシカ (3:21)",
             "stream cache hit key=a:kBbnPzFcty8 ratio 3:2",
+            "the token has expired, asking for another one",
         ] {
             assert!(matches!(scrub(line), Cow::Borrowed(_)), "{line}");
         }

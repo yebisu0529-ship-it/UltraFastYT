@@ -2081,6 +2081,15 @@ mod tests {
 
         store.axis = AppAxis::YouTube;
         assert!(!sections(&store).contains(&Mine), "videos come first there");
+
+        store.axis = AppAxis::Music;
+        store.palette_query.clear();
+        let rows = rows_for_store(&store);
+        for id in ["other", "mine"] {
+            let own = Action::LocalPlaylist(id.into());
+            let listed = rows.iter().any(|row| row.action == own);
+            assert!(listed, "{id} is missing before anything is typed");
+        }
     }
 
     #[test]

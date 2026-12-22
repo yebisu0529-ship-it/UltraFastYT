@@ -1804,6 +1804,10 @@ impl AppStore {
                 ..Default::default()
             };
         }
+        if track_changed || video_changed {
+            // Letting go would move the new song to a place that was meant in the old one.
+            self.scrub_dragging = false;
+        }
         if media_changed {
             self.cinema_caption_generation = self.cinema_caption_generation.wrapping_add(1);
             self.last_watch_video_id = None;
@@ -3439,6 +3443,24 @@ pub(crate) mod tests {
         store.manual_lyrics_mode_override = Some(("other".into(), false, Calm));
         store.set_active_lyrics_display_mode(ChordChart);
         assert_eq!(store.effective_lyrics_display_mode(true, false), ChordChart);
+    }
+
+    #[test]
+    fn a_drag_of_the_position_ends_with_its_song() {
+        let (_rt, mut store) = test_store();
+        let playing = |id: &str| PlaybackSnapshot {
+            current_track: Some(rytm_core::Track {
+                id: id.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        store.set_playback(playing("one"));
+        store.scrub_dragging = true;
+        store.set_playback(playing("one"));
+        assert!(store.scrub_dragging);
+        store.set_playback(playing("two"));
+        assert!(!store.scrub_dragging, "the place was one in the song before");
     }
 
     #[test]

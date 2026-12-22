@@ -1845,8 +1845,11 @@ impl LiveBackend {
                         }
                     }
                 } else if metrics.status == PlaybackStatus::Stopped
-                    && ((prev_audio_status == PlaybackStatus::Playing
-                        && player.snapshot.status == PlaybackStatus::Playing)
+                    // After a pause the rest of a song can be shorter than a tick.
+                    && ((matches!(
+                        prev_audio_status,
+                        PlaybackStatus::Playing | PlaybackStatus::Paused
+                    ) && player.snapshot.status == PlaybackStatus::Playing)
                         || (is_synced_cinema
                             && metrics.raw_position_ms > 0
                             && matches!(
@@ -2711,20 +2714,21 @@ impl LiveBackend {
         if is_current.is_some() {
             self.emit_ws(WsEvent::State(self.current_snapshot()));
         }
-        if self.innertube().is_authenticated() {
-            let (bg, id, account) = (self.clone(), id.to_owned(), self.auth_epoch());
+        // A sign-in while the like waits for its turn must not give it to another account.
+        let account = self.innertube().music.for_this_account();
+        if account.is_authenticated() {
+            let (bg, id, epoch) = (self.clone(), id.to_owned(), self.auth_epoch());
             tokio::spawn(async move {
                 // One after the other, and each sends what holds by then: the answer to a first
                 // click must not arrive after the answer to a second one.
                 let _one_at_a_time = bg.inner.like_sync.lock().await;
-                if bg.auth_epoch() != account {
+                if bg.auth_epoch() != epoch {
                     return;
                 }
                 let Ok(liked) = bg.inner.db.is_liked(&id) else {
                     return;
                 };
-                let it = bg.innertube();
-                if let Err(error) = it.music.set_like_status(&id, liked).await {
+                if let Err(error) = account.set_like_status(&id, liked).await {
                     tracing::debug!(video_id = %id, liked, %error, "cloud like status sync failed");
                 }
             });
@@ -7767,11 +7771,9 @@ impl RytmBackend for LiveBackend {
                 let metrics = self.inner.audio.snapshot_metrics();
                 match metrics.status {
                     PlaybackStatus::Paused => {
+                        let mut player = self.inner.player.write();
                         self.inner.audio.resume();
-                        self.inner
-                            .player
-                            .write()
-                            .set_status(PlaybackStatus::Playing);
+                        player.set_status(PlaybackStatus::Playing);
                     }
                     PlaybackStatus::Playing | PlaybackStatus::Loading => {
                         self.inner
@@ -7898,9 +7900,14 @@ impl RytmBackend for LiveBackend {
     fn seek(&self, position_ms: u64) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
             let native = self.should_use_native_audio();
+            let song = || {
+                let player = self.inner.player.read();
+                player.snapshot.current_track.as_ref().map(|track| track.id.clone())
+            };
             let mut gapless = self.inner.gapless_state.lock();
             self.inner.audio.cancel_next();
-            if self.apply_gapless_promotions(&mut gapless) {
+            let shown = song();
+            if self.apply_gapless_promotions(&mut gapless) && song() != shown {
                 // The song that was on screen is over, and the next one plays from its start.
                 drop(gapless);
                 return Ok(self.publish_state());
