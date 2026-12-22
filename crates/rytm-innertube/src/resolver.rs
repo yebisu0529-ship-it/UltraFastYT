@@ -85,6 +85,8 @@ pub struct ResolverConfig {
     pub cache_ttl: Option<Duration>,
     /// Private directory for ephemeral Netscape cookie exports passed to `yt-dlp`.
     pub cookie_export_dir: Option<PathBuf>,
+    /// Ask nobody outside of this PC, see [`crate::http_client_builder`]. For tests.
+    pub loopback_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -354,7 +356,7 @@ impl StreamResolver {
     /// Build with a caller-provided live auth slot, so sign-in / sign-out
     /// takes effect immediately across clients sharing it.
     pub fn with_auth(config: ResolverConfig, auth: SharedAuth) -> Self {
-        let http = reqwest::Client::builder()
+        let http = crate::http_client_builder(config.loopback_only)
             .timeout(Duration::from_secs(20))
             .tcp_nodelay(true)
             .pool_max_idle_per_host(16)

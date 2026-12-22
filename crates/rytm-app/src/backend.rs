@@ -35,7 +35,9 @@ use rytm_core::{
     WaveformUpdate, WsEvent, YouTubeComment, YouTubeHomeData,
 };
 use rytm_db::{AudioCacheManager, KnownMusic, LibraryDb};
-use rytm_innertube::{InnerTubeClient, ResolvedStream, ResolverConfig, YouTubeAuthSession};
+use rytm_innertube::{
+    InnerTubeClient, ResolvedStream, ResolverConfig, YouTubeAuthSession, http_client_builder,
+};
 use rytm_server::backend::SignInResponse;
 use rytm_server::{
     AudioOutputState, BackendError, BackendResult, BoxedFut, EnqueueRequest, ExportFormat,
@@ -696,11 +698,11 @@ impl LiveBackend {
         let cache = AudioCacheManager::new(&data_dir, config.cache_max_mb, db.clone())
             .map_err(|e| format!("failed to initialize audio cache: {e}"))?;
 
-        let http = reqwest::Client::builder()
+        let http = http_client_builder(cfg!(test))
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
-        let ai_http = reqwest::Client::builder()
+        let ai_http = http_client_builder(cfg!(test))
             .timeout(Duration::from_secs(180))
             .build()
             .map_err(|e| format!("failed to build AI HTTP client: {e}"))?;
@@ -5508,6 +5510,7 @@ fn build_innertube(config: &AppConfig, data_dir: &Path) -> InnerTubeClient {
         invidious_url: config.invidious_url.clone(),
         cache_ttl: None,
         cookie_export_dir,
+        loopback_only: cfg!(test),
     };
     InnerTubeClient::with_config(locale, resolver_cfg)
 }
@@ -5694,7 +5697,8 @@ fn palette_client(host: &str, addresses: &[std::net::SocketAddr]) -> Option<reqw
 }
 
 async fn fetch_palette_image(url: reqwest::Url) -> Option<reqwest::Response> {
-    if !is_palette_image_url(&url) {
+    // Tests stay on this PC.
+    if cfg!(test) || !is_palette_image_url(&url) {
         return None;
     }
     let host = url.domain()?;

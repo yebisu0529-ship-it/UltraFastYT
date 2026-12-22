@@ -54,14 +54,16 @@ const HOME_FALLBACK_QUERIES: [(&str, &str); 3] = [
 impl YouTubeClient {
     /// Build a client; `locale` may be `en`, `en-US`, ...
     pub fn new(locale: &str) -> Self {
-        Self::with_auth(locale, crate::auth::shared_auth())
+        Self::with_auth(locale, crate::auth::shared_auth(), false)
     }
 
     /// Build a client wired to a caller-provided live auth slot, so
     /// sign-in / sign-out takes effect immediately across clients sharing it.
-    pub fn with_auth(locale: &str, auth: SharedAuth) -> Self {
+    ///
+    /// `loopback_only` is for tests, see [`crate::http_client_builder`].
+    pub fn with_auth(locale: &str, auth: SharedAuth, loopback_only: bool) -> Self {
         let (hl, gl) = split_locale(locale);
-        let http = reqwest::Client::builder()
+        let http = crate::http_client_builder(loopback_only)
             .timeout(Duration::from_secs(20))
             .user_agent(DESKTOP_UA)
             .build()

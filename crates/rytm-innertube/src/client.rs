@@ -45,9 +45,9 @@ impl InnerTubeClient {
     pub fn with_config(locale: &str, config: ResolverConfig) -> Self {
         let auth = shared_auth();
         Self {
-            music: MusicClient::with_auth(locale, auth.clone()),
+            music: MusicClient::with_auth(locale, auth.clone(), config.loopback_only),
             #[cfg(feature = "rustyoutube")]
-            youtube: YouTubeClient::with_auth(locale, auth.clone()),
+            youtube: YouTubeClient::with_auth(locale, auth.clone(), config.loopback_only),
             resolver: StreamResolver::with_auth(config, auth),
         }
     }
@@ -345,6 +345,7 @@ mod tests {
                 invidious_url: Some("https://inv.example".into()),
                 cache_ttl: Some(std::time::Duration::from_secs(60)),
                 cookie_export_dir: None,
+                loopback_only: true,
             },
         );
         assert!(client.resolver.config().yt_dlp_path.is_some());

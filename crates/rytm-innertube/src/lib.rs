@@ -39,5 +39,6 @@ pub use error::{InnerTubeError, Result};
 pub use music::{MusicClient, RemotePlaylist};
 pub use resolver::{ResolvedStream, ResolverConfig, StreamResolver};
 pub use url_parser::{ParsedUrl, parse_timestamp_ms, parse_url};
+pub use util::http_client_builder;
 #[cfg(feature = "rustyoutube")]
 pub use youtube::YouTubeClient;

@@ -279,6 +279,28 @@ fn innertube_host_cooldown() -> &'static rytm_core::request_policy::HostCooldown
     COOLDOWN.get_or_init(rytm_core::request_policy::HostCooldown::new)
 }
 
+/// Starts an HTTP client. With `loopback_only` it finds no host by its name, so it reaches the
+/// servers of a test on this PC and nothing else. YouTube counts how often a connection asks.
+pub fn http_client_builder(loopback_only: bool) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    if loopback_only {
+        builder
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(NoNames))
+    } else {
+        builder
+    }
+}
+
+struct NoNames;
+
+impl reqwest::dns::Resolve for NoNames {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let refused = format!("{} is outside of this PC", name.as_str());
+        Box::pin(async move { Err(refused.into()) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
