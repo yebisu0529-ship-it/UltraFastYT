@@ -277,7 +277,7 @@ fn radio_seeds(player: &PlayerEngineState) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use rytm_core::RepeatMode;
+    use rytm_core::{AppAxis, RepeatMode};
     use rytm_server::PlayRequest;
 
     use super::super::youtube::bench::{Bench, song};
@@ -607,19 +607,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_list_that_loads_does_not_play_after_stop() {
+    async fn a_list_that_loads_does_not_play_after_stop_or_a_change_to_the_video() {
         let bench = Bench::new(6);
-        play(&bench, song("x", "X", "Me", 6)).await;
-        let click = bench.backend.begin_pick();
-        bench.backend.stop_playback();
-        let late = EnqueueRequest {
-            tracks: songs("late", 3),
-            play_now: Some(true),
-            pick: Some(click),
-            ..Default::default()
+        let backend = &bench.backend;
+        let load_slowly = || {
+            let click = backend.begin_pick();
+            EnqueueRequest {
+                tracks: songs("late", 3),
+                play_now: Some(true),
+                pick: Some(click),
+                ..Default::default()
+            }
         };
-        bench.backend.enqueue(late).await.unwrap();
-        let snap = bench.backend.current_snapshot();
+        play(&bench, song("x", "X", "Me", 6)).await;
+        bench
+            .until("the song plays", |snap| {
+                snap.status == PlaybackStatus::Playing
+            })
+            .await;
+        let late = load_slowly();
+        backend
+            .handoff(AppAxis::YouTube, None, None)
+            .await
+            .unwrap();
+        backend.enqueue(late).await.unwrap();
+        assert_eq!(backend.current_snapshot().current_video.unwrap().id, "x");
+
+        play(&bench, song("x", "X", "Me", 6)).await;
+        let late = load_slowly();
+        backend.stop_playback();
+        backend.enqueue(late).await.unwrap();
+        let snap = backend.current_snapshot();
         assert_eq!(snap.status, PlaybackStatus::Stopped);
         assert_eq!(snap.current_track.unwrap().id, "x");
     }

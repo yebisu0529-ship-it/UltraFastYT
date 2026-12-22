@@ -8278,6 +8278,7 @@ impl RytmBackend for LiveBackend {
                 .ok_or_else(|| {
                     BackendError::bad_request("handoff requires an active track/video or media_id")
                 })?;
+            let pick = self.begin_pick();
 
             let audio_metrics = self.inner.audio.snapshot_metrics();
             let same_media_carrying = self.should_use_native_audio()
@@ -8467,6 +8468,9 @@ impl RytmBackend for LiveBackend {
                         }
                     };
 
+                    if !self.is_latest_pick(pick) {
+                        return Ok(self.current_snapshot());
+                    }
                     let thumb =
                         (!video.thumbnail_url.is_empty()).then(|| video.thumbnail_url.clone());
 
