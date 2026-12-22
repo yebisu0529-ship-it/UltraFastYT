@@ -528,7 +528,7 @@ mod tests {
         );
 
         let rows = rows_for_store(&store);
-        store.palette_search.selected = Some((rows[1].action.clone(), 1));
+        store.palette_search.steer_to(rows[1].action.clone(), 1);
         draw_highlight(&mut store);
         assert_eq!(
             submitted_action(&store, "test123"),

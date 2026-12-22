@@ -17,7 +17,7 @@ use rytm_core::{
     ApprovePlaylistProposalResponse, ArtistPage, AudioDeviceInfo, CacheSummary, CatalogCard, CatalogMore, ChannelSubscription,
     ChannelVideosPage, ChordChartUpdate, DiscoveryFeed, EqSettings, HiddenRecommendation,
     ListeningStats, LyricsBundle, MusicChartsData, MusicHomeData, MusicHomeSection, MusicSearchResults,
-    MusicShelfPlaylist, PlaybackSnapshot, Playlist, PlaylistProposal, PopularMix,
+    MusicShelfPlaylist, PlaybackSnapshot, Playlist, PlaylistPlace, PlaylistProposal, PopularMix,
     ProposePlaylistRequest, QueueState, SheetSageStatus, SleepTimerStatus, SponsorSegment,
     TalkTranslateRequest, TalkTranslateResponse, TalkTranslateStatus, Track, UpdateStatus,
     VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, WaveformUpdate, YouTubeComment,
@@ -769,15 +769,15 @@ pub trait RytmBackend: Send + Sync + 'static {
         playlist_id: String,
         track: Track,
     ) -> BoxedFut<'_, BackendResult<Playlist>>;
-    /// `DELETE /api/library/playlists/:id/tracks/:track_id?place=..` — remove one track from
-    /// a playlist and return the updated playlist. `place` counts from the top and tells
-    /// copies of one song apart. When another song is there by now, the answer is
-    /// `playlist_changed` and nothing is removed.
+    /// `DELETE /api/library/playlists/:id/tracks/:track_id?place=..&updated_at=..` — remove
+    /// one track from a playlist and return the updated playlist. `place` tells copies of one
+    /// song apart. When the playlist has changed since, the answer is `playlist_changed` and
+    /// nothing is removed.
     fn remove_playlist_track(
         &self,
         playlist_id: String,
         track_id: String,
-        place: Option<usize>,
+        place: Option<PlaylistPlace>,
     ) -> BoxedFut<'_, BackendResult<Playlist>> {
         let _ = (playlist_id, track_id, place);
         Box::pin(async { Err(BackendError::not_found("not implemented")) })

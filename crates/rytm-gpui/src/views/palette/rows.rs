@@ -23,6 +23,7 @@ use crate::{
 /// Songs listed at most, from this device and from YouTube Music.
 const SONGS: usize = 24;
 const VIDEOS: usize = 18;
+const OWN_PLAYLISTS: usize = 3;
 const PLAYLISTS: usize = 12;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +65,8 @@ impl Action {
 pub(super) enum Section {
     Quick,
     Link,
+    /// Playlists on this device that are called what was typed.
+    Mine,
     /// YouTube Music's own best match.
     Top,
     Songs,
@@ -79,6 +82,7 @@ impl Section {
         match self {
             Self::Quick => store.t("Quick Actions", "クイック操作"),
             Self::Link => store.t("Link", "リンク"),
+            Self::Mine => store.t("Your playlists", "あなたのプレイリスト"),
             Self::Top => store.t("Top result", "上位の検索結果"),
             Self::Songs => store.t("Songs", "曲"),
             Self::Albums => store.t("Albums", "アルバム"),
@@ -132,6 +136,21 @@ impl ResultRow {
                 &track.artist,
                 IconName::Music,
                 Action::Track(track.id.clone()),
+            )
+        }
+    }
+
+    fn own_playlist(playlist: &Playlist, store: &AppStore) -> Self {
+        Self {
+            picture: playlist
+                .cover_url
+                .clone()
+                .or_else(|| Some(playlist.tracks.first()?.thumbnail_url.clone())),
+            ..Self::new(
+                &playlist.name,
+                store.t("On this device", "端末のプレイリスト"),
+                IconName::ListMusic,
+                Action::LocalPlaylist(playlist.id.clone()),
             )
         }
     }
@@ -323,6 +342,9 @@ fn top_song(store: &AppStore) -> Option<&Track> {
     }
 }
 
+/// Matched again on every draw, so the search looks at the latest songs only.
+const HISTORY_SEARCHED: usize = 100;
+
 fn matching_tracks<'a>(store: &'a AppStore, query: &'a str) -> impl Iterator<Item = &'a Track> {
     let keys = store.playlist_search_keys.for_library(&store.playlists);
     let playlist_tracks = store
@@ -335,7 +357,7 @@ fn matching_tracks<'a>(store: &'a AppStore, query: &'a str) -> impl Iterator<Ite
     store
         .liked
         .iter()
-        .chain(&store.history)
+        .chain(store.history.iter().take(HISTORY_SEARCHED))
         .chain(&store.playback.queue.items)
         .filter(move |track| is_match(query, &track_fields(track)))
         .chain(playlist_tracks)
@@ -459,6 +481,10 @@ fn rows_for_link(store: &AppStore, link: LinkQuery) -> Vec<ResultRow> {
         rows.extend(videos);
         rows.extend(music(store, &query));
     } else {
+        rows.extend(own_playlists(store, &query).map(|playlist| ResultRow {
+            section: Section::Mine,
+            ..ResultRow::own_playlist(playlist, store)
+        }));
         rows.extend(music(store, &query));
         rows.extend(videos);
     }
@@ -502,27 +528,28 @@ fn music(store: &AppStore, query: &str) -> Vec<ResultRow> {
     rows
 }
 
+/// Playlists on this device whose name begins with the query. The listener knows them by name,
+/// so on the music side they come before everything that has to be searched for.
+fn own_playlists<'a>(store: &'a AppStore, query: &'a str) -> impl Iterator<Item = &'a Playlist> {
+    store
+        .playlists
+        .iter()
+        .filter(move |playlist| playlist.name.to_lowercase().starts_with(query.trim()))
+        .take(OWN_PLAYLISTS)
+        .filter(|_| store.axis == AppAxis::Music)
+}
+
 fn playlists(store: &AppStore, query: &str) -> Vec<ResultRow> {
     let keys = store.playlist_search_keys.for_library(&store.playlists);
+    let first: HashSet<_> = own_playlists(store, query).map(|own| &own.id).collect();
     let local = store
         .playlists
         .iter()
         .zip(&keys.playlists)
-        .filter(|(_, key)| matches_key(query, &key.text))
+        .filter(|(playlist, key)| matches_key(query, &key.text) && !first.contains(&playlist.id))
         .map(|(playlist, _)| playlist)
         .take(PLAYLISTS)
-        .map(|playlist| ResultRow {
-            picture: playlist
-                .cover_url
-                .clone()
-                .or_else(|| Some(playlist.tracks.first()?.thumbnail_url.clone())),
-            ..ResultRow::new(
-                &playlist.name,
-                store.t("On this device", "端末のプレイリスト"),
-                IconName::ListMusic,
-                Action::LocalPlaylist(playlist.id.clone()),
-            )
-        });
+        .map(|playlist| ResultRow::own_playlist(playlist, store));
     let cloud = found(store)
         .into_iter()
         .flat_map(|found| &found.playlists)

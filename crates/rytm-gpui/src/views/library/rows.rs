@@ -13,7 +13,7 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     scroll::Scrollbar,
 };
-use rytm_core::Track;
+use rytm_core::{PlaylistPlace, Track};
 
 use super::{
     AppCx, LibraryUi, Start, like_pending,
@@ -86,7 +86,10 @@ impl TrackList {
         match (self, &store.selected_playlist) {
             (Self::Playlist, Some(playlist)) => TrackPlace::Playlist {
                 id: playlist.id.clone(),
-                index,
+                place: PlaylistPlace {
+                    index,
+                    updated_at: playlist.updated_at.clone(),
+                },
             },
             _ => TrackPlace::List,
         }
@@ -576,7 +579,7 @@ mod tests {
             cover_url: None,
             tracks: vec![song("a", "Night"), song("b", "Dawn"), song("a", "Night")],
             created_at: String::new(),
-            updated_at: String::new(),
+            updated_at: "today".into(),
         });
         let list = TrackList::Playlist;
         let by_title = Order::By(Column::Title, Direction::Ascending);
@@ -587,7 +590,10 @@ mod tests {
             let shown: Vec<_> = shown.map(|(index, _)| list.place(&store, index)).collect();
             let stored = places.map(|index| TrackPlace::Playlist {
                 id: "mix".into(),
-                index,
+                place: PlaylistPlace {
+                    index,
+                    updated_at: "today".into(),
+                },
             });
             assert_eq!(shown, stored, "{order:?}");
         }

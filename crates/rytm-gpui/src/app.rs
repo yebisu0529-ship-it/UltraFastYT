@@ -2819,12 +2819,18 @@ impl Render for UltraFastApp {
             for (input, label) in [
                 (&self.store.palette_input, Text::SearchOrPaste),
                 (&self.store.cinema_search_input, Text::SearchYouTube),
+                (&self.store.new_playlist_input, Text::NewPlaylistName),
             ] {
                 if let Some(input) = input {
                     input.update(cx, |input, cx| {
                         input.set_placeholder(self.store.tr(label), window, cx);
                     });
                 }
+            }
+            if let Some(input) = &self.store.copilot_input {
+                input.update(cx, |input, cx| {
+                    input.set_placeholder(self.store.tr(Text::AskCopilot), window, cx);
+                });
             }
         }
         self.artwork_cache

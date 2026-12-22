@@ -155,6 +155,12 @@ fn names_a_bot_check(ytdlp: &InnerTubeError) -> bool {
     ytdlp.to_string().contains("not a bot")
 }
 
+/// Whether YouTube said why the video does not play, as in "abc (UNPLAYABLE: not here)".
+fn states_a_reason(detail: &str) -> bool {
+    let bracket = detail.split_once('(');
+    bracket.is_some_and(|(_, status)| status.starts_with(|c: char| c.is_ascii_uppercase()))
+}
+
 /// Why the player clients gave no stream. Once all of them failed, the most telling reason counts.
 #[derive(Default)]
 struct Refusals {
@@ -164,6 +170,8 @@ struct Refusals {
     /// There were streams, but none could be fetched. So the video itself is fine, whatever
     /// another client says about it.
     stream: Option<InnerTubeError>,
+    /// Not playable, heard with a login.
+    unplayable: Option<InnerTubeError>,
     other: Option<InnerTubeError>,
 }
 
@@ -171,8 +179,10 @@ impl Refusals {
     fn client_said(&mut self, error: InnerTubeError, logged_in: bool) {
         if matches!(error, InnerTubeError::BotCheck) {
             self.bot_check = true;
-        } else if logged_in && is_premium_playability_error(&error) {
+        } else if logged_in && is_premium_members_error(&error) {
             self.premium.get_or_insert(error);
+        } else if logged_in && error.to_string().to_ascii_lowercase().contains("unplayable") {
+            self.unplayable.get_or_insert(error);
         } else {
             self.other = Some(error);
         }
@@ -182,6 +192,7 @@ impl Refusals {
         self.premium
             .or(self.bot_check.then_some(InnerTubeError::BotCheck))
             .or(self.stream)
+            .or(self.unplayable)
             .or(self.other)
             .unwrap_or_else(|| InnerTubeError::NoStream(video_id.to_string()))
     }
@@ -220,19 +231,16 @@ fn combine_tier_errors(first: &InnerTubeError, second: &InnerTubeError) -> Inner
         InnerTubeError::BotCheck => InnerTubeError::BotCheck,
         _ if first.is_unreachable() => InnerTubeError::Unreachable(detail),
         InnerTubeError::HttpStatus(_) if names_a_bot_check(second) => InnerTubeError::BotCheck,
+        InnerTubeError::NoStream(detail)
+            if !states_a_reason(detail) && names_a_bot_check(second) =>
+        {
+            InnerTubeError::BotCheck
+        }
         InnerTubeError::HttpStatus(status) if !blames_the_video(second) => {
             InnerTubeError::HttpStatus(*status)
         }
         _ => InnerTubeError::no_stream(detail),
     }
-}
-
-/// True when a playability failure names Music Premium / membership gating
-/// (or an explicit `UNPLAYABLE` status) — the meaningful reason preserved
-/// when every player client fails for a signed-in user.
-fn is_premium_playability_error(e: &InnerTubeError) -> bool {
-    let text = e.to_string().to_ascii_lowercase();
-    text.contains("music premium") || text.contains("members") || text.contains("unplayable")
 }
 
 /// True when a yt-dlp failure names the Music Premium / membership gating —
@@ -1347,6 +1355,9 @@ impl StreamResolver {
 
     /// Discover yt-dlp via the configured path, PATH, or common install locations.
     async fn discover_ytdlp(&self) -> Result<PathBuf> {
+        if self.config.loopback_only {
+            return Err(InnerTubeError::YtDlpNotFound("it would leave this PC".into()));
+        }
         if let Some(found) = self.ytdlp_exe.read().clone() {
             return Ok(found);
         }
@@ -3421,11 +3432,16 @@ mod tests {
         for (first, second) in [
             (InnerTubeError::BotCheck, &ytdlp("ERROR: [youtube] abc: timed out")),
             (InnerTubeError::HttpStatus(403), &asked_too),
+            (InnerTubeError::NoStream("abc".into()), &asked_too),
         ] {
             let combined = combine_tier_errors(&first, second);
             let shared = FlightError::from_err(&combined).into_err();
             assert!(matches!(shared, InnerTubeError::BotCheck), "{first}: {shared}");
         }
+        // yt-dlp hears it nearly always. What YouTube told this app about the video counts more.
+        let gone = InnerTubeError::NoStream("abc (ERROR: Video unavailable)".into());
+        let combined = combine_tier_errors(&gone, &asked_too);
+        assert!(matches!(combined, InnerTubeError::NoStream(_)), "{combined}");
     }
 
     /// With the check forgotten this would ask the real YouTube, so the test never does that.
@@ -3468,11 +3484,19 @@ mod tests {
         refusals.client_said(InnerTubeError::BotCheck, false);
         assert!(matches!(refusals.into_error("abc"), InnerTubeError::BotCheck));
 
-        // With a login, "only for members" is the last word.
-        let mut refusals = Refusals::default();
+        let mut refusals = Refusals {
+            stream: Some(silent()),
+            ..Refusals::default()
+        };
         refusals.client_said(unplayable(), true);
+        assert!(refusals.into_error("abc").is_unreachable(), "also with a login");
+
+        // With a login, "only for members" is the last word.
+        let members = || InnerTubeError::NoStream("abc (UNPLAYABLE: members only)".into());
+        let mut refusals = Refusals::default();
+        refusals.client_said(members(), true);
         refusals.client_said(InnerTubeError::BotCheck, false);
-        assert!(is_premium_playability_error(&refusals.into_error("abc")));
+        assert!(refusals.into_error("abc").to_string().contains("members"));
     }
 
     #[test]
@@ -3527,7 +3551,7 @@ mod tests {
     }
 
     #[test]
-    fn premium_playability_and_members_errors_are_detected() {
+    fn premium_and_members_errors_are_detected() {
         assert!(is_premium_members_error(&InnerTubeError::YtDlpFailed {
             code: Some(1),
             stderr: "ERROR: [youtube] azohlspRr3E: This video is available to Music Premium members only".into(),
@@ -3536,10 +3560,10 @@ mod tests {
             code: Some(1),
             stderr: "ERROR: Sign in to confirm you are not a bot".into(),
         }));
-        assert!(is_premium_playability_error(&InnerTubeError::NoStream(
+        assert!(is_premium_members_error(&InnerTubeError::NoStream(
             "azohlspRr3E (UNPLAYABLE: This video is available to Music Premium members)".into()
         )));
-        assert!(!is_premium_playability_error(&InnerTubeError::NoStream(
+        assert!(!is_premium_members_error(&InnerTubeError::NoStream(
             "azohlspRr3E (LIVE_STREAM_OFFLINE)".into()
         )));
     }

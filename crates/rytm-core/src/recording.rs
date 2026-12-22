@@ -100,8 +100,7 @@ fn are_namesakes(a: &Track, b: &Track) -> bool {
 }
 
 /// What the brackets of a title say about the recording: "Part II", "English Version". Credits,
-/// the film a song is from, how a word is read and what kind of upload this is say nothing
-/// about it.
+/// the film a song is from and what kind of upload this is say nothing about it.
 fn title_details(track: &Track) -> BTreeSet<String> {
     const NOT_THE_SONG: [&str; 7] = ["feat", "ft", "featuring", "with", "prod", "from", "公式"];
     const KIND_OF_UPLOAD: [&str; 18] = [
@@ -110,24 +109,13 @@ fn title_details(track: &Track) -> BTreeSet<String> {
     ];
     let is_year = |word: &str| word.len() == 4 && word.bytes().all(|b| b.is_ascii_digit());
     let title = nfkc(&track.title).to_lowercase();
-    let (outside, brackets) = split_brackets(&title);
-    let has_kanji = outside
-        .chars()
-        .any(|c| matches!(c, '\u{4e00}'..='\u{9fff}' | '々'));
-    // 奏(かなで). In katakana a reading looks like any other word: 奏(ピアノ).
-    let is_reading = |text: &str| {
-        has_kanji
-            && text
-                .chars()
-                .all(|c| matches!(c, 'ぁ'..='ゖ' | 'ー' | '・' | ' '))
-    };
     let mut details = BTreeSet::new();
-    for bracket in brackets {
+    for bracket in split_brackets(&title).1 {
         let words: Vec<&str> = bracket
             .split(|c: char| !c.is_alphanumeric())
             .filter(|word| !word.is_empty())
             .collect();
-        if is_reading(bracket) || words.first().is_some_and(|word| NOT_THE_SONG.contains(word)) {
+        if words.first().is_some_and(|word| NOT_THE_SONG.contains(word)) {
             continue;
         }
         let remastered = words.iter().any(|word| word.starts_with("remaster"));
@@ -441,7 +429,10 @@ mod tests {
             ("Song 【Official Music Video】 [4K]", "Song", true),
             ("Song (feat. Someone Else)", "Song", true),
             ("Blue in Green (From \"Kind of Blue\")", "Blue in Green", true),
-            ("奏", "奏(かなで)", true),
+            // A reading, but nobody can tell it from the names of other versions.
+            ("奏", "奏(かなで)", false),
+            ("夜", "夜 (からおけ)", false),
+            ("夜", "夜 (うたってみた)", false),
             ("Home", "Home (ピアノ)", false),
             ("奏", "奏(ピアノ)", false),
             ("Home", "Home (ほーむ)", false),

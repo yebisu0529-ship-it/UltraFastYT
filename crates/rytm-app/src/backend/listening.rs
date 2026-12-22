@@ -202,6 +202,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_history_goes_back_further_than_a_hundred_songs() {
+        let bench = Bench::new(20);
+        for n in 0..130 {
+            let heard = song(&format!("s{n}"), &format!("Song {n}"), "Someone", 200);
+            bench.backend.inner.db.record_listen(&heard, 60_000).unwrap();
+        }
+        let listed = bench.backend.history().await.unwrap();
+        assert_eq!(listed.len(), 130);
+        assert_eq!(listed[0].id, "s129", "the latest one first");
+    }
+
+    #[tokio::test]
     async fn a_listen_in_progress_is_already_in_the_history() {
         let bench = Bench::new(20);
         play_list(&bench, 1).await;

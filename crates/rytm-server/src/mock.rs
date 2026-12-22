@@ -14,7 +14,7 @@ use rytm_core::{
     ChannelSubscription, ChannelVideosPage, CinemaVideoMode, DailyListenCount, DiscoveryFeed,
     DiscoveryTrack, HiddenRecommendation, ListeningStats, LyricLine, LyricsBundle, MediaSource,
     MusicChartsData, MusicGenreChip, MusicHomeData, MusicHomeSection, MusicSearchResults,
-    MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus, Playlist, PlaylistProposal,
+    MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus, Playlist, PlaylistPlace, PlaylistProposal,
     PlaylistProposalTarget, PopularMix, ProposePlaylistRequest, QueueState, SleepTimerStatus,
     SponsorSegment, TalkTranslateRequest, TalkTranslateResponse, TalkTranslateStatus, Track,
     TrackCount, TrackWaveformMap, VideoDetails, VideoFormatInfo, VideoItem, VideoProgressItem,
@@ -395,8 +395,9 @@ impl MockBackend {
     }
 }
 
+/// Fine enough to tell two changes of a playlist apart, as the library does.
 fn now_iso() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
 fn stub_track(id: &str) -> Track {
@@ -2701,7 +2702,7 @@ impl RytmBackend for MockBackend {
         &self,
         playlist_id: String,
         track_id: String,
-        place: Option<usize>,
+        place: Option<PlaylistPlace>,
     ) -> BoxedFut<'_, BackendResult<Playlist>> {
         Box::pin(async move {
             self.with_inner(|inner| {
@@ -2710,8 +2711,12 @@ impl RytmBackend for MockBackend {
                     .iter_mut()
                     .find(|playlist| playlist.id == playlist_id)
                     .ok_or_else(|| BackendError::not_found(format!("playlist {playlist_id}")))?;
+                let shown = &playlist.updated_at;
                 let here = |(index, track): (usize, &Track)| {
-                    track.id == track_id && place.is_none_or(|place| place == index)
+                    let at = |place: &PlaylistPlace| {
+                        place.index == index && place.updated_at == *shown
+                    };
+                    track.id == track_id && place.as_ref().is_none_or(at)
                 };
                 let Some(index) = playlist.tracks.iter().enumerate().position(here) else {
                     return Err(match place {

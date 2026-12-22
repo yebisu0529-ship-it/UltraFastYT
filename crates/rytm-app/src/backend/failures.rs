@@ -17,7 +17,7 @@ use rytm_innertube::{InnerTubeError, ResolvedStream};
 use rytm_server::{BackendError, BoxedFut};
 
 use super::{
-    Checkpoint, LiveBackend, Locale, MAX_CONSECUTIVE_SKIP_FAILURES, MidtrackRetry, Turn,
+    By, Checkpoint, LiveBackend, Locale, MAX_CONSECUTIVE_SKIP_FAILURES, MidtrackRetry, Turn,
     map_innertube_err,
 };
 
@@ -465,7 +465,7 @@ impl LiveBackend {
     async fn skip_song(&self, track: &Track, failure: PlayFailure, play_gen: u64) {
         let failures = &self.inner.consecutive_skip_failures;
         let mut gives_up = false;
-        let turn = self.take_turn(Some(play_gen), |player| {
+        let turn = self.take_turn(By::Playback(play_gen), |player| {
             gives_up = failures.fetch_add(1, Ordering::AcqRel) + 1 >= MAX_CONSECUTIVE_SKIP_FAILURES;
             if gives_up {
                 return Some(Turn::End);
@@ -479,9 +479,6 @@ impl LiveBackend {
         let Some(turn) = turn else { return };
         if matches!(turn.0, Turn::End) {
             failures.store(0, Ordering::Release);
-            self.inner
-                .pending_pause_while_loading
-                .store(false, Ordering::Release);
         }
         if gives_up {
             self.reset_music_recovery();

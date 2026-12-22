@@ -10,19 +10,32 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rytm_audio::{AudioError, AudioInput};
 use rytm_core::state::{Advance, NextOutcome, PlayerEngineState};
 use rytm_core::{AppAxis, MediaSource, PlaybackStatus, Track, WsEvent};
 use rytm_server::BoxedFut;
 
-use super::{LiveBackend, PlayFailure, WaveformCaptureMode, format_codec_info};
+use super::{GaplessState, LiveBackend, PlayFailure, WaveformCaptureMode, format_codec_info};
+
+/// Who asks for a song change.
+#[derive(Clone, Copy)]
+pub(super) enum By {
+    /// The listener, whatever plays at that moment.
+    Listener,
+    /// The listener, who wants this playback to go on.
+    ListenerOn(u64),
+    /// This playback itself: its song ended, broke off or was held up.
+    Playback(u64),
+}
 
 /// What a step in the queue leads to.
 pub(super) enum Turn {
     /// This song starts, so many milliseconds into it.
     Start(Track, u64),
+    /// Like `Start`, but the song waits there for Play.
+    Cue(Track, u64),
     /// The song that is on starts over.
     Rewind(Track),
     /// Nothing is left to play.
@@ -52,55 +65,70 @@ impl LiveBackend {
     /// Changes what plays, if `step` finds something to change. Returns the turn and the
     /// generation it goes by, for [`Self::follow`].
     ///
-    /// `after` is the playback that this step follows from by itself, for example because its
-    /// song ended. Once something else has the player, the step is out of date and does nothing.
-    /// Without it the listener asked, and earlier failures or a pause that still waited for a
-    /// song to load no longer count.
+    /// Once something else has the player, a step for an earlier playback is out of date and
+    /// does nothing. A pause of the listener outlasts every change that they did not ask for.
     pub(super) fn take_turn(
         &self,
-        after: Option<u64>,
+        by: By,
         step: impl FnOnce(&mut PlayerEngineState) -> Option<Turn>,
     ) -> Option<(Turn, u64)> {
         let native = self.should_use_native_audio();
         let mut gapless = self.inner.gapless_state.lock();
         let mut player = self.inner.player.write();
-        if after.is_some_and(|after| after != self.inner.play_generation.load(Ordering::Acquire)) {
-            return None;
-        }
+        let play_gen = self.inner.play_generation.load(Ordering::Acquire);
+        let paused = match by {
+            By::Listener => false,
+            By::ListenerOn(seen) if seen == play_gen => false,
+            By::Playback(before) if before == play_gen => {
+                player.snapshot.status == PlaybackStatus::Paused
+                    || self
+                        .inner
+                        .pending_pause_while_loading
+                        .load(Ordering::Acquire)
+            }
+            By::ListenerOn(_) | By::Playback(_) => return None,
+        };
         let turn = step(&mut player)?;
-        if after.is_none() {
-            let inner = &self.inner;
-            inner.consecutive_skip_failures.store(0, Ordering::Release);
-            inner
-                .pending_pause_while_loading
-                .store(false, Ordering::Release);
+        if !matches!(by, By::Playback(_)) {
+            self.inner
+                .consecutive_skip_failures
+                .store(0, Ordering::Release);
         }
-        // A song change that the engine made by itself and that nobody has seen yet belongs to
-        // the queue as it was before, so it goes together with the standby.
+        self.drop_standby(&mut gapless);
+        Some(self.give_player(&mut player, turn, native, paused))
+    }
+
+    /// Forgets the song that was ready to follow without a gap. If the engine has gone over to
+    /// it and nobody has seen that yet, the change belongs to the queue as it was before.
+    pub(super) fn drop_standby(&self, gapless: &mut GaplessState) {
         self.inner.audio.cancel_next();
         self.inner.audio.drain_promotions();
         self.inner.gapless_generation.fetch_add(1, Ordering::AcqRel);
         gapless.reset();
-        Some(self.give_player(&mut player, turn, native))
     }
 
     /// Gives the player to `turn` and stops what had it before. Belongs under the same player
-    /// lock as the change of the queue that led to it.
+    /// lock as the change of the queue that led to it. With `paused` nothing sounds before the
+    /// listener presses Play.
     pub(super) fn give_player(
         &self,
         player: &mut PlayerEngineState,
         turn: Turn,
         native: bool,
+        paused: bool,
     ) -> (Turn, u64) {
-        let turn = match turn {
+        let pending_pause = &self.inner.pending_pause_while_loading;
+        let (turn, paused) = match turn {
             Turn::Rewind(track) if !native || self.rewind_engine(&track.id) => {
+                pending_pause.store(false, Ordering::Release);
                 self.bump_sync_epoch();
                 player.set_status(PlaybackStatus::Playing);
                 let play_gen = self.inner.play_generation.load(Ordering::Acquire);
                 return (Turn::Rewind(track), play_gen);
             }
-            Turn::Rewind(track) => Turn::Start(track, 0),
-            turn => turn,
+            Turn::Rewind(track) => (Turn::Start(track, 0), paused),
+            Turn::Cue(track, position_ms) => (Turn::Start(track, position_ms), true),
+            turn => (turn, paused),
         };
         let play_gen = self.inner.play_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
@@ -118,12 +146,18 @@ impl LiveBackend {
         }
         *self.inner.audio_media_id.write() = media_id;
         self.bump_sync_epoch();
-        if let Turn::Start(_, position_ms) = &turn {
+        let starts = if let Turn::Start(_, position_ms) = &turn {
             player.snapshot.position_ms = *position_ms;
-            player.set_status(PlaybackStatus::Loading);
+            true
         } else {
-            player.set_status(PlaybackStatus::Stopped);
-        }
+            false
+        };
+        pending_pause.store(starts && paused, Ordering::Release);
+        player.set_status(match (starts, paused) {
+            (_, true) => PlaybackStatus::Paused,
+            (true, false) => PlaybackStatus::Loading,
+            (false, false) => PlaybackStatus::Stopped,
+        });
         (turn, play_gen)
     }
 
@@ -148,7 +182,7 @@ impl LiveBackend {
         Box::pin(async move {
             self.reset_music_recovery();
             match turn {
-                Turn::Start(mut track, position_ms) => {
+                Turn::Start(mut track, position_ms) | Turn::Cue(mut track, position_ms) => {
                     self.hydrate_track(&mut track);
                     tracing::info!(track_id = %track.id, position_ms, "song starts");
                     let announced = self.announce(play_gen, || {
@@ -175,10 +209,10 @@ impl LiveBackend {
     /// Takes a turn, follows it, and tells every client. Returns whether anything changed.
     pub(super) async fn change_song(
         &self,
-        after: Option<u64>,
+        by: By,
         step: impl FnOnce(&mut PlayerEngineState) -> Option<Turn>,
     ) -> bool {
-        let Some(turn) = self.take_turn(after, step) else {
+        let Some(turn) = self.take_turn(by, step) else {
             return false;
         };
         self.follow(turn).await;
@@ -343,6 +377,8 @@ impl LiveBackend {
         let audio = &self.inner.audio;
         audio.set_track_loudness_lkfs(song.loudness);
         audio.play_source(song.input, duration_ms, song.codec.clone())?;
+        // The next look at the engine may come after the end of a very short rest.
+        *self.inner.last_audio_status.lock() = PlaybackStatus::Loading;
         if player.snapshot.position_ms > 0 {
             audio.seek_ms(player.snapshot.position_ms);
         }
@@ -364,6 +400,7 @@ impl LiveBackend {
 
     /// The browser plays the song itself and only has to know which one.
     fn leave_to_browser(&self, track: &Track, play_gen: u64) {
+        self.innertube().forget_bot_check(Duration::ZERO);
         if track.source != MediaSource::Local && !track.is_cached {
             self.spawn_audio_cache_lookup(track.id.clone());
         }
@@ -395,7 +432,7 @@ impl LiveBackend {
     /// where it was, unless the listener paused it or picked something else in the meantime.
     pub(super) fn reload_song(&self, play_gen: u64) -> BoxedFut<'_, ()> {
         Box::pin(async move {
-            let turn = self.take_turn(Some(play_gen), |player| {
+            let turn = self.take_turn(By::Playback(play_gen), |player| {
                 let snap = &player.snapshot;
                 let wanted = matches!(
                     snap.status,
@@ -446,7 +483,7 @@ impl LiveBackend {
             });
             return;
         }
-        self.change_song(Some(ended), |player| {
+        self.change_song(By::Playback(ended), |player| {
             let snap = &player.snapshot;
             let loop_start = snap
                 .ab_loop
@@ -462,7 +499,7 @@ impl LiveBackend {
     }
 
     pub(super) async fn next_song(&self) {
-        self.change_song(None, |player| {
+        self.change_song(By::Listener, |player| {
             if plays_only_a_video(player) {
                 return None;
             }
@@ -476,7 +513,7 @@ impl LiveBackend {
     }
 
     pub(super) async fn previous_song(&self) {
-        self.change_song(None, |player| {
+        self.change_song(By::Listener, |player| {
             if plays_only_a_video(player) {
                 return None;
             }
@@ -489,7 +526,7 @@ impl LiveBackend {
     /// Puts `track` on without a click, for tests that set the player up by hand.
     #[cfg(test)]
     pub(crate) async fn start_now(&self, track: Track, position_ms: u64) {
-        let turn = self.take_turn(None, |_| Some(Turn::Start(track, position_ms)));
+        let turn = self.take_turn(By::Listener, |_| Some(Turn::Start(track, position_ms)));
         self.follow(turn.expect("the listener's turn")).await;
     }
 
@@ -521,6 +558,43 @@ mod tests {
         let bench = bench::Bench::new(6);
         bench.backend.inner.config.write().cache_max_mb = 0;
         bench
+    }
+
+    /// Songs that play the same silent file of this PC.
+    fn files(bench: &bench::Bench, ids: &[&str], seconds: usize) -> EnqueueRequest {
+        let path = bench.dir.join(format!("{seconds}.wav"));
+        std::fs::write(&path, bench::silent_wav(seconds)).unwrap();
+        let mut request = list(ids);
+        for track in &mut request.tracks {
+            track.source = MediaSource::Local;
+            track.local_path = Some(path.to_string_lossy().into_owned());
+            track.duration_ms = seconds as u64 * 1_000;
+        }
+        request
+    }
+
+    /// The engine goes over to `next` by itself, and nobody has looked since.
+    async fn change_without_a_gap(backend: &LiveBackend, next: &Track) {
+        let file = AudioInput::File(PathBuf::from(next.local_path.clone().unwrap()));
+        let audio = &backend.inner.audio;
+        audio
+            .prepare_next_with_id(file, next.duration_ms, "WAV".into(), None, Some(next.id.clone()))
+            .unwrap();
+        let changed = async {
+            while audio.standby_health().present {
+                tokio::time::sleep(Duration::from_millis(4)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(4), changed)
+            .await
+            .unwrap();
+    }
+
+    fn quiet_video(id: &str) -> rytm_core::VideoItem {
+        rytm_core::VideoItem {
+            thumbnail_url: "about:blank".into(),
+            ..fallback_video(id)
+        }
     }
 
     fn click(id: &str) -> PlayRequest {
@@ -563,7 +637,7 @@ mod tests {
         let backend = &bench.backend;
         // The first click got as far as choosing its song.
         let first = song("first", "first", "A", 6);
-        let turn = backend.take_turn(None, |player| {
+        let turn = backend.take_turn(By::Listener, |player| {
             player.play_track(first.clone());
             Some(Turn::Start(first, 0))
         });
@@ -604,6 +678,159 @@ mod tests {
         assert_eq!(on_screen(backend), "picked");
         assert_eq!(backend.current_snapshot().status, PlaybackStatus::Paused);
         assert!(!backend.compute_sleep_status().active);
+    }
+
+    #[tokio::test]
+    async fn what_is_pressed_in_the_instant_of_a_gapless_change_acts_on_the_song_that_sounds() {
+        let bench = open_bench();
+        let backend = &bench.backend;
+        let songs = files(&bench, &["one", "two", "three"], 1);
+        let two = songs.tracks[1].clone();
+
+        backend.enqueue(songs.clone()).await.unwrap();
+        change_without_a_gap(backend, &two).await;
+        backend.stop_playback();
+        for tick in 1..=4 {
+            backend.ticker_step(tick).await;
+        }
+        let snap = backend.current_snapshot();
+        assert_eq!(snap.status, PlaybackStatus::Stopped, "stop");
+
+        // The end of "one" was on screen, and "two" must not jump to its own end.
+        backend.enqueue(songs.clone()).await.unwrap();
+        change_without_a_gap(backend, &two).await;
+        backend.seek(950).await.unwrap();
+        assert_eq!(on_screen(backend), "two", "seek");
+        assert!(backend.inner.audio.snapshot_metrics().position_ms < 900);
+
+        backend.enqueue(songs).await.unwrap();
+        change_without_a_gap(backend, &two).await;
+        let request = PlayRequest {
+            video: Some(quiet_video("one")),
+            ..Default::default()
+        };
+        backend.play(request).await.unwrap();
+        bench.until("the video plays", plays).await;
+        let snap = backend.current_snapshot();
+        assert_eq!(snap.current_video.unwrap().id, "one");
+        let audio = &backend.inner.audio;
+        assert_eq!(audio.loudness().track_lkfs, Some(FakeYouTube::loudness("one")));
+        let jumped = audio.seek_ms_for_media("one", 0);
+        assert_eq!(jumped, super::super::MediaSeekResult::Applied, "video");
+    }
+
+    #[tokio::test]
+    async fn a_pause_outlasts_a_change_that_comes_by_itself() {
+        let bench = open_bench();
+        let backend = &bench.backend;
+        let settle = async || {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            backend.ticker_step(1).await;
+        };
+        backend.enqueue(list(&["one", "two"])).await.unwrap();
+        bench.until("the list plays", plays).await;
+        backend.inner.audio.stop();
+        backend.pause().await.unwrap();
+        backend.song_ends().await;
+        settle().await;
+        assert_eq!(on_screen(backend), "two");
+        assert_eq!(backend.current_snapshot().status, PlaybackStatus::Paused);
+
+        // The last song turns out to be unavailable while it is paused. Similar songs are for
+        // somebody who listens.
+        *bench.youtube.streams_hang.lock() = true;
+        bench.youtube.gone.lock().insert("gone".into());
+        let similar = vec![song("similar", "similar", "A", 6)];
+        bench.youtube.radios.lock().insert("gone".into(), similar);
+        backend.enqueue(list(&["gone"])).await.unwrap();
+        backend.pause().await.unwrap();
+        *bench.youtube.streams_hang.lock() = false;
+        settle().await;
+        assert_eq!(on_screen(backend), "gone");
+        assert_eq!(backend.current_snapshot().status, PlaybackStatus::Paused);
+        backend.resume().await.unwrap();
+        bench.until("similar songs play", plays).await;
+        assert_eq!(on_screen(backend), "similar");
+
+        let video = quiet_video("video");
+        backend.start_youtube_synced_audio(video, None, false, CinemaStart::Select);
+        bench.until("the video plays", plays).await;
+        backend.pause().await.unwrap();
+        backend.inner.audio.stop();
+        backend.handoff(AppAxis::Music, None, None).await.unwrap();
+        settle().await;
+        assert_eq!(on_screen(backend), "video");
+        assert_eq!(backend.current_snapshot().status, PlaybackStatus::Paused);
+    }
+
+    #[tokio::test]
+    async fn a_song_that_is_over_before_anybody_looked_leads_to_the_next_one() {
+        for seek_to in [None, Some(980)] {
+            let bench = open_bench();
+            let backend = &bench.backend;
+            backend
+                .enqueue(files(&bench, &["one", "two"], 1))
+                .await
+                .unwrap();
+            if let Some(position_ms) = seek_to {
+                backend.seek(position_ms).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(1_450)).await;
+            let engine = backend.inner.audio.snapshot_metrics();
+            assert_eq!(engine.status, PlaybackStatus::Stopped);
+            for tick in 1..=6 {
+                backend.ticker_step(tick).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(on_screen(backend), "two", "{seek_to:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn repeat_switched_on_while_similar_songs_load_starts_the_music_again() {
+        let bench = open_bench();
+        let backend = &bench.backend;
+        *bench.youtube.radio_hangs.lock() = true;
+        backend.play(click("one")).await.unwrap();
+        bench.until("the song plays", plays).await;
+        backend.inner.audio.stop();
+        let bg = backend.clone();
+        let end = tokio::spawn(async move { bg.song_ends().await });
+        bench
+            .until("the queue is over", |snap| {
+                snap.status == PlaybackStatus::Stopped
+            })
+            .await;
+        let repeat = EnqueueRequest {
+            repeat: Some(rytm_core::RepeatMode::One),
+            ..Default::default()
+        };
+        backend.enqueue(repeat).await.unwrap();
+        *bench.youtube.radio_hangs.lock() = false;
+        end.await.unwrap();
+        bench.until("it plays again", plays).await;
+        assert_all_about_one_song(backend);
+    }
+
+    #[tokio::test]
+    async fn a_video_that_goes_on_as_music_is_the_song_that_repeats() {
+        let bench = open_bench();
+        let backend = &bench.backend;
+        let mut songs = list(&["one", "two"]);
+        songs.repeat = Some(rytm_core::RepeatMode::One);
+        backend.enqueue(songs).await.unwrap();
+        bench.until("the list plays", plays).await;
+        let video = quiet_video("video");
+        backend.start_youtube_synced_audio(video, None, false, CinemaStart::Select);
+        bench.until("the video plays", plays).await;
+        backend.handoff(AppAxis::Music, None, None).await.unwrap();
+        let queue = backend.current_snapshot().queue;
+        let ids: Vec<_> = queue.items.iter().map(|track| track.id.as_str()).collect();
+        assert_eq!((ids, queue.current_index), (vec!["one", "video", "two"], Some(1)));
+        backend.inner.audio.stop();
+        backend.song_ends().await;
+        bench.until("it plays again", plays).await;
+        assert_eq!(on_screen(backend), "video");
     }
 
     #[tokio::test]

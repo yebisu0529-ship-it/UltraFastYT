@@ -1464,18 +1464,26 @@ async fn library_add_track(
 #[derive(Debug, Deserialize)]
 struct RemoveTrackParams {
     place: Option<usize>,
+    updated_at: Option<String>,
 }
 
-/// `DELETE /api/library/playlists/:id/tracks/:track_id?place=..` — removes one track and
-/// returns the updated playlist.
+/// `DELETE /api/library/playlists/:id/tracks/:track_id?place=..&updated_at=..` — removes one
+/// track and returns the updated playlist.
 async fn library_remove_track(
     State(state): State<Arc<ServerState>>,
     Path((id, track_id)): Path<(String, String)>,
     Query(params): Query<RemoveTrackParams>,
 ) -> Result<Json<rytm_core::Playlist>, BackendError> {
-    let removed = state
-        .backend
-        .remove_playlist_track(id, track_id, params.place);
+    let place = match (params.place, params.updated_at) {
+        (Some(index), Some(updated_at)) => Some(rytm_core::PlaylistPlace { index, updated_at }),
+        (None, None) => None,
+        _ => {
+            return Err(BackendError::bad_request(
+                "place and updated_at belong together",
+            ));
+        }
+    };
+    let removed = state.backend.remove_playlist_track(id, track_id, place);
     Ok(Json(removed.await?))
 }
 
@@ -2575,17 +2583,28 @@ mod route_tests {
         let tracks = ["a", "b", "a"].map(track_json);
         let new = json!({ "name": "Copies", "tracks": tracks });
         let (_, _, bytes) = call(&app, json_req("POST", "/api/library/playlists", &new)).await;
-        let id = json_of(&bytes)["id"].as_str().unwrap().to_string();
-        let remove = |place: usize| {
-            let path = format!("/api/library/playlists/{id}/tracks/a?place={place}");
-            req("DELETE", &path)
+        let shown = json_of(&bytes);
+        let id = shown["id"].as_str().unwrap();
+        let version = shown["updated_at"].as_str().unwrap().replace('+', "%2B");
+        let remove = |query: String| {
+            let path = format!("/api/library/playlists/{id}/tracks/a?{query}");
+            call(&app, req("DELETE", &path))
         };
-        let (status, _, bytes) = call(&app, remove(2)).await;
+        for half in ["place=2".to_owned(), format!("updated_at={version}")] {
+            let (status, _, _) = remove(half.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{half}");
+        }
+        let third = format!("place=2&updated_at={version}");
+        let (status, _, bytes) = remove(third).await;
         assert_eq!(status, StatusCode::OK);
         let left = json_of(&bytes)["tracks"].as_array().unwrap().clone();
         assert_eq!(left.iter().map(|t| &t["id"]).collect::<Vec<_>>(), ["a", "b"]);
-        let (status, _, _) = call(&app, remove(1)).await;
+        // The first song is still where it was, but the list on screen is an older one.
+        let first = format!("place=0&updated_at={version}");
+        let (status, _, bytes) = remove(first).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        let error = json_of(&bytes)["error"].to_string();
+        assert!(error.contains("playlist_changed"), "{error}");
     }
 
     #[tokio::test]

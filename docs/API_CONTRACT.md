@@ -216,8 +216,8 @@ Endpoints:
 - `GET /api/library/playlists` -> `{ "playlists": Vec<Playlist> }`
 - `POST /api/library/playlists` (body `{ "name": String, "description": Option<String>, "tracks": Option<Vec<Track>> }`) -> `<Playlist>`
 - `POST /api/library/playlists/:id/tracks` (body `{ "track": Track }`) -> `<Playlist>`
-- `DELETE /api/library/playlists/{id}/tracks/{track_id}?place=N` -> removes one track with `track_id` from playlist `id` and returns updated `<Playlist>` (`404 Not Found` if playlist or track is missing)
-  - `place` counts from 0 and tells copies of one song apart. When another song is there by now, the answer is `400` with `playlist_changed` and nothing is removed. Without `place` the first copy goes.
+- `DELETE /api/library/playlists/{id}/tracks/{track_id}?place=N&updated_at=...` -> removes one track with `track_id` from playlist `id` and returns updated `<Playlist>` (`404 Not Found` if playlist or track is missing)
+  - `place` counts from 0 and tells copies of one song apart. It needs the `updated_at` of the playlist it was read from, percent-encoded. When the playlist has changed since, the answer is `400` with `playlist_changed` and nothing is removed. Without both, the first copy goes.
 - `DELETE /api/library/playlists/:id` -> `{ "ok": true }`
 - `GET /api/library/playlists/:id/export?format=m3u8|json` -> text/m3u8 or json download
 - `GET /api/library/history` -> `{ "tracks": Vec<Track> }`. Songs heard for at least 5 seconds, newest first, each recording at most once per local day.

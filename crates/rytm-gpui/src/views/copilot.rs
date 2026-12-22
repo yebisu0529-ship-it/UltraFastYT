@@ -328,10 +328,7 @@ fn chat_input(
     if let Some(input) = &app.store.copilot_input {
         return input.clone();
     }
-    let placeholder = app.store.t(
-        "Ask about music or playback…",
-        "音楽や再生について聞いてみる…",
-    );
+    let placeholder = app.store.tr(crate::i18n::Text::AskCopilot);
     let input = cx.new(|cx| {
         TextareaState::new(window, cx)
             .auto_grow(2, 5)

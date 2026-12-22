@@ -183,6 +183,30 @@ impl PlayerEngineState {
 
     // --------------------------------------------------------------- media
 
+    /// Makes a track the listener picked the current queue item, see
+    /// [`Self::play_track`]. The transport stays as it is, for a track that
+    /// already sounds: a video that goes on as music.
+    pub fn focus_picked(&mut self, track: Track) -> bool {
+        let same_id = |item: &Track| item.id == track.id;
+        let current = self.snapshot.queue.current_index;
+        if let Some(item) = current
+            .and_then(|index| self.snapshot.queue.items.get_mut(index))
+            .filter(|item| same_id(item))
+        {
+            *item = track;
+            return false;
+        }
+        self.drop_upcoming_radio();
+        let existing = self.snapshot.queue.items.iter().position(same_id);
+        if let Some(index) = existing {
+            self.queue_edited();
+            self.take_item(index);
+        }
+        let index = self.enqueue_next(track);
+        self.snapshot.queue.current_index = Some(index);
+        existing.is_none()
+    }
+
     /// Start playing a single track the listener picked.
     ///
     /// It goes right after the current item and becomes the current one, so
@@ -194,25 +218,7 @@ impl PlayerEngineState {
     /// Returns `true` when a new queue entry was added. Switches the axis to
     /// [`AppAxis::Music`], drops any loaded video and resets transport state.
     pub fn play_track(&mut self, track: Track) -> bool {
-        let same_id = |item: &Track| item.id == track.id;
-        let current = self.snapshot.queue.current_index;
-        let added = if let Some(item) = current
-            .and_then(|index| self.snapshot.queue.items.get_mut(index))
-            .filter(|item| same_id(item))
-        {
-            *item = track.clone();
-            false
-        } else {
-            self.drop_upcoming_radio();
-            let existing = self.snapshot.queue.items.iter().position(same_id);
-            if let Some(index) = existing {
-                self.queue_edited();
-                self.take_item(index);
-            }
-            let index = self.enqueue_next(track.clone());
-            self.snapshot.queue.current_index = Some(index);
-            existing.is_none()
-        };
+        let added = self.focus_picked(track.clone());
         self.show_axis(AppAxis::Music);
         self.snapshot.current_video = None;
         self.snapshot.duration_ms = track.duration_ms;
@@ -843,18 +849,17 @@ impl PlayerEngineState {
             revision: self.snapshot.queue.revision,
         });
         if was_current {
+            self.reset_transport();
             let new_len = self.snapshot.queue.items.len();
             if new_len == 0 {
                 self.snapshot.queue.current_index = None;
                 self.snapshot.current_track = None;
                 self.snapshot.status = PlaybackStatus::Stopped;
-                self.snapshot.position_ms = 0;
                 self.snapshot.duration_ms = 0;
             } else {
                 let focus = self.shuffle_order[order_slot.min(new_len - 1)];
                 self.snapshot.queue.current_index = Some(focus);
                 self.load_current();
-                self.snapshot.position_ms = 0;
             }
         }
         true
@@ -2508,6 +2513,16 @@ mod tests {
         let mut state = playing_queue(55);
         state.enqueue(track("z", 5_000));
         assert_eq!(state.shuffle_order(), &[0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_loop_goes_together_with_the_song_it_was_set_in() {
+        let mut state = PlayerEngineState::new(7);
+        state.replace_queue(vec![track("a", 5_000), track("b", 5_000)], 0);
+        state.set_ab_loop(Some((500, 1_400)));
+        assert!(state.remove_queue_item(0));
+        assert_eq!(state.snapshot.current_track.as_ref().unwrap().id, "b");
+        assert_eq!(state.snapshot.ab_loop, None);
     }
 
     #[test]

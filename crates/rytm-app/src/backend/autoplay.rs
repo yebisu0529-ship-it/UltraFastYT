@@ -13,7 +13,7 @@ use rytm_core::{MediaSource, PlaybackSnapshot, PlaybackStatus, QueueState, Track
 use rytm_innertube::InnerTubeError;
 use rytm_server::{BackendError, BackendResult, EnqueueRequest, RytmBackend};
 
-use super::{LiveBackend, Turn};
+use super::{By, LiveBackend, Turn};
 
 const TAIL_LEN: usize = 25;
 /// With fewer new songs than this, the radio of a later song helps out.
@@ -83,7 +83,7 @@ impl LiveBackend {
         self.emit_ws(WsEvent::State(self.current_snapshot()));
         let songs = self.similar_songs(&seeds).await;
         let mut still_wanted = false;
-        let turn = self.take_turn(Some(play_gen), |player| {
+        let turn = self.take_turn(By::Playback(play_gen), |player| {
             still_wanted = player.snapshot.status == PlaybackStatus::Stopped;
             if !still_wanted {
                 return None;
@@ -94,8 +94,11 @@ impl LiveBackend {
             {
                 self.append_new(player, songs.clone());
             }
-            let advance = player.next();
-            (advance == Advance::Advanced).then(|| Turn::after(advance, player))
+            // The listener may have switched Repeat on meanwhile, and then the music goes on too.
+            match player.next() {
+                Advance::Stopped => None,
+                advance => Some(Turn::after(advance, player)),
+            }
         });
         match (turn, songs) {
             (Some(turn), _) => {

@@ -12,8 +12,8 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use rytm_core::{
-    ChannelSubscription, LyricsBundle, MediaSource, Playlist, QueueState, SponsorSegment, Track,
-    VideoItem,
+    ChannelSubscription, LyricsBundle, MediaSource, Playlist, PlaylistPlace, QueueState,
+    SponsorSegment, Track, VideoItem,
 };
 
 use crate::error::{DbError, Result};
@@ -372,26 +372,29 @@ impl LibraryDb {
     }
 
     /// Removes one row with `track.id == track_id` from the playlist: the one
-    /// at `place`, counted from the top, or the first one when no place is
-    /// given. Normalizes the remaining `position` values sequentially
-    /// (`0..N`), bumps `playlists.updated_at` when a row is deleted, and
-    /// returns the hydrated playlist. When another song is at `place` by now,
+    /// at `place`, or the first one when no place is given. Normalizes the
+    /// remaining `position` values sequentially (`0..N`), bumps
+    /// `playlists.updated_at` when a row is deleted, and returns the hydrated
+    /// playlist. When `place` is from an older version of the playlist,
     /// nothing is removed.
     pub fn remove_playlist_track(
         &self,
         playlist_id: &str,
         track_id: &str,
-        place: Option<usize>,
+        place: Option<&PlaylistPlace>,
     ) -> Result<Playlist> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM playlists WHERE id = ?1)",
-            params![playlist_id],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            return Err(DbError::PlaylistNotFound(playlist_id.to_string()));
+        let updated_at: String = tx
+            .query_row(
+                "SELECT updated_at FROM playlists WHERE id = ?1",
+                params![playlist_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| DbError::PlaylistNotFound(playlist_id.to_string()))?;
+        if place.is_some_and(|place| place.updated_at != updated_at) {
+            return Err(DbError::PlaylistChanged(playlist_id.to_string()));
         }
 
         let rows = {
@@ -414,7 +417,7 @@ impl LibraryDb {
         let mut target_rowid: Option<i64> = None;
         let mut remaining: Vec<(i64, i64, String)> = Vec::with_capacity(rows.len());
         for (index, (rowid, position, track_json)) in rows.into_iter().enumerate() {
-            if target_rowid.is_none() && place.is_none_or(|place| place == index) {
+            if target_rowid.is_none() && place.is_none_or(|place| place.index == index) {
                 let track: Track = serde_json::from_str(&track_json)?;
                 if track.id == track_id {
                     target_rowid = Some(rowid);
@@ -1682,15 +1685,40 @@ mod tests {
         let (a, b) = (track("a", "One", "A"), track("b", "Two", "B"));
         let list = db.create_playlist("Mix", None, vec![a.clone(), b.clone(), a, b])?;
 
-        let after = db.remove_playlist_track(&list.id, "a", Some(2))?;
+        let after = db.remove_playlist_track(&list.id, "a", Some(&place(&list, 2)))?;
         assert_eq!(ids(&after), "a b b");
-        // The list on screen was older than the list itself: nothing goes instead of the wrong song.
-        for (song, place) in [("a", 2), ("a", 9)] {
-            let err = db.remove_playlist_track(&list.id, song, Some(place));
-            assert!(matches!(err, Err(DbError::PlaylistChanged(_))), "{song} at {place}");
+        // Another song is there, or none.
+        for index in [1, 9] {
+            let err = db.remove_playlist_track(&list.id, "a", Some(&place(&after, index)));
+            assert!(matches!(err, Err(DbError::PlaylistChanged(_))), "{index}");
         }
         assert_eq!(ids(&db.get_playlist(&list.id)?.expect("still there")), "a b b");
         Ok(())
+    }
+
+    #[test]
+    fn a_place_in_an_older_list_never_means_another_copy() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let [a, b, c] = ["a", "b", "c"].map(|id| track(id, id, "A"));
+        let songs = vec![a.clone(), b, a.clone(), c, a];
+        let shown = db.create_playlist("Mix", None, songs)?;
+        for song in ["a", "b"] {
+            db.remove_playlist_track(&shown.id, song, None)?;
+        }
+        // "a c a" is left. Its third song is an "a" too, but not the one that was third.
+        let err = db.remove_playlist_track(&shown.id, "a", Some(&place(&shown, 2)));
+        assert!(matches!(err, Err(DbError::PlaylistChanged(_))));
+        let left = db.get_playlist(&shown.id)?.expect("still there");
+        assert_eq!(left.tracks.len(), 3);
+        db.remove_playlist_track(&shown.id, "a", Some(&place(&left, 0)))?;
+        Ok(())
+    }
+
+    fn place(list: &Playlist, index: usize) -> PlaylistPlace {
+        PlaylistPlace {
+            index,
+            updated_at: list.updated_at.clone(),
+        }
     }
 
     #[test]

@@ -242,7 +242,8 @@ fn scrub(text: &str) -> Cow<'_, str> {
             text = text.replace(secret.as_str(), REDACTED).into();
         }
     }
-    for clean in [shorten_addresses, strip_credentials] {
+    // Credentials first: one that holds an address has to go as a whole.
+    for clean in [strip_credentials, shorten_addresses] {
         if let Some(cleaned) = clean(&text) {
             text = cleaned.into();
         }
@@ -260,9 +261,18 @@ fn shorten_addresses(text: &str) -> Option<String> {
     let mut rest = text;
     while let Some(at) = rest.find("://") {
         let (before, address) = rest.split_at(at + "://".len());
-        let end = address
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | ')'))
-            .unwrap_or(address.len());
+        // A bracket ends the address only where the sentence around it goes on.
+        let closes = |rest: &str| {
+            let rest = rest.trim_start_matches([')', ',', '.', ';', ':', '"', '\'']);
+            rest.is_empty() || rest.starts_with(char::is_whitespace)
+        };
+        let ends = |&(at, c): &(usize, char)| {
+            c.is_whitespace()
+                || matches!(c, '"' | '\'' | '`' | '<' | '>')
+                || c == ')' && closes(&address[at + 1..])
+        };
+        let end = address.char_indices().find(ends);
+        let end = end.map_or(address.len(), |(at, _)| at);
         let path_end = address[..end].find(['?', '#']).unwrap_or(end);
         let authority = address[..path_end].split('/').next().unwrap_or_default();
         let host = authority.rfind('@').map_or(0, |at| at + 1);
@@ -334,7 +344,7 @@ fn strip_credentials(text: &str) -> Option<String> {
         let name = rest[start..word_end].to_ascii_lowercase();
         let after = &rest[word_end..];
         let value = after
-            .trim_start_matches(['\\', '"'])
+            .trim_start_matches(['\\', '"', '\''])
             .trim_start()
             .strip_prefix(['=', ':'])
             .map(str::trim_start);
@@ -397,9 +407,13 @@ fn credential_len(name: &str, value: &str) -> usize {
         return value.find(ends).unwrap_or(value.len());
     };
     let mut backslashes = 0;
-    for (at, c) in value.char_indices().skip(depth + 1) {
+    let mut chars = value.char_indices().skip(depth + 1).peekable();
+    while let Some((at, c)) = chars.next() {
         if c == quote && backslashes % (2 * (depth + 1)) == depth {
-            return at + 1;
+            // Two in a row stand for one inside the text.
+            if chars.next_if(|&(_, next)| next == quote).is_none() {
+                return at + 1;
+            }
         }
         backslashes = if c == '\\' { backslashes + 1 } else { 0 };
     }
@@ -512,6 +526,21 @@ mod tests {
             (r#"password="ends with \\" next"#, "[redacted] next"),
             (r#"password=\"a \\\"b\\\" c\" next"#, "[redacted] next"),
             (r#"password="never closed"#, "[redacted]"),
+            (r#"body={'access_token': 'ya29'} x"#, "body={'[redacted]} x"),
+            (r#"password='don''t tell' x"#, "[redacted] x"),
+            (r#"password="https://a.example/b?c=d\"e" x"#, "[redacted] x"),
+        ] {
+            assert_eq!(scrub(line), clean, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_bracket_inside_an_address_does_not_end_it() {
+        for (line, clean) in [
+            ("https://me:a)b@tube.example/api x", "https://tube.example/api x"),
+            ("https://tube.example/a?q=(b)&sig=c x", "https://tube.example/a x"),
+            ("for url (https://tube.example/a?sig=b): timed out", "for url (https://tube.example/a): timed out"),
+            ("(see https://tube.example/a?sig=b).", "(see https://tube.example/a)."),
         ] {
             assert_eq!(scrub(line), clean, "{line}");
         }

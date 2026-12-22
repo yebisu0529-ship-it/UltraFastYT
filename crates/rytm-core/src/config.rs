@@ -286,6 +286,7 @@ fn read_statements(text: &str, known: &Table, lost: &mut Vec<String>) -> Table {
                         .iter()
                         .try_fold(known, |table, key| table.get(key)?.as_table());
                     let word = name.split_whitespace().next().unwrap_or_default();
+                    let word = word.trim_end_matches(|c: char| !is_key_char(c));
                     let lost_name = if starts_with_key(&statement) {
                         name
                     } else if table.is_some_and(|table| table.contains_key(word))
@@ -306,10 +307,13 @@ fn read_statements(text: &str, known: &Table, lost: &mut Vec<String>) -> Table {
     found
 }
 
+fn is_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '"')
+}
+
 fn starts_with_key(line: &str) -> bool {
     let line = line.trim_start();
-    let is_key = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '"');
-    let after_key = line.trim_start_matches(is_key);
+    let after_key = line.trim_start_matches(is_key_char);
     after_key.len() < line.len() && after_key.trim_start().starts_with('=')
 }
 
@@ -326,13 +330,16 @@ fn split_statements(text: &str) -> Vec<String> {
     let is_complete = |statement: &String| statement.parse::<Table>().is_ok();
     let mut statements: Vec<String> = Vec::new();
     let mut long_text = None;
-    for line in text.lines() {
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
         if long_text.is_none() && starts_statement(line)
             || statements.last().is_none_or(is_complete)
         {
             statements.push(String::new());
         }
-        long_text = long_text_after(line, long_text);
+        // One that never closes would take every setting below along.
+        long_text =
+            long_text_after(line, long_text).filter(|quotes| is_closed(lines.clone(), quotes));
         let statement = statements.last_mut().expect("pushed above");
         statement.push_str(line);
         statement.push('\n');
@@ -345,23 +352,10 @@ fn split_statements(text: &str) -> Vec<String> {
 /// nothing.
 fn long_text_after(line: &str, mut open: Option<&'static str>) -> Option<&'static str> {
     const LONG: [&str; 2] = ["\"\"\"", "'''"];
-    // What follows the closing `quotes`. A backslash protects the next character
-    // between double quotes.
-    fn after<'a>(text: &'a str, quotes: &str) -> Option<&'a str> {
-        let mut rest = text;
-        while !rest.starts_with(quotes) {
-            let mut chars = rest.chars();
-            if chars.next()? == '\\' && quotes.starts_with('"') {
-                chars.next();
-            }
-            rest = chars.as_str();
-        }
-        Some(&rest[quotes.len()..])
-    }
     let mut rest = line;
     loop {
         if let Some(quotes) = open {
-            let Some(outside) = after(rest, quotes) else {
+            let Some(outside) = after_quotes(rest, quotes) else {
                 return open;
             };
             rest = outside;
@@ -375,9 +369,33 @@ fn long_text_after(line: &str, mut open: Option<&'static str>) -> Option<&'stati
         rest = match open {
             Some(quotes) => &rest[quotes.len()..],
             // An ordinary text ends on its line, or is broken.
-            None => after(&rest[1..], &rest[..1])?,
+            None => after_quotes(&rest[1..], &rest[..1])?,
         };
     }
+}
+
+/// Whether the next `quotes` in `lines` end a long text. After a value's equals sign
+/// they begin another one.
+fn is_closed<'a>(mut lines: impl Iterator<Item = &'a str>, quotes: &str) -> bool {
+    let next = lines.find(|line| after_quotes(line, quotes).is_some());
+    next.is_some_and(|line| {
+        let value = line.split_once('=').map_or("", |(_, value)| value);
+        !(starts_with_key(line) && value.trim_start().starts_with(quotes))
+    })
+}
+
+/// What follows the closing `quotes`. A backslash protects the next character
+/// between double quotes.
+fn after_quotes<'a>(text: &'a str, quotes: &str) -> Option<&'a str> {
+    let mut rest = text;
+    while !rest.starts_with(quotes) {
+        let mut chars = rest.chars();
+        if chars.next()? == '\\' && quotes.starts_with('"') {
+            chars.next();
+        }
+        rest = chars.as_str();
+    }
+    Some(&rest[quotes.len()..])
 }
 
 pub fn normalize_output_device(id: Option<&str>) -> Option<&str> {
@@ -931,6 +949,18 @@ bass_boost = 0.0
                 with("autoplay_radio = false", "autoplay_radio false"),
                 &["autoplay_radio"],
                 |c| c.autoplay_radio = true,
+            ),
+            (
+                "a colon instead of the equals sign",
+                with("autoplay_radio = false", "autoplay_radio: false"),
+                &["autoplay_radio"],
+                |c| c.autoplay_radio = true,
+            ),
+            (
+                "a long text that never closes",
+                with("theme = \"studio-noir\"", "theme = \"\"\"studio-noir"),
+                &["theme"],
+                nothing,
             ),
             (
                 "a heading that never closes",

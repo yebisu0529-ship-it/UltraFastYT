@@ -28,7 +28,7 @@ use rytm_core::{
     DiscoveryFeed, DiscoveryTrack, EqSettings, HandoffPayload, HiddenRecommendation,
     ListeningStats, LyricsBundle, LyricsDisplayMode, MediaSource, MusicChartsData, MusicHomeData,
     MusicSearchResults, MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus, Playlist,
-    PlaylistProposal, PlaylistProposalTarget, PopularMix, ProposePlaylistRequest, QueueState,
+    PlaylistPlace, PlaylistProposal, PlaylistProposalTarget, PopularMix, ProposePlaylistRequest, QueueState,
     SheetSageStatus, SignalPath, SignalStage, SleepTimerStatus, SponsorSegment,
     TalkTranslateRequest, TalkTranslateResponse, TalkTranslateStatus, Track, TrackWaveformMap,
     UpdateStatus, VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, WAVEFORM_VERSION,
@@ -70,7 +70,7 @@ mod song_change;
 mod youtube;
 
 use failures::PlayFailure;
-use song_change::{LoadedSong, Turn};
+use song_change::{By, LoadedSong, Turn};
 
 /// Discord application client id for UltraFastYT Rich Presence (optional best-effort decoration).
 const DISCORD_CLIENT_ID: &str = "1314000000000000000";
@@ -1460,10 +1460,14 @@ impl LiveBackend {
     pub fn stop_playback(&self) {
         // A list that is still loading must not start after this.
         self.begin_pick();
+        // The engine may have gone over to the next song by itself a moment ago.
+        self.handle_gapless_promotions();
         self.checkpoint_playback(Checkpoint::Boundary);
         self.save_listen();
         {
+            let mut gapless = self.inner.gapless_state.lock();
             let mut player = self.inner.player.write();
+            self.drop_standby(&mut gapless);
             self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
             self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
             self.inner
@@ -1478,7 +1482,6 @@ impl LiveBackend {
             }
         }
         self.reset_music_recovery();
-        self.invalidate_gapless_standby();
         self.stop_waveform_pipeline();
         self.inner.discord.disconnect();
         let snap = self.current_snapshot();
@@ -2709,11 +2712,14 @@ impl LiveBackend {
             self.emit_ws(WsEvent::State(self.current_snapshot()));
         }
         if self.innertube().is_authenticated() {
-            let (bg, id) = (self.clone(), id.to_owned());
+            let (bg, id, account) = (self.clone(), id.to_owned(), self.auth_epoch());
             tokio::spawn(async move {
                 // One after the other, and each sends what holds by then: the answer to a first
                 // click must not arrive after the answer to a second one.
                 let _one_at_a_time = bg.inner.like_sync.lock().await;
+                if bg.auth_epoch() != account {
+                    return;
+                }
                 let Ok(liked) = bg.inner.db.is_liked(&id) else {
                     return;
                 };
@@ -5145,7 +5151,7 @@ impl LiveBackend {
 
         let bg = self.clone();
         tokio::spawn(async move {
-            bg.innertube().forget_bot_check(Duration::ZERO);
+            bg.innertube().forget_bot_check(SAME_CLICK);
             match bg.ask_audio(&video_id).await {
                 Ok(stream) => {
                     if bg.inner.config.read().sheetsage.enabled {
@@ -7544,6 +7550,11 @@ impl RytmBackend for LiveBackend {
                 let thumb = (!video.thumbnail_url.is_empty()).then(|| video.thumbnail_url.clone());
 
                 self.expect_sponsors_of(&video_id);
+                self.innertube().forget_bot_check(Duration::ZERO);
+                // The engine may have gone over to the next song by itself a moment ago, and then
+                // it no longer has the sound of this one.
+                self.invalidate_gapless_standby();
+                self.handle_gapless_promotions();
 
                 if self.should_use_synced_cinema_audio() {
                     let metrics = self.inner.audio.snapshot_metrics();
@@ -7557,7 +7568,6 @@ impl RytmBackend for LiveBackend {
 
                     if already_carrying {
                         self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
-                        self.invalidate_gapless_standby();
                         self.inner
                             .pending_pause_while_loading
                             .store(false, Ordering::Release);
@@ -7706,7 +7716,7 @@ impl RytmBackend for LiveBackend {
             }
 
             self.checkpoint_playback(Checkpoint::Boundary);
-            self.change_song(None, |player| {
+            self.change_song(By::Listener, |player| {
                 if pick.is_some_and(|pick| !self.is_latest_pick(pick)) {
                     return None;
                 }
@@ -7793,7 +7803,7 @@ impl RytmBackend for LiveBackend {
                                 },
                             );
                         } else if axis == AppAxis::Music || mode.is_none() {
-                            let turn = self.take_turn(Some(generation), |player| {
+                            let turn = self.take_turn(By::ListenerOn(generation), |player| {
                                 let track = player.snapshot.current_track.clone()?;
                                 Some(Turn::Start(track, player.snapshot.position_ms))
                             });
@@ -7865,7 +7875,7 @@ impl RytmBackend for LiveBackend {
             let pick = self.begin_pick();
             self.checkpoint_playback(Checkpoint::Boundary);
             let mut outdated = false;
-            self.change_song(None, |player| {
+            self.change_song(By::Listener, |player| {
                 if !self.is_latest_pick(pick) {
                     return None;
                 }
@@ -7887,22 +7897,33 @@ impl RytmBackend for LiveBackend {
 
     fn seek(&self, position_ms: u64) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
-            let (axis, effective_ms, generation) = {
+            let native = self.should_use_native_audio();
+            let mut gapless = self.inner.gapless_state.lock();
+            self.inner.audio.cancel_next();
+            if self.apply_gapless_promotions(&mut gapless) {
+                // The song that was on screen is over, and the next one plays from its start.
+                drop(gapless);
+                return Ok(self.publish_state());
+            }
+            // One step under the player lock: another song could have the engine right after.
+            let (effective_ms, generation) = {
                 let mut player = self.inner.player.write();
                 let effective_ms = player.seek_effective(position_ms);
+                let axis = player.snapshot.axis;
+                if native && self.native_audio_carries(axis) {
+                    self.inner.gapless_generation.fetch_add(1, Ordering::AcqRel);
+                    gapless.reset();
+                    self.inner.audio.seek_ms(effective_ms);
+                } else if axis == AppAxis::Music {
+                    self.bump_sync_epoch();
+                }
                 (
-                    player.snapshot.axis,
                     effective_ms,
                     self.inner.play_generation.load(Ordering::Acquire),
                 )
             };
+            drop(gapless);
             self.on_music_seek(effective_ms);
-            if self.is_native_playback_active(axis) {
-                self.invalidate_gapless_standby();
-                self.inner.audio.seek_ms(effective_ms);
-            } else if axis == AppAxis::Music {
-                self.bump_sync_epoch();
-            }
             self.checkpoint_playback(Checkpoint::Seek {
                 position_ms: effective_ms,
                 generation,
@@ -8055,7 +8076,7 @@ impl RytmBackend for LiveBackend {
                 }
             };
             if picked {
-                self.change_song(None, |player| {
+                self.change_song(By::Listener, |player| {
                     if superseded() {
                         return None;
                     }
@@ -8165,13 +8186,12 @@ impl RytmBackend for LiveBackend {
                         PlaybackStatus::Playing | PlaybackStatus::Loading
                     ) {
                         let turn = next_track.map_or(Turn::End, |track| Turn::Start(track, 0));
-                        return Ok((ok, was_cur, Some(self.give_player(player, turn, native))));
+                        let turn = self.give_player(player, turn, native, false);
+                        return Ok((ok, was_cur, Some(turn)));
                     }
                     // Nothing sounded. The next song moves up and waits for Play.
-                    let turn = self.give_player(player, Turn::End, native);
-                    if next_track.is_some() && prev_status == PlaybackStatus::Paused {
-                        player.set_status(PlaybackStatus::Paused);
-                    }
+                    let paused = next_track.is_some() && prev_status == PlaybackStatus::Paused;
+                    let turn = self.give_player(player, Turn::End, native, paused);
                     Ok((ok, was_cur, Some(turn)))
                 })?;
             if !removed {
@@ -8224,10 +8244,7 @@ impl RytmBackend for LiveBackend {
                 let prev_ab = player.snapshot.ab_loop;
                 player.clear_queue();
                 if music_selected {
-                    self.inner
-                        .pending_pause_while_loading
-                        .store(false, Ordering::Release);
-                    return Some(self.give_player(player, Turn::End, native));
+                    return Some(self.give_player(player, Turn::End, native, false));
                 }
                 player.snapshot.status = prev_status;
                 player.snapshot.position_ms = prev_pos;
@@ -8260,17 +8277,22 @@ impl RytmBackend for LiveBackend {
                 self.ensure_youtube_enabled()?;
             }
 
-            let (from_axis, was_playing, current_pos, cur_track, cur_video) = {
+            self.innertube().forget_bot_check(Duration::ZERO);
+            // As in `play`: first the change that the engine made by itself.
+            self.invalidate_gapless_standby();
+            self.handle_gapless_promotions();
+            let (from_axis, status, current_pos, cur_track, cur_video) = {
                 let player = self.inner.player.read();
                 (
                     player.snapshot.axis,
-                    player.snapshot.status == PlaybackStatus::Playing,
+                    player.snapshot.status.clone(),
                     player.snapshot.position_ms,
                     player.snapshot.current_track.clone(),
                     player.snapshot.current_video.clone(),
                 )
             };
 
+            let was_playing = status == PlaybackStatus::Playing;
             let target_id = media_id
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| cur_track.as_ref().map(|t| t.id.clone()))
@@ -8408,6 +8430,7 @@ impl RytmBackend for LiveBackend {
                         *self.inner.audio_media_id.write() = Some(target_id.clone());
                         {
                             let mut player = self.inner.player.write();
+                            player.focus_picked(immediate_track.clone());
                             player.switch_axis_preserve_session(
                                 AppAxis::Music,
                                 None,
@@ -8417,6 +8440,7 @@ impl RytmBackend for LiveBackend {
                             player.snapshot.status = audio_metrics.status.clone();
                             player.snapshot.position_ms = target_pos;
                         }
+                        self.persist_queue_best_effort();
                         if self.inner.config.read().sponsorblock_music_skip {
                             self.spawn_sponsor_prefetch(target_id, AppAxis::Music);
                         }
@@ -8504,7 +8528,9 @@ impl RytmBackend for LiveBackend {
                         .unwrap_or_else(|| fallback_track(&target_id));
                     self.hydrate_track(&mut track);
 
-                    self.change_song(None, |player| {
+                    let is_current = cur_video.is_some_and(|video| video.id == track.id);
+                    let waits = is_current && status == PlaybackStatus::Paused;
+                    self.change_song(By::Listener, |player| {
                         let ab_loop = player
                             .snapshot
                             .current_video
@@ -8516,7 +8542,11 @@ impl RytmBackend for LiveBackend {
                         player.play_track(track.clone());
                         player.snapshot.ab_loop = ab_loop;
                         let position_ms = player.preview_seek_effective(target_pos);
-                        Some(Turn::Start(track, position_ms))
+                        Some(if waits {
+                            Turn::Cue(track, position_ms)
+                        } else {
+                            Turn::Start(track, position_ms)
+                        })
                     })
                     .await;
                 }
@@ -8729,12 +8759,12 @@ impl RytmBackend for LiveBackend {
         &self,
         playlist_id: String,
         track_id: String,
-        place: Option<usize>,
+        place: Option<PlaylistPlace>,
     ) -> BoxedFut<'_, BackendResult<Playlist>> {
         Box::pin(async move {
             self.inner
                 .db
-                .remove_playlist_track(&playlist_id, &track_id, place)
+                .remove_playlist_track(&playlist_id, &track_id, place.as_ref())
                 .map_err(map_db_err)
         })
     }
@@ -8775,7 +8805,8 @@ impl RytmBackend for LiveBackend {
     }
 
     fn history(&self) -> BoxedFut<'_, BackendResult<Vec<Track>>> {
-        Box::pin(async move { self.inner.db.list_history(100).map_err(map_db_err) })
+        // Some weeks of music. The page draws only the rows on screen.
+        Box::pin(async move { self.inner.db.list_history(500).map_err(map_db_err) })
     }
 
     fn stats(&self) -> BoxedFut<'_, BackendResult<ListeningStats>> {
@@ -9173,7 +9204,7 @@ impl RytmBackend for LiveBackend {
             };
 
             let pick = self.begin_pick();
-            let turn = self.take_turn(None, |player| {
+            let turn = self.take_turn(By::Listener, |player| {
                 if !self.is_latest_pick(pick) {
                     return None;
                 }

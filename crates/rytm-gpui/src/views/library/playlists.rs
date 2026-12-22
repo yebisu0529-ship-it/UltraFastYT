@@ -417,7 +417,7 @@ pub(super) fn local(
     window: &mut Window,
     cx: &mut AppCx<'_>,
 ) -> Div {
-    let new_name = app.store.t("New playlist name", "新しいプレイリストの名前");
+    let new_name = app.store.tr(Text::NewPlaylistName);
     let input = if let Some(input) = &app.store.new_playlist_input {
         input.clone()
     } else {

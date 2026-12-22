@@ -46,9 +46,20 @@ fn selected_index(rows: &[ResultRow], selected: Option<&Action>) -> Option<usize
     rows.iter().position(|row| &row.action == selected)
 }
 
-/// The row the list highlights and Enter runs: the chosen one while it is listed, else the first.
-fn highlighted(rows: &[ResultRow], selected: Option<&Action>) -> Option<usize> {
-    selected_index(rows, selected).or_else(|| (!rows.is_empty()).then_some(0))
+/// The row that keeps the highlight as more results arrive.
+fn kept_index(store: &AppStore, rows: &[ResultRow]) -> Option<usize> {
+    let search = &store.palette_search;
+    let index = selected_index(rows, search.selected_action())?;
+    // Until the listener moves it, the highlight marks the first row. It must not stay on a
+    // video, far down the list, only because YouTube answered before YouTube Music did. The best
+    // match may come in above it: that has its own place, so nothing moves.
+    let still_first = rows[..index].iter().all(|row| row.section == Section::Top);
+    (search.steered || still_first).then_some(index)
+}
+
+/// The row the list highlights and Enter runs: the kept one, else the first.
+fn highlighted(store: &AppStore, rows: &[ResultRow]) -> Option<usize> {
+    kept_index(store, rows).or_else(|| (!rows.is_empty()).then_some(0))
 }
 
 fn step_selection(selected: Option<usize>, count: usize, step: SelectionStep) -> Option<usize> {
@@ -473,6 +484,8 @@ pub(crate) struct PaletteSearch {
     scope: Option<SearchScope>,
     jobs: Option<WeakEntity<SearchJob>>,
     selected: Option<(Action, usize)>,
+    /// The listener moved the highlight, so it stays where it is.
+    steered: bool,
     shown: Option<Action>,
     overlay_scroll: ScrollHandle,
     restore_offset: Option<Point<Pixels>>,
@@ -508,6 +521,7 @@ impl PaletteSearch {
         self.generation += 1;
         self.scope = Some(scope);
         self.selected = None;
+        self.steered = false;
         self.shown = None;
         self.restore_offset = None;
         self.music = RemoteSearch::asked(search_remote);
@@ -544,6 +558,13 @@ impl PaletteSearch {
         self.selected.as_ref().map(|(action, _)| action)
     }
 
+    /// The listener moves the highlight to a row.
+    fn steer_to(&mut self, action: Action, index: usize) {
+        self.selected = Some((action, index));
+        self.steered = true;
+        self.restore_offset = None;
+    }
+
     /// Narrows the rows already collected. The highlight returns to the top of the new list.
     /// Albums and artists are then also searched for on their own, once for each query. Returns
     /// that search if it has to be asked now.
@@ -551,6 +572,7 @@ impl PaletteSearch {
         if self.filter != filter {
             self.filter = filter;
             self.selected = None;
+            self.steered = false;
             self.restore_offset = None;
         }
         if self.music.progress() == Progress::Idle {
@@ -843,7 +865,7 @@ fn top_awaited(store: &AppStore) -> bool {
 /// Rows above the place of the best match.
 fn rows_above_top(rows: &[ResultRow]) -> usize {
     rows.iter()
-        .take_while(|row| row.section == Section::Quick)
+        .take_while(|row| matches!(row.section, Section::Quick | Section::Mine))
         .count()
 }
 
@@ -876,9 +898,8 @@ fn results(
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
     let awaited = top_awaited(&app.store);
-    let chosen = app.store.palette_search.selected_action();
-    let matched = selected_index(&rows, chosen);
-    let selected = highlighted(&rows, chosen);
+    let matched = kept_index(&app.store, &rows);
+    let selected = highlighted(&app.store, &rows);
     if active {
         let search = &mut app.store.palette_search;
         search.shown = selected.map(|index| rows[index].action.clone());
@@ -890,13 +911,18 @@ fn results(
             }
         } else if let (Some(index), Some((_, previous))) = (matched, search.selected.as_mut()) {
             if index != *previous {
-                scroll_to_row(scroll, &rows, index, awaited);
+                if search.steered {
+                    scroll_to_row(scroll, &rows, index, awaited);
+                }
                 *previous = index;
             }
         } else {
-            if selected.is_some() {
+            // Where the listener reads while more arrives stays in view.
+            let starts = search.selected.is_none() || search.steered;
+            if selected.is_some() && starts {
                 scroll.scroll_to_item(0);
             }
+            search.steered = false;
             search.selected = selected.map(|index| (rows[index].action.clone(), index));
         }
     }
@@ -1026,8 +1052,10 @@ fn open_search(
         app.store.palette_search.filter = ResultFilter::All;
     }
     start_search(&mut app.store, jobs, scope, cx);
-    app.store.palette_search.selected = selected;
-    app.store.palette_search.restore_offset = offset;
+    let search = &mut app.store.palette_search;
+    search.steered = selected.is_some();
+    search.selected = selected;
+    search.restore_offset = offset;
 }
 
 fn search_view(
@@ -1082,8 +1110,7 @@ fn search_view(
                     let Some(next) = step_selection(selected, rows.len(), step) else {
                         return;
                     };
-                    search.restore_offset = None;
-                    search.selected = Some((rows[next].action.clone(), next));
+                    search.steer_to(rows[next].action.clone(), next);
                     if next == 0 {
                         keyboard_scroll.scroll_to_item(0);
                     } else {
@@ -1265,11 +1292,11 @@ pub fn render_inline_search(
 mod tests {
     use super::*;
     use crate::app::Overlay;
-    use rytm_core::{MusicShelfPlaylist, WaveformSectionKind};
+    use rytm_core::{MusicShelfPlaylist, Playlist, WaveformSectionKind};
 
     pub(super) fn draw_highlight(store: &mut AppStore) {
         let rows = rows_for_store(store);
-        let chosen = highlighted(&rows, store.palette_search.selected_action());
+        let chosen = highlighted(store, &rows);
         store.palette_search.shown = chosen.map(|index| rows[index].action.clone());
         store.palette_search.selected = chosen.map(|index| (rows[index].action.clone(), index));
     }
@@ -1992,6 +2019,71 @@ mod tests {
     }
 
     #[test]
+    fn the_highlight_does_not_stay_on_the_other_side_because_that_answered_first() {
+        for (axis, early, late) in [
+            (AppAxis::Music, video_response(), full_response(top_artist())),
+            (AppAxis::YouTube, full_response(None), video_response()),
+        ] {
+            let (_rt, mut store) = test_store();
+            store.palette_open = true;
+            store.axis = axis;
+            store.config.youtube_axis_enabled = true;
+            store.palette_query = "test123".into();
+            let scope = SearchScope::active(&store).unwrap();
+            let generation = store.palette_search.begin(scope, true);
+            assert!(apply_search_response(&mut store, generation, early));
+            draw_highlight(&mut store);
+            let early = submitted_action(&store, "test123");
+            assert!(early.is_some());
+
+            assert!(apply_search_response(&mut store, generation, late));
+            draw_highlight(&mut store);
+            let best = rows_for_store(&store).remove(0).action;
+            assert_eq!(submitted_action(&store, "test123"), Some(best), "{axis:?}");
+
+            // A row that the listener went to keeps the highlight.
+            store.palette_search.steer_to(early.clone().unwrap(), 0);
+            draw_highlight(&mut store);
+            assert_eq!(submitted_action(&store, "test123"), early, "{axis:?}");
+        }
+    }
+
+    #[test]
+    fn a_playlist_called_what_was_typed_comes_first_and_stays_there() {
+        let named = |id: &str, name: &str| Playlist {
+            id: id.into(),
+            name: name.into(),
+            description: None,
+            cover_url: None,
+            tracks: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let (_rt, mut store) = test_store();
+        store.palette_open = true;
+        store.playlists = vec![named("other", "My test123"), named("mine", "Test123 Mix")];
+        store.palette_query = "test123".into();
+        let scope = SearchScope::active(&store).unwrap();
+        let generation = store.palette_search.begin(scope, true);
+        let mine = Some(Action::LocalPlaylist("mine".into()));
+        draw_highlight(&mut store);
+        assert_eq!(submitted_action(&store, "test123"), mine);
+
+        assert!(apply_search_response(&mut store, generation, full_response(top_artist())));
+        draw_highlight(&mut store);
+        assert_eq!(submitted_action(&store, "test123"), mine);
+        use Section::{Albums, Artists, Mine, Playlists, Songs, Top};
+        let listed = sections(&store);
+        assert_eq!(listed, [Mine, Top, Songs, Albums, Artists, Playlists]);
+        let rows = rows_for_store(&store);
+        let copies = rows.iter().filter(|row| Some(&row.action) == mine.as_ref());
+        assert_eq!(copies.count(), 1);
+
+        store.axis = AppAxis::YouTube;
+        assert!(!sections(&store).contains(&Mine), "videos come first there");
+    }
+
+    #[test]
     fn results_are_listed_best_match_first_then_by_kind() {
         use Section::{Albums, Artists, Playlists, Songs, Top, Videos};
         let (_rt, store) = answered(AppAxis::Music, top_artist());
@@ -2063,7 +2155,7 @@ mod tests {
         for expected in &order {
             at = step_selection(at, order.len(), SelectionStep::Down);
             let index = at.unwrap();
-            store.palette_search.selected = Some((order[index].clone(), index));
+            store.palette_search.steer_to(order[index].clone(), index);
             draw_highlight(&mut store);
             assert_eq!(submitted_action(&store, "test123").as_ref(), Some(expected));
         }

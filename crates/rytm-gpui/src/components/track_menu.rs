@@ -17,7 +17,7 @@ use gpui_component::{
     dialog::Cancel,
     menu::{PopupMenu, PopupMenuItem},
 };
-use rytm_core::{ArtistRef, MediaSource, Playlist, Track};
+use rytm_core::{ArtistRef, MediaSource, Playlist, PlaylistPlace, Track};
 use rytm_server::{BackendError, BackendResult, RytmBackend};
 
 use crate::{
@@ -40,11 +40,11 @@ pub(crate) enum TrackPlace {
     List,
     Recommendation,
     Queue(QueuePlace),
-    /// A playlist of this device. `index` is the song's place in the playlist as it is stored,
+    /// A playlist of this device. `place` is the song's row in the playlist as it is stored,
     /// however the list is ordered on screen.
     Playlist {
         id: String,
-        index: usize,
+        place: PlaylistPlace,
     },
 }
 
@@ -552,8 +552,9 @@ impl MenuMaker {
                 self.t("Remove from playlist", "プレイリストから外す"),
                 IconName::ListX,
                 |app, song, _, cx| {
-                    if let TrackPlace::Playlist { id, index } = &song.place {
-                        remove_from_playlist(app, id.clone(), *index, song.track.id.clone(), cx);
+                    if let TrackPlace::Playlist { id, place } = &song.place {
+                        let track = song.track.id.clone();
+                        remove_from_playlist(app, id.clone(), place.clone(), track, cx);
                     }
                 },
             ),
@@ -690,12 +691,12 @@ fn add_to_playlist(
 fn remove_from_playlist(
     app: &UltraFastApp,
     playlist: String,
-    index: usize,
+    place: PlaylistPlace,
     track: String,
     cx: &mut Context<UltraFastApp>,
 ) {
     app.run_backend(
-        move |backend| async move { take_out(&*backend, playlist, index, track).await },
+        move |backend| async move { take_out(&*backend, playlist, place, track).await },
         |app, (playlist, removed), _| {
             let (level, message) = if removed {
                 let message = match app.store.locale {
@@ -717,16 +718,16 @@ fn remove_from_playlist(
     );
 }
 
-/// Takes the song at `index` out of a playlist. The answer is the playlist as it is now, and
-/// whether the song was still there to be taken out.
+/// Takes the song at `place` out of a playlist. The answer is the playlist as it is now, and
+/// whether the song was taken out. It stays where the list on screen was an older one.
 async fn take_out(
     backend: &dyn RytmBackend,
     playlist: String,
-    index: usize,
+    place: PlaylistPlace,
     track: String,
 ) -> BackendResult<(Playlist, bool)> {
     let answer = backend
-        .remove_playlist_track(playlist.clone(), track, Some(index))
+        .remove_playlist_track(playlist.clone(), track, Some(place))
         .await;
     match answer {
         Err(BackendError::BadRequest(reason)) if reason == "playlist_changed" => {
@@ -859,7 +860,10 @@ mod tests {
             (
                 TrackPlace::Playlist {
                     id: "mix".into(),
-                    index: 3,
+                    place: PlaylistPlace {
+                        index: 3,
+                        updated_at: "today".into(),
+                    },
                 },
                 Some(Entry::RemoveFromPlaylist),
             ),
@@ -981,8 +985,9 @@ mod tests {
         runtime.block_on(async {
             let songs = copies(&["a", "b", "a"]);
             let made = backend.create_playlist("Mix".into(), None, songs);
-            let id = made.await.unwrap().id;
-            let (list, removed) = take_out(&*backend, id, 2, "a".into()).await.unwrap();
+            let shown = made.await.unwrap();
+            let place = third(&shown);
+            let (list, removed) = take_out(&*backend, shown.id, place, "a".into()).await.unwrap();
             assert!(removed);
             assert_eq!(ids(&list.tracks), ["a", "b"]);
         });
@@ -993,16 +998,26 @@ mod tests {
         let (runtime, store) = test_store();
         let backend = store.server_state.backend.clone();
         runtime.block_on(async {
-            let songs = copies(&["a", "b", "a", "c"]);
+            let songs = copies(&["a", "b", "a", "c", "a"]);
             let made = backend.create_playlist("Mix".into(), None, songs);
-            let id = made.await.unwrap().id;
-            let elsewhere = backend.remove_playlist_track(id.clone(), "b".into(), None);
-            elsewhere.await.unwrap();
-            // On screen "a" is still the third song. By now "c" is.
-            let (list, removed) = take_out(&*backend, id, 2, "a".into()).await.unwrap();
+            let shown = made.await.unwrap();
+            for song in ["a", "b"] {
+                let elsewhere = backend.remove_playlist_track(shown.id.clone(), song.into(), None);
+                elsewhere.await.unwrap();
+            }
+            // The third song is an "a" again, but another one than on screen.
+            let place = third(&shown);
+            let (list, removed) = take_out(&*backend, shown.id, place, "a".into()).await.unwrap();
             assert!(!removed);
-            assert_eq!(ids(&list.tracks), ["a", "a", "c"]);
+            assert_eq!(ids(&list.tracks), ["a", "c", "a"]);
         });
+    }
+
+    fn third(list: &Playlist) -> PlaylistPlace {
+        PlaylistPlace {
+            index: 2,
+            updated_at: list.updated_at.clone(),
+        }
     }
 
     #[test]

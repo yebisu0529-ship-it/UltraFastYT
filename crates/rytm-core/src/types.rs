@@ -85,6 +85,16 @@ pub struct Playlist {
     pub updated_at: String,
 }
 
+/// A row of a [`Playlist`] in the version that was on screen. It tells copies of one song
+/// apart, and says nothing about any other version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistPlace {
+    /// Counted from the top, starting at 0.
+    pub index: usize,
+    /// [`Playlist::updated_at`] of that version.
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RepeatMode {

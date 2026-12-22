@@ -37,6 +37,8 @@ labels! {
     Album => "Album", "アルバム";
     SearchOrPaste => "Search or paste a media URL", "検索またはメディア URL を貼り付け";
     SearchYouTube => "Search YouTube", "YouTube を検索";
+    NewPlaylistName => "New playlist name", "新しいプレイリストの名前";
+    AskCopilot => "Ask about music or playback…", "音楽や再生について聞いてみる…";
     Liked => "Liked", "高評価";
     Playlists => "Playlists", "プレイリスト";
     History => "History", "再生履歴";

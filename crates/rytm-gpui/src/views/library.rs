@@ -712,6 +712,11 @@ pub fn render(
             summaries: Summaries::default(),
         }
     });
+    // The page may be from before a change of language.
+    let filter = ui.read(cx).filter.clone();
+    if filter.read(cx).presentation().placeholder() != filter_label {
+        filter.update(cx, |filter, cx| filter.set_placeholder(filter_label, window, cx));
+    }
     refresh(app, &ui, cx);
     crate::navigation::refresh_cloud_playlist(app, cx);
     let tab = app.store.library_tab;
