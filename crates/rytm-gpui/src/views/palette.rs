@@ -46,20 +46,16 @@ fn selected_index(rows: &[ResultRow], selected: Option<&Action>) -> Option<usize
     rows.iter().position(|row| &row.action == selected)
 }
 
-/// The row that keeps the highlight as more results arrive.
-fn kept_index(store: &AppStore, rows: &[ResultRow]) -> Option<usize> {
+/// The row that the listener moved the highlight to, wherever it is by now.
+fn steered_index(store: &AppStore, rows: &[ResultRow]) -> Option<usize> {
     let search = &store.palette_search;
-    let index = selected_index(rows, search.selected_action())?;
-    // Until the listener moves it, the highlight marks the first row. It must not stay on a
-    // video, far down the list, only because YouTube answered before YouTube Music did. The best
-    // match may come in above it: that has its own place, so nothing moves.
-    let still_first = rows[..index].iter().all(|row| row.section == Section::Top);
-    (search.steered || still_first).then_some(index)
+    selected_index(rows, search.selected_action()).filter(|_| search.steered)
 }
 
-/// The row the list highlights and Enter runs: the kept one, else the first.
+/// The row the list highlights and Enter runs: the one that the listener went to, else the
+/// first, whatever arrives.
 fn highlighted(store: &AppStore, rows: &[ResultRow]) -> Option<usize> {
-    kept_index(store, rows).or_else(|| (!rows.is_empty()).then_some(0))
+    steered_index(store, rows).or_else(|| (!rows.is_empty()).then_some(0))
 }
 
 fn step_selection(selected: Option<usize>, count: usize, step: SelectionStep) -> Option<usize> {
@@ -898,7 +894,7 @@ fn results(
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
     let awaited = top_awaited(&app.store);
-    let matched = kept_index(&app.store, &rows);
+    let matched = steered_index(&app.store, &rows);
     let selected = highlighted(&app.store, &rows);
     if active {
         let search = &mut app.store.palette_search;
@@ -911,9 +907,7 @@ fn results(
             }
         } else if let (Some(index), Some((_, previous))) = (matched, search.selected.as_mut()) {
             if index != *previous {
-                if search.steered {
-                    scroll_to_row(scroll, &rows, index, awaited);
-                }
+                scroll_to_row(scroll, &rows, index, awaited);
                 *previous = index;
             }
         } else {
@@ -2173,7 +2167,7 @@ mod tests {
     }
 
     #[test]
-    fn a_best_match_that_arrives_late_does_not_move_the_choice_or_the_rows_under_it() {
+    fn a_best_match_that_arrives_late_moves_no_row_and_no_choice_of_the_listener() {
         let (_rt, mut store) = test_store();
         store.palette_open = true;
         store.config.youtube_axis_enabled = true;
@@ -2190,11 +2184,17 @@ mod tests {
         assert_eq!(submitted_action(&store, "test123"), Some(chosen.clone()));
         assert!(top_awaited(&store), "its place is kept free");
         assert_eq!(rows_above_top(&rows_for_store(&store)), 0);
-        store.palette_search.selected = Some((chosen.clone(), 0));
 
         apply_search_response(&mut store, generation, full_response(top_artist()));
         assert!(!top_awaited(&store));
-        assert_eq!(rows_for_store(&store)[0].section, Section::Top);
+        let best = &rows_for_store(&store)[0];
+        assert_eq!(best.section, Section::Top);
+        draw_highlight(&mut store);
+        let first = Some(best.action.clone());
+        assert_eq!(submitted_action(&store, "test123"), first);
+
+        store.palette_search.steer_to(chosen.clone(), 0);
+        draw_highlight(&mut store);
         assert_eq!(submitted_action(&store, "test123"), Some(chosen));
 
         store.axis = AppAxis::YouTube;
