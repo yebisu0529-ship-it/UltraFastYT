@@ -9,7 +9,7 @@
     releasesUrl: 'https://github.com/yebisu0529-ship-it/UltraFastYT/releases',
     issuesUrl: 'https://github.com/yebisu0529-ship-it/UltraFastYT/issues',
     releasesApi: 'https://api.github.com/repos/yebisu0529-ship-it/UltraFastYT/releases?per_page=1',
-    fallbackVersion: 'v0.1.0-alpha.1',
+    fallbackVersion: 'v0.1.0-alpha.3',
     fallbackCover: 'assets/cover.png',
     storageLangKey: 'ultrafastyt_docs_lang',
   });
@@ -1139,7 +1139,7 @@ rytm axis youtube`,
       renderReleaseBadge();
       renderDownloads();
     } catch (_) {
-      // Keep clean v0.1.0-alpha.1 fallback when offline, rate-limited, or before first release.
+      // Keep the fallback version when offline or rate-limited.
     }
   }
 

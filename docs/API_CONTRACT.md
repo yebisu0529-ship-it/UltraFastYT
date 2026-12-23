@@ -49,7 +49,7 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
 - `GET /api/music/cloud/history` -> `{ "tracks": Vec<Track> }`
 
 ## Health, Settings & Audio Output
-- `GET /api/health` -> `{ "ok": true, "version": "0.1.0-alpha.1", "ram_mb": f32, "rustyoutube_compiled": true, "youtube_axis_enabled": true, "axis": "music", "audio_engine": "rust-cpal-symphonia", "can_switch_audio_engine": false }`. The version comes from the running build.
+- `GET /api/health` -> `{ "ok": true, "version": "0.1.0-alpha.3", "ram_mb": f32, "rustyoutube_compiled": true, "youtube_axis_enabled": true, "axis": "music", "audio_engine": "rust-cpal-symphonia", "can_switch_audio_engine": false }`. The version comes from the running build.
   - Only the legacy WebView shell can change playback engine at runtime. Browser-only and GPUI sessions keep their active engine when saving unrelated preferences.
 - `POST /api/system/logs/open` -> `{ "ok": true }`. Shows the folder with the log files (`logs/ultrafastyt.log` and up to four older ones, 2 MB each) in the file manager. Tokens, cookies, and the login and query of web addresses are removed before a line is written.
 - `GET /api/settings` -> `<AppConfig>`
