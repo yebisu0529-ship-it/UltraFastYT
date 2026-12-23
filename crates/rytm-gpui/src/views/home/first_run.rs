@@ -354,7 +354,7 @@ pub(super) fn card(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(13.0))
+                            .text_size(px(14.0))
                             .line_height(px(20.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.foreground))

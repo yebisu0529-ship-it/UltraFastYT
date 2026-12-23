@@ -302,7 +302,7 @@ pub fn music_loading_card(
                 .gap_0p5()
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.foreground))
                         .child(title.into()),
@@ -585,7 +585,7 @@ pub fn youtube_skeleton_grid(
                         .child(cinema_dots_indicator(phase, palette.accent))
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.foreground))
                                 .child(headline),

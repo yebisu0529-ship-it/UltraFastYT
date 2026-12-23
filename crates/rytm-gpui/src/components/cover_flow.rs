@@ -1688,7 +1688,7 @@ pub(crate) fn render_with_visualizer(
                 .child(
                     div()
                         .flex_none()
-                        .text_size(px(10.0))
+                        .text_size(px(12.0))
                         .font_semibold()
                         .text_color(rgb(p.accent))
                         .child(kicker),
@@ -1696,7 +1696,7 @@ pub(crate) fn render_with_visualizer(
                 .child(
                     div()
                         .flex_none()
-                        .text_size(px(10.0))
+                        .text_size(px(12.0))
                         .text_color(rgb(p.muted_text))
                         .child("·"),
                 )
@@ -1781,7 +1781,7 @@ pub(crate) fn render_with_visualizer(
             })
             .child(
                 div()
-                    .text_size(px(10.0))
+                    .text_size(px(12.0))
                     .font_medium()
                     .text_color(rgb(p.muted_text))
                     .child(format!("{idx_display} / {total}")),

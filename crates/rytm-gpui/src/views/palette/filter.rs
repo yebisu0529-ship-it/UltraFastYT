@@ -192,7 +192,7 @@ pub(super) fn bar(
                 .flex_none()
                 .items_center()
                 .gap(px(space::S))
-                .px(px(space::M))
+                .px(px(space::S + space::M))
                 .py(px(space::S))
                 .children(chips.iter().map(|entry| {
                     let Chip {

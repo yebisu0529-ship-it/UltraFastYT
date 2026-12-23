@@ -166,7 +166,7 @@ pub(super) fn summary_pill(
         .flex()
         .items_center()
         .font(chord_font())
-        .text_size(px(11.0))
+        .text_size(px(12.0))
         .font_medium()
         .font_features(tabular_nums())
         .text_color(rgb(p.secondary_text))
@@ -538,7 +538,7 @@ fn render_line(
                 .min_w_0()
                 .pt(px(8.0))
                 .truncate()
-                .text_size(px(11.0))
+                .text_size(px(12.0))
                 .font_semibold()
                 .text_color(rgb(p.accent))
                 .child(line.section_label.to_uppercase()),

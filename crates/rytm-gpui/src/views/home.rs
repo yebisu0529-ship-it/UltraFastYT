@@ -886,7 +886,7 @@ fn render_track_card(
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .child(div().text_size(px(11.0)).text_color(fg_muted).child(dur))
+                    .child(div().text_size(px(12.0)).text_color(fg_muted).child(dur))
                     .child(render_active_waveform_pill(
                         "home-card-wf-pill",
                         "home-card-sparkline",
@@ -895,7 +895,7 @@ fn render_track_card(
                         palette,
                     ))
             } else {
-                div().text_size(px(11.0)).text_color(fg_muted).child(dur)
+                div().text_size(px(12.0)).text_color(fg_muted).child(dur)
             })
             .child(
                 div()
@@ -1710,8 +1710,8 @@ pub fn render(
                                 )
                                 .child(
                                     credit
-                                        .text_size(px(13.0))
-                                        .line_height(px(18.0))
+                                        .text_size(px(14.0))
+                                        .line_height(px(20.0))
                                         .text_color(fg_sec),
                                 ),
                         )

@@ -396,8 +396,8 @@ pub(super) fn render_compact_track(
                         .gap(px(2.0))
                         .child(
                             div()
-                                .text_size(px(18.0))
-                                .line_height(px(24.0))
+                                .text_size(px(if art_px >= 80.0 { 24.0 } else { 16.0 }))
+                                .line_height(px(if art_px >= 80.0 { 32.0 } else { 24.0 }))
                                 .font_semibold()
                                 .truncate()
                                 .child(title),

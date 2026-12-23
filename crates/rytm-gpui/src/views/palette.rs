@@ -37,9 +37,9 @@ use links::{LinkQuery, Unsupported};
 pub(crate) use rows::PlaylistSearchKeys;
 use rows::{Action, Listing, ResultRow, Section, filter_for, find_track, video_results};
 
-const TITLEBAR_HEIGHT: f32 = 48.0;
-const PANEL_TOP: f32 = TITLEBAR_HEIGHT + space::L;
-const PANEL_BOTTOM: f32 = space::XXL;
+const PANEL_TOP: f32 = crate::components::titlebar::TITLEBAR_HEIGHT + space::L;
+/// The panel ends above the dock instead of cutting through its buttons.
+const PANEL_BOTTOM: f32 = 72.0 + space::L;
 const SEARCH_HEADER: f32 = 64.0;
 const RESULTS_PADDING: f32 = 16.0;
 const SECTION_HEIGHT: f32 = 32.0;
@@ -1170,7 +1170,9 @@ fn search_view(
                     .flex()
                     .items_center()
                     .gap_2()
-                    .p_3()
+                    .py(px(space::M))
+                    .pl(px(if inline { space::M } else { space::S }))
+                    .pr(px(space::M))
                     .map(|header| match glass {
                         Some(mode) => glass_plate(header, mode, &palette, Surface::Chrome)
                             .rounded_xl()
@@ -1184,6 +1186,8 @@ fn search_view(
                                 .large()
                                 .prefix(icon(IconName::Search))
                                 .cleanable(true)
+                                // In the panel it is the only field and has the caret.
+                                .appearance(inline)
                                 .aria_label(app.store.tr(Text::SearchOrPaste)),
                         ),
                     )
@@ -1426,7 +1430,8 @@ mod tests {
         let rows = (0..6).map(song_row).collect::<Vec<_>>();
         assert_eq!(panel_height(&rows[..2], &[], false, false, 1000.), 208.);
         assert_eq!(panel_height(&rows, &[], false, false, 1000.), 400.);
-        assert_eq!(panel_height(&rows, &[], false, false, 400.), 304.);
+        // 400 less the title bar, the dock and the air around the panel holds two rows.
+        assert_eq!(panel_height(&rows, &[], false, false, 400.), 208.);
         let mut top = song_row(0);
         top.section = Section::Top;
         assert_eq!(panel_height(&[top], &[], false, false, 1000.), 200.);

@@ -73,7 +73,7 @@ fn bars(offer: &EqOffer, app: &UltraFastApp) -> Div {
                 .flex_col()
                 .items_center()
                 .gap(px(2.))
-                .child(div().text_size(px(10.)).text_color(fill).child(number))
+                .child(div().text_size(px(11.)).text_color(fill).child(number))
                 .child(div().h(px(28.)).flex().items_end().child(
                     div().rounded_t_md().w(px(10.)).bg(fill).h(px(if gain > 0. {
                         height
@@ -91,7 +91,7 @@ fn bars(offer: &EqOffer, app: &UltraFastApp) -> Div {
                 ))
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(11.))
                         .text_color(rgb(p.secondary_text))
                         .child(label),
                 )
