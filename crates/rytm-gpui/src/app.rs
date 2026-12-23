@@ -488,6 +488,13 @@ pub enum Overlay {
     NewPlaylist,
 }
 
+impl Overlay {
+    /// At the side of the window, where it can stay open. The others are dialogs.
+    fn is_drawer(self) -> bool {
+        matches!(self, Self::Copilot | Self::Queue)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Control {
     pub id: &'static str,
@@ -882,7 +889,7 @@ impl UltraFastApp {
         if self.store.mini_mode || self.watching_video() || !self.show_sidebar() {
             return None;
         }
-        side_pane_width(self.overlay()?, f32::from(window.viewport_size().width))
+        side_pane_width(self.open_drawer()?, f32::from(window.viewport_size().width))
     }
 
     pub(crate) fn is_effectively_visible(&self) -> bool {
@@ -1267,7 +1274,7 @@ impl UltraFastApp {
                 self.remember_stage(cx);
             }
             ControlAction::Toggle(Overlay::Queue) | ControlAction::CloseOverlay
-                if self.store.queue_open =>
+                if self.overlay() == Some(Overlay::Queue) =>
             {
                 if views::stage::can_dock_queue(&self.store, window) {
                     self.store.stage_queue_open = false;
@@ -1280,7 +1287,7 @@ impl UltraFastApp {
             {
                 self.store.stage_queue_open =
                     self.overlay().is_some() || !self.store.stage_queue_open;
-                self.set_overlay(None);
+                self.close_overlays();
                 self.window_focus.focus(window, cx);
             }
             ControlAction::Toggle(Overlay::HardwareSetup) if !self.store.hardware_setup_open => {
@@ -1325,7 +1332,7 @@ impl UltraFastApp {
     /// Copilot drawer sits beside the page and stays.
     pub(crate) fn uncover_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.store.close_popovers();
-        if self.page_covered() {
+        while self.page_covered(window) {
             self.set_overlay(None);
         }
         if self.store.mini_mode {
@@ -1334,9 +1341,14 @@ impl UltraFastApp {
         cx.notify();
     }
 
-    fn page_covered(&self) -> bool {
+    fn page_covered(&self, window: &Window) -> bool {
+        !self.page_in_view(window) && self.overlay() != Some(Overlay::Copilot)
+    }
+
+    /// Nothing lies over the page. A drawer beside it leaves the page and its keys alone.
+    fn page_in_view(&self, window: &Window) -> bool {
         self.overlay()
-            .is_some_and(|overlay| overlay != Overlay::Copilot)
+            .is_none_or(|top| top.is_drawer() && self.side_pane(window).is_some())
     }
 
     /// Walks the pages from a key or a mouse button. Going back first closes what covers the
@@ -1346,10 +1358,10 @@ impl UltraFastApp {
             return;
         }
         match step {
-            Step::Back if self.page_covered() => {
+            Step::Back if self.page_covered(window) => {
                 self.dispatch(ControlAction::CloseOverlay, window, cx);
             }
-            Step::Forward if self.page_covered() => {}
+            Step::Forward if self.page_covered(window) => {}
             Step::Back => {
                 navigation::go_back(self, window, cx);
             }
@@ -1891,13 +1903,16 @@ impl UltraFastApp {
         );
     }
 
+    /// What is on top: a dialog before the drawer it was opened from.
     fn overlay(&self) -> Option<Overlay> {
+        self.dialog().or_else(|| self.open_drawer())
+    }
+
+    fn dialog(&self) -> Option<Overlay> {
         [
-            (self.store.copilot_open, Overlay::Copilot),
             (self.store.palette_open, Overlay::Palette),
             (self.store.settings_open, Overlay::Settings),
             (self.store.shortcuts_open, Overlay::Shortcuts),
-            (self.store.queue_open, Overlay::Queue),
             (self.store.hardware_setup_open, Overlay::HardwareSetup),
             (self.new_playlist.is_some(), Overlay::NewPlaylist),
         ]
@@ -1905,6 +1920,22 @@ impl UltraFastApp {
         .find_map(|(open, overlay)| open.then_some(overlay))
     }
 
+    fn open_drawer(&self) -> Option<Overlay> {
+        if self.store.copilot_open {
+            Some(Overlay::Copilot)
+        } else {
+            self.store.queue_open.then_some(Overlay::Queue)
+        }
+    }
+
+    fn close_overlays(&mut self) {
+        while self.overlay().is_some() {
+            self.set_overlay(None);
+        }
+    }
+
+    /// Opens one of them, or takes away the one on top. A dialog leaves the drawer below it open,
+    /// so the queue is still there after a search.
     fn set_overlay(&mut self, overlay: Option<Overlay>) {
         if self.overlay() != overlay {
             self.last_ui_controls = None;
@@ -1912,11 +1943,13 @@ impl UltraFastApp {
         if overlay == Some(Overlay::HardwareSetup) && !self.store.hardware_setup_open {
             self.store.hardware_setup_session = self.store.hardware_setup_session.wrapping_add(1);
         }
-        self.store.copilot_open = overlay == Some(Overlay::Copilot);
+        if overlay.map_or(self.dialog().is_none(), Overlay::is_drawer) {
+            self.store.copilot_open = overlay == Some(Overlay::Copilot);
+            self.store.queue_open = overlay == Some(Overlay::Queue);
+        }
         self.store.palette_open = overlay == Some(Overlay::Palette);
         self.store.settings_open = overlay == Some(Overlay::Settings);
         self.store.shortcuts_open = overlay == Some(Overlay::Shortcuts);
-        self.store.queue_open = overlay == Some(Overlay::Queue);
         self.store.hardware_setup_open = overlay == Some(Overlay::HardwareSetup);
         if overlay != Some(Overlay::NewPlaylist) {
             self.new_playlist = None;
@@ -1924,7 +1957,7 @@ impl UltraFastApp {
     }
 
     pub(crate) fn show_new_playlist(&mut self, dialog: NewPlaylist) {
-        self.set_overlay(None);
+        self.set_overlay(Some(Overlay::NewPlaylist));
         self.new_playlist = Some(dialog);
     }
 
@@ -2213,7 +2246,7 @@ impl UltraFastApp {
             return;
         }
         if primary && mods.shift {
-            if key.key.eq_ignore_ascii_case("c") && self.overlay().is_none() {
+            if key.key.eq_ignore_ascii_case("c") && self.page_in_view(window) {
                 if !event.is_held {
                     self.copy_playback_link(cx);
                 }
@@ -2248,7 +2281,7 @@ impl UltraFastApp {
                 },
             )
         };
-        if modifier == Modifier::None && key_name == "/" && self.overlay().is_none() {
+        if modifier == Modifier::None && key_name == "/" && self.page_in_view(window) {
             if !event.is_held {
                 self.dispatch(ControlAction::Toggle(Overlay::Palette), window, cx);
             }
@@ -2261,7 +2294,7 @@ impl UltraFastApp {
             cx.stop_propagation();
             return;
         }
-        if key_name == "v" && modifier == Modifier::None && self.overlay().is_none() {
+        if key_name == "v" && modifier == Modifier::None && self.page_in_view(window) {
             if !event.is_held {
                 self.open_current_video(window, cx);
             }
@@ -2369,7 +2402,7 @@ impl UltraFastApp {
                 set_topmost(window, self.store.mini_mode);
                 let closes_first_run_setup = self.overlay() == Some(Overlay::HardwareSetup)
                     && !self.store.config.hardware_setup_completed;
-                self.set_overlay(None);
+                self.close_overlays();
                 if closes_first_run_setup {
                     self.dismiss_hardware_setup(cx);
                 }
@@ -2771,7 +2804,7 @@ impl UltraFastApp {
     /// The Copilot or the queue. It stands beside the page or lies over it, see
     /// [`Self::side_pane`], and leaves the title bar and the dock alone.
     fn drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        match self.overlay()? {
+        match self.open_drawer()? {
             Overlay::Copilot => Some(views::copilot::render(self, window, cx).into_any_element()),
             Overlay::Queue => Some(self.queue_drawer(window, cx)),
             _ => None,
