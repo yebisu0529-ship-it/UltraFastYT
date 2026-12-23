@@ -265,7 +265,7 @@ rytm axis youtube`,
         'UltraFastYT は開発初期のアルファ版です。現在使える機能と、改善中の領域・注意点をまとめています。',
       alphaNowTitle: '現在できること',
       alphaNow1:
-        '高音質な YouTube Music ネイティブ再生（48 kHz Opus・WASAPI Exclusive・10バンド EQ）',
+        '高音質な YouTube Music ネイティブ再生（48 kHz Opus・WASAPI Exclusive・10バンド EQ）。聴き終えると似た曲が続き、アーティストやアルバムのページも開けます',
       alphaNow2:
         '4K 同期 YouTube Cinema 視聴（V で Cinema・Shift+M で Music へ瞬時切替、M はミュート、Shorts は既定オフ）',
       alphaNow3:
@@ -309,7 +309,7 @@ rytm axis youtube`,
         'YouTube Music（rytm）と最大 2160p（H.264 / VP9 / AV1）の YouTube Cinema（ryt）を V（Cinema）／Shift+M（Music）で瞬時に切り替えられます（M はミュート）。再生位置・キュー・A-B ループを保ったまま移行でき、Shorts は既定で非表示です。',
       feat3Title: '3カラム同期歌詞 & 公式 MV',
       feat3Desc:
-        'LRCLIB とネイティブ歌詞、再生キュー、ミュート公式 MV を 3 カラムで見やすく並べます。0.1秒刻みの同期調整（Shiftで0.5秒）、文字サイズ変更、SponsorBlock スキップにも対応します。',
+        'LRCLIB とネイティブ歌詞、再生キュー、ミュート公式 MV を 3 カラムで見やすく並べます。0.1秒刻みの同期調整（Shiftで0.5秒）や文字サイズの変更もできます。歌詞のない曲ではコード譜を表示できます（PC内で動く解析エンジンを別途導入）。',
       feat4Title: '10バンド EQ & 速度・音圧制御',
       feat4Desc:
         '音程を保つ WSOLA 速度変更と、5 Hz DC ブロッカー付きの 64-bit 10バンド PEQ を内蔵しています。BS2B クロスフィード、EBU R128 LUFS メーター、-1.0 dBTP リミッターも備えます。',
@@ -318,7 +318,7 @@ rytm axis youtube`,
         'Ctrl+J の AI Copilot や JSON-RPC 2.0 MCP サーバー（21 ツール・4 リソース）から再生・検索・EQ を操作できます。--no-ui-tools ヘッドレス制御に加え、Codex CLI・Ollama・OpenRouter OAuth に対応します。',
       feat6Title: '軽快な単一バイナリ（Win / Mac / Linux）',
       feat6Desc:
-        'DirectX 11 / Metal / Vulkan 描画のネイティブ GPU デスクトップアプリとして動作します。ホーム画面は 127.4 MB（WebView 子プロセス 0、従来 WebView2 比 72% 削減）で、SQLite WAL キャッシュやメディアキー（SMTC）にも対応します。',
+        'DirectX 11 / Metal / Vulkan 描画のネイティブ GPU デスクトップアプリとして動作します。ホーム画面を開いたときのメモリは 51〜135 MB（まっさらな状態〜曲の多いライブラリ）で、同じ PC の Chrome で開いた YouTube Music（325〜352 MB）の半分以下です。SQLite WAL キャッシュやメディアキー（SMTC）にも対応します。',
       downloadSectionTitle: '全 OS バイナリ & SHA-256',
       downloadSectionLead:
         'Full 版（Music + 4K Cinema）と Music 専用版のビルド済みアーカイブ、検証用 SHA256SUMS.txt を GitHub Pre-release で公開しています。',
@@ -410,7 +410,7 @@ rytm axis youtube`,
         'UltraFastYT is in early alpha. Here is a clear snapshot of what works today, what is being polished, and current caveats.',
       alphaNowTitle: 'Working Now',
       alphaNow1:
-        'Hi-fi native YouTube Music playback (48 kHz Opus, WASAPI Exclusive, 10-band EQ)',
+        'Hi-fi native YouTube Music playback (48 kHz Opus, WASAPI Exclusive, 10-band EQ). Similar songs follow your picks, and artists and albums have their own pages',
       alphaNow2:
         '4K synced YouTube Cinema with instant V (Cinema) / Shift+M (Music) handoff (M mutes) and Shorts hidden by default',
       alphaNow3:
@@ -454,7 +454,7 @@ rytm axis youtube`,
         'Switch between YouTube Music (rytm) and 2160p H.264 / VP9 / AV1 YouTube Cinema (ryt) with V (Cinema) and Shift+M (Music), while M toggles mute. Playback position, queue, and A-B loops stay synced while Shorts remain hidden by default.',
       feat3Title: '3-Column Synced Lyrics & MV',
       feat3Desc:
-        'Pairs synchronized LRCLIB and native lyrics beside the playback queue and an opt-in muted Official MV. Adjust timing in 0.1s steps (0.5s with Shift). Includes font scaling, Focus mode, and SponsorBlock skipping.',
+        'Pairs synchronized LRCLIB and native lyrics beside the playback queue and an opt-in muted Official MV. Adjust timing in 0.1s steps (0.5s with Shift). A song without lyrics can show its chords instead, read by an optional engine that runs on your PC.',
       feat4Title: '10-Band EQ, Tempo & Loudness',
       feat4Desc:
         'Changes playback speed without pitch drift via WSOLA alongside a 64-bit 10-band PEQ and 5 Hz DC blocker. Also includes BS2B crossfeed, EBU R128 LUFS metering, and a -1.0 dBTP True-Peak limiter.',
@@ -463,7 +463,7 @@ rytm axis youtube`,
         'Control playback, search, playlists, and EQ from the Ctrl+J AI Copilot or the 21-tool MCP server. Supports --no-ui-tools headless mode alongside Codex CLI, local Ollama, and OpenRouter PKCE OAuth.',
       feat6Title: 'Lightweight Binary (Win / Mac / Linux)',
       feat6Desc:
-        'Renders natively on DirectX 11, Metal, and Vulkan inside a single binary. Settles at 127.4 MB RAM on Music Home with zero WebView child processes (down 72% from 454.8 MB on legacy WebView2), with SQLite WAL caching and SMTC.',
+        'Renders natively on DirectX 11, Metal, and Vulkan inside a single binary. Music Home uses 51 to 135 MB of memory (fresh install to large library), less than half of YouTube Music in Chrome on the same PC (325 to 352 MB), with SQLite WAL caching and SMTC.',
       downloadSectionTitle: 'All-OS Binaries & SHA-256',
       downloadSectionLead:
         'Prebuilt Full (Music + 4K Cinema) and Music-Only archives with unified SHA256SUMS.txt checksums on GitHub Pre-releases.',
