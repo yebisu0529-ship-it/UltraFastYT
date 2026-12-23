@@ -16,7 +16,10 @@ use super::{
 };
 use crate::{
     app::UltraFastApp,
-    components::names::{self, Credit},
+    components::{
+        names::{self, Credit},
+        parts::SLIM_ROW,
+    },
     i18n::Locale,
     icons::IconName,
     navigation::{self, AlbumVisit, Load, Saved},
@@ -49,7 +52,7 @@ pub fn render(
     let hero = catalog::hero(picture, name, facts(&visit, &look, app, cx), actions, &look);
     let content = div().child(hero);
     let content = match &visit.page {
-        Load::Loading => content.child(catalog::awaited_songs(app, &look, 8)),
+        Load::Loading => content.child(catalog::awaited_songs(app, &look, 8, SLIM_ROW)),
         Load::Failed(failure) => content.child(catalog::failed(
             *failure,
             app.store.t(
@@ -86,14 +89,14 @@ fn facts(
         facts.push(
             div()
                 .flex()
-                .text_size(px(15.0))
-                .line_height(px(22.0))
+                .text_size(px(14.0))
+                .line_height(px(20.0))
                 .text_color(rgb(look.palette.foreground))
                 .child(names::artist_names("album-artists", credit, cx))
                 .into_any_element(),
         );
     } else if loading {
-        facts.push(catalog::awaited_line(app, look, 120.0, 22.0));
+        facts.push(catalog::awaited_line(app, look, 120.0, 20.0));
     }
     let numbers = page.map_or_else(
         || {
@@ -287,6 +290,7 @@ fn songs(
                 track: &row.track,
                 lead: Lead::Number(row.number),
                 line,
+                album: None,
                 playable: row.playable,
             },
             look,
