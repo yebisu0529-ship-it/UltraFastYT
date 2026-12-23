@@ -1,12 +1,11 @@
 //! How Home shares the width it is given between the cover, the text, Quick Picks and the cards.
 
+use crate::components::page::PageFrame;
+
 /// Quick Picks keep this width while they sit beside the hero in one column.
 pub(super) const PICKS_WIDTH: f32 = 380.0;
 /// Quick Picks fill their columns from top to bottom.
 pub(super) const PICKS_PER_COLUMN: usize = 4;
-pub(super) const PICKS_GAP: f32 = 8.0;
-/// Space between the hero and Quick Picks, and between cards.
-pub(super) const GAP: f32 = 16.0;
 /// Room on every side of the hero cover. The particles around the cover reach this far, so it
 /// stays the same in every window.
 pub(super) const HERO_PADDING: f32 = 20.0;
@@ -16,31 +15,28 @@ pub(super) const HERO_GAP: f32 = 20.0;
 const HERO_MIN_WIDTH: f32 = 470.0;
 /// The hero gives way to another column of Quick Picks down to this width. A song to press is
 /// worth more than an empty card.
-const HERO_BESIDE_COLUMNS: f32 = 560.0;
+const HERO_BESIDE_COLUMNS: f32 = 480.0;
 const HERO_MAX_WIDTH: f32 = 760.0;
-const LARGE_HERO_FROM: f32 = 680.0;
+const LARGE_HERO_FROM: f32 = 600.0;
 const MAX_PICK_COLUMNS: usize = 4;
-const PICK_COLUMN_MIN: f32 = 340.0;
-/// Padding and border of the Quick Picks panel, both sides together.
+const PICK_COLUMN_MIN: f32 = 300.0;
+/// Padding and border of the Quick Picks on glass, both sides together.
 const PICKS_FRAME: f32 = 34.0;
-const CARD_MIN_WIDTH: f32 = 184.0;
+const CARD_MIN_WIDTH: f32 = 176.0;
 const NARROW_CARD_MIN_WIDTH: f32 = 132.0;
-const PADDING: f32 = 24.0;
-const NARROW_PADDING: f32 = 16.0;
 /// Narrower than this, a cover beside the title leaves the title no readable line.
 const PORTRAIT_BELOW: f32 = 374.0;
 const LARGE_COVER_FROM: f32 = 480.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct HomeLayout {
-    /// Page padding on each side.
-    pub padding: f32,
+    pub frame: PageFrame,
     /// The hero puts its cover above its text, and Quick Pick actions get a line of their own.
     pub portrait: bool,
     /// Quick Picks sit under the hero instead of beside it.
     pub stack_picks: bool,
     pub pick_columns: usize,
-    /// Set once Quick Picks have several columns. They take the rest of the row.
+    /// Set once Quick Picks have several columns beside it. They take the rest of the row.
     pub hero_width: Option<f32>,
     pub cover: f32,
     pub title_size: f32,
@@ -51,19 +47,23 @@ pub(super) struct HomeLayout {
 
 impl HomeLayout {
     pub(super) fn new(content_width: f32, picks: usize) -> Self {
-        // The page gives up padding only where the hero would otherwise have to stack.
-        let padding = if content_width - 2.0 * PADDING < PORTRAIT_BELOW {
-            NARROW_PADDING
-        } else {
-            PADDING
-        };
-        let available = content_width - 2.0 * padding;
-        let beside = |columns: usize| available - GAP - picks_width(columns);
-        let pick_columns = (2..=MAX_PICK_COLUMNS.min(picks.div_ceil(PICKS_PER_COLUMN)))
+        let frame = PageFrame::new(content_width);
+        let available = frame.column;
+        let beside = |columns: usize| available - frame.gutter - picks_width(columns, &frame);
+        let stack_picks = available < HERO_MIN_WIDTH + frame.gutter + PICKS_WIDTH;
+        let columns = 2..=MAX_PICK_COLUMNS.min(picks.div_ceil(PICKS_PER_COLUMN));
+        let pick_columns = columns
             .rev()
-            .find(|&columns| beside(columns) >= HERO_BESIDE_COLUMNS)
+            .find(|&columns| {
+                if stack_picks {
+                    available >= picks_width(columns, &frame)
+                } else {
+                    beside(columns) >= HERO_BESIDE_COLUMNS
+                }
+            })
             .unwrap_or(1);
-        let hero_width = (pick_columns > 1).then(|| beside(pick_columns).min(HERO_MAX_WIDTH));
+        let hero_width =
+            (!stack_picks && pick_columns > 1).then(|| beside(pick_columns).min(HERO_MAX_WIDTH));
         let (cover, title_size) = if hero_width.is_some_and(|width| width >= LARGE_HERO_FROM) {
             (212.0, 32.0)
         } else if available >= LARGE_COVER_FROM {
@@ -76,17 +76,17 @@ impl HomeLayout {
         } else {
             CARD_MIN_WIDTH
         };
-        let card_columns = (((available + GAP) / (card_min + GAP)) as usize).max(1);
+        let (card_columns, card_width) = frame.cards(card_min);
         Self {
-            padding,
+            frame,
             portrait: available < PORTRAIT_BELOW,
-            stack_picks: available < HERO_MIN_WIDTH + GAP + PICKS_WIDTH,
+            stack_picks,
             pick_columns,
             hero_width,
             cover,
             title_size,
             card_columns,
-            card_width: ((available + GAP) / card_columns as f32 - GAP).floor(),
+            card_width,
         }
     }
 
@@ -106,8 +106,8 @@ impl HomeLayout {
     }
 }
 
-fn picks_width(columns: usize) -> f32 {
-    PICKS_FRAME + columns as f32 * (PICK_COLUMN_MIN + PICKS_GAP) - PICKS_GAP
+fn picks_width(columns: usize, frame: &PageFrame) -> f32 {
+    PICKS_FRAME + columns as f32 * (PICK_COLUMN_MIN + frame.gutter) - frame.gutter
 }
 
 #[cfg(test)]
@@ -127,11 +127,11 @@ mod tests {
 
     fn hero_text_width(content_width: f32, picks: usize) -> f32 {
         let layout = HomeLayout::new(content_width, picks);
-        let available = content_width - 2.0 * layout.padding;
+        let available = layout.frame.column;
         let hero = match layout.hero_width {
             Some(width) => width,
             None if layout.stack_picks => available,
-            None => available - GAP - PICKS_WIDTH,
+            None => available - layout.frame.gutter - PICKS_WIDTH,
         };
         let inner = hero - 2.0 * HERO_PADDING;
         if layout.portrait {
@@ -172,19 +172,29 @@ mod tests {
         let usual = HomeLayout::new(1_280.0 - sidebar, 12);
         assert_eq!((usual.pick_columns, usual.hero_width), (1, None));
 
-        let wide = HomeLayout::new(2_542.0 - sidebar, 12);
-        assert_eq!(wide.pick_columns, 3, "all twelve picks are in reach");
-        assert_eq!(wide.hero_width, Some(HERO_MAX_WIDTH));
-        assert_eq!(HomeLayout::new(2_542.0 - sidebar, 20).pick_columns, 4);
-        assert_eq!(HomeLayout::new(2_542.0 - sidebar, 3).pick_columns, 1);
+        let full_hd = HomeLayout::new(1_920.0 - sidebar, 12);
+        assert_eq!(full_hd.pick_columns, 3, "all twelve picks are in reach");
+        assert!(full_hd.hero_width >= Some(LARGE_HERO_FROM));
+        assert_eq!(HomeLayout::new(1_536.0 - sidebar, 12).pick_columns, 2);
+        assert_eq!(HomeLayout::new(1_920.0 - sidebar, 3).pick_columns, 1);
+
+        let half_of_full_hd = HomeLayout::new(960.0 - sidebar, 12);
+        assert!(half_of_full_hd.stack_picks);
+        assert_eq!(
+            half_of_full_hd.pick_columns, 2,
+            "eight picks under the hero"
+        );
 
         for width in widths() {
             let layout = HomeLayout::new(width, 20);
             let Some(hero) = layout.hero_width else {
                 continue;
             };
-            let panel = width - 2.0 * layout.padding - GAP - hero;
-            assert!(panel >= picks_width(layout.pick_columns), "{width}px");
+            let panel = layout.frame.column - layout.frame.gutter - hero;
+            assert!(
+                panel >= picks_width(layout.pick_columns, &layout.frame),
+                "{width}px"
+            );
         }
     }
 
@@ -192,9 +202,9 @@ mod tests {
     fn cards_fill_the_row_and_no_shelf_ends_in_a_mostly_empty_one() {
         for width in widths() {
             let layout = HomeLayout::new(width, 12);
-            let available = width - 2.0 * layout.padding;
+            let available = layout.frame.column;
             let columns = layout.card_columns as f32;
-            let row = columns * layout.card_width + (columns - 1.0) * GAP;
+            let row = columns * layout.card_width + (columns - 1.0) * layout.frame.gutter;
             assert!(row <= available && available - row < columns, "{width}px");
             for cards in 0..=12 {
                 let shown = layout.shelf_len(cards);

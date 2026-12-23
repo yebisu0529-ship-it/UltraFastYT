@@ -4,9 +4,8 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window,
-    div, img, prelude::FluentBuilder as _, px, rgb,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use rytm_core::{DiscoveryFeed, DiscoveryTrack, PopularMix, Track};
 use rytm_server::EnqueueRequest;
@@ -14,8 +13,10 @@ use rytm_server::EnqueueRequest;
 use crate::{
     app::UltraFastApp,
     components::{
-        SHORTCUT_CONTEXT, loading,
+        loading,
         names::artist_names,
+        page::{PageFrame, PageHeader, page_button, space},
+        parts::{self, caption, chip, heading, main_button, picture, play_disc, segment, segments},
         track_menu::{TrackMenuExt as _, TrackPlace},
     },
     glass::glass_mode,
@@ -190,36 +191,17 @@ fn finish_discover(
     false
 }
 
-fn chip(text: impl Into<SharedString>, color: Rgba, fill: Rgba) -> Div {
-    div()
-        .min_w_0()
-        .px_1p5()
-        .py(px(1.0))
-        .rounded_full()
-        .bg(fill)
-        .text_xs()
-        .text_color(color)
-        .truncate()
-        .child(text.into())
-}
+/// Room for a cover, two names and what can be done with the song.
+const PICK_CARD: f32 = 280.0;
+const PICK_COVER: f32 = 56.0;
+const MIX_CARD: f32 = 176.0;
 
-fn cover(url: Option<String>, glyph: IconName, glyph_size: f32, quiet: Rgba) -> AnyElement {
-    match url {
-        Some(url) => img(url)
-            .size_full()
-            .object_fit(ObjectFit::Cover)
-            .into_any_element(),
-        None => icon(glyph)
-            .size(px(glyph_size))
-            .text_color(quiet)
-            .into_any_element(),
-    }
-}
-
+/// A song somebody may not know: its cover and names, and why it is here.
 fn pick_card(
     idx: usize,
     pick: DiscoveryTrack,
     loaded: bool,
+    width: f32,
     style: SongStyle<'_>,
     app: &UltraFastApp,
     cx: &mut Context<UltraFastApp>,
@@ -227,111 +209,99 @@ fn pick_card(
     const GROUP: &str = "discover-pick";
     let palette = style.palette;
     let accent = rgb(palette.accent);
-    let bg_hover = rgb(palette.hover);
     let because = picked_because(&pick.reason, style.locale);
-    let art = sized_cover_url(&pick.track.thumbnail_url, 52.0, style.scale);
+    let art = sized_cover_url(&pick.track.thumbnail_url, PICK_COVER, style.scale);
     let track = Rc::new(pick.track);
     let actions = song_actions("disc", idx, &track, style, cx);
     let press = track.clone();
-    div()
-        .id(("discover-track-card", idx))
-        .key_context(SHORTCUT_CONTEXT)
-        .group(GROUP)
-        .relative()
-        .w(px(316.0))
-        .p_3()
-        .rounded(px(palette.radius_large.max(10) as f32))
-        .bg(rgb(palette.elevated))
-        .border_1()
-        .border_color(if loaded { accent } else { rgb(palette.border) })
-        .flex()
-        .flex_col()
-        .gap_2()
-        .cursor_pointer()
-        .hover(move |s| s.bg(bg_hover.alpha(0.75)))
-        .on_click(cx.listener(move |app, _, _, cx| activate(app, &press, cx)))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2p5()
-                .child(
-                    div()
-                        .size(px(52.0))
-                        .flex_none()
-                        .rounded(px(8.0))
-                        .overflow_hidden()
-                        .bg(rgb(palette.well))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(cover(art, IconName::Disc3, 18.0, rgb(palette.muted_text))),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if loaded {
-                                    accent
-                                } else {
-                                    rgb(palette.foreground)
-                                })
-                                .truncate()
-                                .child(track.title.clone()),
-                        )
-                        .child(
-                            artist_names(("discover-artist", idx), &*track, cx)
-                                .text_xs()
-                                .text_color(rgb(palette.muted_text)),
-                        ),
-                ),
-        )
-        .when(pick.is_new_artist || because.is_some(), |card| {
-            card.child(
+    let new_artist = pick
+        .is_new_artist
+        .then(|| tr_pair(style.locale, "New artist", "初めてのアーティスト"));
+    parts::card(
+        ("discover-track-card", idx),
+        GROUP,
+        width,
+        loaded,
+        palette,
+        style.glass,
+    )
+    .flex_row()
+    .items_center()
+    .gap(px(space::M))
+    .on_click(cx.listener(move |app, _, _, cx| activate(app, &press, cx)))
+    .child(
+        div()
+            .flex_none()
+            .w(px(PICK_COVER))
+            .child(picture(art, IconName::Disc3, palette)),
+    )
+    .child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .when(pick.is_new_artist, |chips| {
-                        let label = tr_pair(style.locale, "New artist", "初めてのアーティスト");
-                        chips.child(chip(label, accent, accent.alpha(0.18)).flex_none())
+                    .text_sm()
+                    .line_height(px(20.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if loaded {
+                        accent
+                    } else {
+                        rgb(palette.foreground)
                     })
-                    .when_some(because, |chips, because| {
-                        chips.child(chip(
-                            because,
-                            rgb(palette.secondary_text),
-                            rgb(palette.panel),
-                        ))
-                    }),
+                    .truncate()
+                    .child(track.title.clone()),
             )
-        })
-        .child(
-            over_the_text(actions, GROUP, style)
-                .top(px(24.0))
-                .right(px(10.0)),
-        )
-        .track_menu(&track, TrackPlace::Recommendation, app, cx)
+            .child(
+                artist_names(("discover-artist", idx), &*track, cx)
+                    .text_xs()
+                    .line_height(px(space::L))
+                    .text_color(rgb(palette.secondary_text)),
+            )
+            .when(new_artist.is_some() || because.is_some(), |names| {
+                names.child(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .gap(px(space::S))
+                        .text_xs()
+                        .line_height(px(space::L))
+                        .children(
+                            new_artist
+                                .map(|label| div().flex_none().text_color(accent).child(label)),
+                        )
+                        .children(because.map(|because| {
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(palette.muted_text))
+                                .child(because)
+                        })),
+                )
+            }),
+    )
+    .child(
+        over_the_text(actions, GROUP, style)
+            .top_0()
+            .bottom_0()
+            .right_0(),
+    )
+    .track_menu(&track, TrackPlace::Recommendation, app, cx)
 }
 
 fn mix_card(
     idx: usize,
     mix: PopularMix,
+    width: f32,
     style: SongStyle<'_>,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
     let palette = style.palette;
     let accent = rgb(palette.accent);
     let accent2 = rgb(palette.secondary_accent);
-    let bg_hover = rgb(palette.hover);
-    let quiet = rgb(palette.muted_text);
-    let art = sized_cover_url(&mix.thumbnail_url, 188.0, style.scale);
+    let art = sized_cover_url(&mix.thumbnail_url, width, style.scale);
     let unheard = mix.unheard_ratio.map(|ratio| {
         let percent = (ratio * 100.0).clamp(0.0, 100.0);
         match style.locale {
@@ -340,77 +310,34 @@ fn mix_card(
         }
     });
     let mood = mood_name(&mix.mood, style.locale);
-    let (title, subtitle) = (mix.title.clone(), catalog::subtitle(&mix.subtitle));
-    div()
-        .id(("discover-mix-card", idx))
-        .key_context(SHORTCUT_CONTEXT)
-        .w(px(208.0))
-        .p_2p5()
-        .rounded(px(palette.radius_large.max(10) as f32))
-        .bg(rgb(palette.elevated))
-        .border_1()
-        .border_color(rgb(palette.border))
-        .flex()
-        .flex_col()
-        .gap_2()
-        .cursor_pointer()
-        .hover(move |s| s.bg(bg_hover.alpha(0.75)).border_color(accent.alpha(0.6)))
-        .on_click(cx.listener(move |app, _, _, cx| play_mix(app, mix.clone(), cx)))
-        .child(
+    let line = catalog::subtitle(&mix.subtitle);
+    let words = caption(
+        mix.title.clone(),
+        (!line.is_empty()).then(|| line.into()),
+        palette,
+    );
+    parts::card(
+        ("discover-mix-card", idx),
+        "discover-mix",
+        width,
+        false,
+        palette,
+        style.glass,
+    )
+    .on_click(cx.listener(move |app, _, _, cx| play_mix(app, mix.clone(), cx)))
+    .child(picture(art, IconName::Radio, palette).child(play_disc(palette)))
+    .child(words)
+    .when(mood.is_some() || unheard.is_some(), |card| {
+        card.child(
             div()
-                .relative()
-                .w_full()
-                .aspect_square()
-                .rounded(px(6.0))
-                .overflow_hidden()
-                .bg(rgb(palette.well))
                 .flex()
                 .items_center()
-                .justify_center()
-                .child(cover(art, IconName::Radio, 24.0, quiet))
-                .child(
-                    div()
-                        .absolute()
-                        .bottom_2()
-                        .right_2()
-                        .size(px(28.0))
-                        .rounded_full()
-                        .bg(accent)
-                        .text_color(rgb(palette.on_accent))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(IconName::Play).size(px(12.0))),
-                ),
-        )
-        .child(
-            div()
+                .gap(px(space::S))
                 .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.foreground))
-                .truncate()
-                .child(title),
+                .children(mood.map(|mood| div().text_color(accent2).child(mood)))
+                .children(unheard.map(|unheard| div().text_color(accent).child(unheard))),
         )
-        .when(!subtitle.is_empty(), |card| {
-            card.child(div().text_xs().text_color(quiet).truncate().child(subtitle))
-        })
-        .when(mood.is_some() || unheard.is_some(), |card| {
-            card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .children(mood.map(|mood| chip(mood, accent2, accent2.alpha(0.16))))
-                    .children(unheard.map(|unheard| {
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(accent)
-                            .child(unheard)
-                    })),
-            )
-        })
+    })
 }
 
 pub fn render(
@@ -431,12 +358,9 @@ pub fn render(
     let on_accent = rgb(palette.on_accent);
     let bg_elevated = rgb(palette.elevated);
     let bg_panel = rgb(palette.panel);
-    let bg_well = rgb(palette.well);
     let bg_hover = rgb(palette.hover);
     let border = rgb(palette.border);
     let fg = rgb(palette.foreground);
-    let fg_sec = rgb(palette.secondary_text);
-    let fg_muted = rgb(palette.muted_text);
     let radius_sm = px(palette.radius.max(6) as f32);
     let radius_lg = px(palette.radius_large.max(10) as f32);
 
@@ -472,212 +396,110 @@ pub fn render(
         });
 
     let other_songs = app.store.t("Show other songs", "ほかの曲を見る");
-    let header = div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(
+    let frame = PageFrame::new(app.content_width(window));
+    let header = PageHeader::new(app.store.t("Discover", "ディスカバリー"), &palette)
+        .beside(excluded_note.map(|note| {
             div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xl()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(fg)
-                                .child(app.store.t("Discover", "ディスカバリー")),
-                        )
-                        .when_some(excluded_note, |r, note| {
-                            r.child(
-                                div()
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .bg(accent2.alpha(0.16))
-                                    .text_xs()
-                                    .text_color(accent2)
-                                    .child(note),
-                            )
-                        }),
-                )
-                .child(div().text_xs().text_color(fg_muted).child(app.store.t(
-                    "Songs you haven't heard yet and artists new to you",
-                    "まだ聴いていない曲や、初めてのアーティストに出会えます",
-                ))),
-        )
-        .child(
-            div()
-                .id("discover-reroll-btn")
-                .key_context(SHORTCUT_CONTEXT)
-                .h(px(32.0))
-                .px_3p5()
+                .px_2()
+                .py(px(2.0))
                 .rounded_full()
-                .bg(accent)
-                .text_color(on_accent)
+                .bg(accent2.alpha(0.16))
                 .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .cursor_pointer()
-                .hover(|s| s.opacity(0.9))
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.store.discover_reroll = app.store.discover_reroll.wrapping_add(1);
-                    fetch_discover(app, cx);
-                    cx.notify();
-                }))
-                .child(icon(IconName::RefreshCw).size(px(13.0)))
-                .child(other_songs),
+                .text_color(accent2)
+                .child(note)
+        }))
+        .line(Some(app.store.t(
+            "Songs you haven't heard yet and artists new to you",
+            "まだ聴いていない曲や、初めてのアーティストに出会えます",
+        )))
+        .action(
+            main_button(
+                "discover-reroll-btn",
+                IconName::RefreshCw,
+                other_songs,
+                &palette,
+            )
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.store.discover_reroll = app.store.discover_reroll.wrapping_add(1);
+                fetch_discover(app, cx);
+                cx.notify();
+            })),
         );
 
     let controls_row = div()
         .flex()
         .flex_wrap()
         .items_center()
-        .justify_between()
-        .gap_3()
+        .gap(px(space::M))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .p_1()
-                .rounded(radius_sm)
-                .bg(bg_well)
-                .border_1()
-                .border_color(border)
-                .gap_1()
-                .children(MODES.iter().enumerate().map(|(idx, (key, en, ja))| {
-                    let active = mode == *key;
-                    let key_owned = (*key).to_string();
-                    let label = app.store.t(en, ja);
-                    div()
-                        .id(("discover-mode", idx))
-                        .key_context(SHORTCUT_CONTEXT)
-                        .h(px(28.0))
-                        .px_3()
-                        .rounded(px(5.0))
-                        .bg(if active {
-                            bg_elevated
-                        } else {
-                            gpui::transparent_black().into()
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            accent.alpha(0.7)
-                        } else {
-                            gpui::transparent_black().into()
-                        })
-                        .text_xs()
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active { accent } else { fg_sec })
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(fg))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.store.discover_mode = key_owned.clone();
-                            fetch_discover(app, cx);
-                            cx.notify();
-                        }))
-                        .child(label)
-                })),
-        )
-        .child(
-            div()
-                .id("discover-new-artists-toggle")
-                .key_context(SHORTCUT_CONTEXT)
-                .h(px(30.0))
-                .px_3()
-                .rounded_full()
-                .border_1()
-                .border_color(if new_artists { accent } else { border })
-                .bg(if new_artists {
-                    accent.alpha(0.16)
-                } else {
-                    bg_panel
-                })
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if new_artists { accent } else { fg_sec })
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .cursor_pointer()
-                .hover(|s| s.bg(bg_hover).text_color(fg))
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.store.discover_new_artists = !app.store.discover_new_artists;
+            segments(&palette).children(MODES.iter().enumerate().map(|(idx, (key, en, ja))| {
+                let key = (*key).to_string();
+                segment(
+                    ("discover-mode", idx),
+                    app.store.t(en, ja),
+                    mode == key,
+                    &palette,
+                )
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.store.discover_mode = key.clone();
                     fetch_discover(app, cx);
                     cx.notify();
                 }))
-                .child(icon(IconName::Sparkles).size(px(13.0)))
-                .child(app.store.t("New artists only", "初めてのアーティストだけ")),
+            })),
+        )
+        .child(
+            chip(
+                "discover-new-artists-toggle",
+                app.store.t("New artists only", "初めてのアーティストだけ"),
+                new_artists,
+                accent,
+                &palette,
+            )
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.store.discover_new_artists = !app.store.discover_new_artists;
+                fetch_discover(app, cx);
+                cx.notify();
+            })),
         );
 
-    let mood_row =
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1p5()
-            .children(MOODS.iter().enumerate().map(|(i, (mood_key, en, ja))| {
-                let selected = active_mood.as_deref() == *mood_key;
-                let mood_owned = mood_key.map(str::to_string);
-                let label = app.store.t(en, ja);
-                div()
-                    .id(("discover-mood", i))
-                    .key_context(SHORTCUT_CONTEXT)
-                    .h(px(26.0))
-                    .px_2p5()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if selected { accent2 } else { border })
-                    .bg(if selected {
-                        accent2.alpha(0.16)
-                    } else {
-                        bg_elevated
-                    })
-                    .text_xs()
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if selected { accent2 } else { fg_sec })
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(bg_hover).text_color(fg))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.store.discover_mood = mood_owned.clone();
-                        fetch_discover(app, cx);
-                        cx.notify();
-                    }))
-                    .child(label)
-            }));
-
-    let mut page = div()
-        .id("discover-scroll")
-        .size_full()
-        .overflow_y_scroll()
-        .track_scroll(&crate::navigation::page_scroll(app))
-        .p_6()
+    let mood_row = div()
         .flex()
-        .flex_col()
-        .gap_5()
-        .child(header)
-        .child(controls_row)
-        .child(mood_row);
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::S))
+        .children(MOODS.iter().enumerate().map(|(i, (mood_key, en, ja))| {
+            let mood = mood_key.map(str::to_string);
+            chip(
+                ("discover-mood", i),
+                app.store.t(en, ja),
+                active_mood.as_deref() == *mood_key,
+                accent2,
+                &palette,
+            )
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.store.discover_mood = mood.clone();
+                fetch_discover(app, cx);
+                cx.notify();
+            }))
+        }));
+
+    let mut page = frame
+        .begin(
+            div()
+                .id("discover-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&crate::navigation::page_scroll(app)),
+            header,
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::M))
+                .child(controls_row)
+                .child(mood_row),
+        );
 
     if loading && feed.is_none() {
         let phase = app.store.anim_phase;
@@ -801,35 +623,31 @@ pub fn render(
 
     if !data.tracks.is_empty() {
         let queue_all: Vec<Track> = data.tracks.iter().map(|d| d.track.clone()).collect();
-        page = page.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(icon(IconName::Sparkles).size(px(15.0)).text_color(accent))
-                                .child(
-                                    div()
-                                        .text_base()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .child(app.store.t("Picked for you", "おすすめの曲")),
+        let (_, pick_width) = frame.cards(PICK_CARD);
+        page =
+            page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::M))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::L))
+                            .child(
+                                heading(
+                                    app.store.t("Picked for you", "おすすめの曲"),
+                                    Some(IconName::Sparkles),
+                                    &palette,
                                 )
                                 .when(loading, |r| {
                                     r.child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_1p5()
+                                            .gap(px(space::S))
                                             .child(loading::music_wave_indicator(
                                                 app.store.anim_phase,
                                                 palette.accent,
@@ -844,89 +662,74 @@ pub fn render(
                                             ),
                                     )
                                 }),
-                        )
-                        .child(
-                            div()
-                                .id("discover-play-all")
-                                .h(px(28.0))
-                                .px_3()
-                                .rounded_full()
-                                .bg(bg_panel)
-                                .border_1()
-                                .border_color(border)
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(fg)
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(bg_hover).border_color(accent))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    let tracks = queue_all.clone();
-                                    app.run_backend(
-                                        move |backend| async move {
-                                            backend
-                                                .enqueue(EnqueueRequest {
-                                                    tracks,
-                                                    play_now: Some(true),
-                                                    ..Default::default()
-                                                })
-                                                .await
-                                        },
-                                        |app, q, _| app.store.playback.queue = q,
-                                        cx,
-                                    );
-                                }))
-                                .child(icon(IconName::Play).size(px(12.0)).text_color(accent))
-                                .child(app.store.t("Play All", "すべて再生")),
-                        ),
-                )
-                .child(
-                    div().flex().flex_wrap().gap_3().children(
-                        data.tracks
-                            .into_iter()
-                            .take(24)
-                            .enumerate()
-                            .map(|(i, pick)| {
-                                let loaded = current_id.as_deref() == Some(pick.track.id.as_str());
-                                pick_card(i, pick, loaded, style, app, cx)
-                            }),
+                            )
+                            .child(
+                                page_button(
+                                    "discover-play-all",
+                                    IconName::Play,
+                                    app.store.t("Play All", "すべて再生"),
+                                    false,
+                                    &palette,
+                                    None,
+                                )
+                                .on_click(cx.listener(
+                                    move |app, _, _, cx| {
+                                        let tracks = queue_all.clone();
+                                        app.run_backend(
+                                            move |backend| async move {
+                                                backend
+                                                    .enqueue(EnqueueRequest {
+                                                        tracks,
+                                                        play_now: Some(true),
+                                                        ..Default::default()
+                                                    })
+                                                    .await
+                                            },
+                                            |app, q, _| app.store.playback.queue = q,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_x(px(frame.gutter))
+                            .gap_y(px(space::L))
+                            .children(data.tracks.into_iter().take(24).enumerate().map(
+                                |(i, pick)| {
+                                    let loaded =
+                                        current_id.as_deref() == Some(pick.track.id.as_str());
+                                    pick_card(i, pick, loaded, pick_width, style, app, cx)
+                                },
+                            )),
                     ),
-                ),
-        );
+            );
     }
 
     if !data.mixes.is_empty() {
+        let shown = data.mixes.len().min(12);
+        let (_, mix_width) = frame.few_cards(MIX_CARD, shown);
         page = page.child(
             div()
                 .flex()
                 .flex_col()
-                .gap_3()
+                .gap(px(space::M))
+                .child(heading(
+                    app.store
+                        .t("Mixes for every mood", "気分に合わせたミックス"),
+                    Some(IconName::Radio),
+                    &palette,
+                ))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(icon(IconName::Radio).size(px(15.0)).text_color(accent2))
-                        .child(
-                            div()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(fg)
-                                .child(
-                                    app.store
-                                        .t("Mixes for every mood", "気分に合わせたミックス"),
-                                ),
-                        ),
-                )
-                .child(
-                    div().flex().flex_wrap().gap_3().children(
+                    div().flex().flex_wrap().gap(px(frame.gutter)).children(
                         data.mixes
                             .into_iter()
-                            .take(12)
+                            .take(shown)
                             .enumerate()
-                            .map(|(i, mix)| mix_card(i, mix, style, cx)),
+                            .map(|(i, mix)| mix_card(i, mix, mix_width, style, cx)),
                     ),
                 ),
         );

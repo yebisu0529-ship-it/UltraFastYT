@@ -4,6 +4,8 @@ pub mod dock;
 pub mod loading;
 pub mod motion;
 pub(crate) mod names;
+pub(crate) mod page;
+pub(crate) mod parts;
 pub mod sidebar;
 pub mod titlebar;
 pub mod track_menu;

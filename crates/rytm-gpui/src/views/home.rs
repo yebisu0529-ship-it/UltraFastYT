@@ -15,10 +15,11 @@ use rytm_server::{BackendResult, EnqueueRequest, PlayRequest, RytmBackend};
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
     components::{
-        SHORTCUT_CONTEXT,
         cover_flow::missing_cover,
         cover_sparks, loading,
         names::{album_name, artist_names},
+        page::{PageHeader, page_button, space},
+        parts::{self, ROW, ROW_COVER, card_padding, corners, heading, row, rows},
         track_menu::{TrackMenuExt as _, TrackPlace},
     },
     glass::{
@@ -30,7 +31,7 @@ use crate::{
     icons::{IconName, icon},
     navigation,
     state::{AppStore, MusicView, YtView},
-    theme::{RytmThemePalette, mix_accent, selected_fill},
+    theme::{RytmThemePalette, mix_accent},
 };
 
 use super::{
@@ -592,16 +593,12 @@ fn render_quick_pick_row(
     let session = state.standing.session();
     let is_current = session.is_some();
     let accent = rgb(palette.accent);
-    let bg_panel = rgb(palette.panel);
     let bg_well = rgb(palette.well);
-    let bg_hover = rgb(palette.hover);
-    let border = rgb(palette.border);
     let fg = rgb(palette.foreground);
     let fg_sec = rgb(palette.secondary_text);
     let fg_muted = rgb(palette.muted_text);
-    let (_, r_thumb) = card_radii(palette);
 
-    let art = sized_cover_url(&track.thumbnail_url, 40.0, scale);
+    let art = sized_cover_url(&track.thumbnail_url, ROW_COVER, scale);
     let title = track.title.clone();
     let meta = song_meta(
         ("home-qp-artist", idx),
@@ -625,132 +622,86 @@ fn render_quick_pick_row(
     };
 
     let t_play = track.clone();
-    div()
-        .id(("home-qp-row", idx))
-        .key_context(SHORTCUT_CONTEXT)
-        .group("home-qp-row")
-        .relative()
-        .w_full()
-        .h(px(52.0))
-        .when(portrait, |row| row.h(px(80.0)).pb(px(28.0)))
-        .px_2()
-        .rounded(px(r_thumb))
-        .border_1()
-        .map(|row| match glass {
-            Some(mode) => {
-                let hover_bg = glass::surface(palette, mode, Surface::Card);
-                row.border_color(if is_current {
-                    accent.alpha(0.6)
-                } else {
-                    glass::edge(mode).alpha(0.0)
-                })
-                .when(is_current, |row| row.bg(selected_fill(accent, mode, 0.12)))
-                .hover(move |s| {
-                    if is_current {
-                        s
-                    } else {
-                        s.bg(hover_bg).border_color(glass::edge(mode))
-                    }
-                })
-            }
-            None => row
-                .border_color(if is_current {
-                    accent.alpha(0.55)
-                } else {
-                    border.alpha(0.55)
-                })
-                .bg(if is_current {
-                    accent.alpha(0.12)
-                } else {
-                    bg_panel.alpha(0.75)
-                })
-                .hover(|s| s.bg(bg_hover)),
-        })
-        .flex()
-        .items_center()
-        .gap_2p5()
-        .cursor_pointer()
-        .on_click(cx.listener(move |app, _, _, cx| activate(app, &t_play, cx)))
-        .when(is_current, |row| {
-            row.child(
-                div()
-                    .w(px(3.0))
-                    .h(px(28.0))
-                    .flex_none()
-                    .rounded(px(2.0))
-                    .bg(accent),
-            )
-        })
-        .child(
-            cover(
-                div()
-                    .relative()
-                    .size(px(40.0))
-                    .flex_none()
-                    .rounded(px(6.0))
-                    .overflow_hidden()
-                    .bg(bg_well)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when_some(glass, |el, mode| {
-                        el.border_1()
-                            .border_color(glass::edge(mode))
-                            .shadow(jacket_shadow(mode))
-                    }),
-                art,
-                &track.id,
-                IconName::Music,
-                15.0,
-                fg_muted,
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(gpui::black().alpha(0.45))
-                    .text_color(gpui::white())
-                    .opacity(0.0)
-                    .group_hover("home-qp-row", |s| s.opacity(1.0))
-                    .child(icon(session::press_glyph(session)).size(px(14.0))),
-            ),
+    row(
+        ("home-qp-row", idx),
+        if portrait { 84.0 } else { ROW },
+        is_current,
+        palette,
+    )
+    .group("home-qp-row")
+    .relative()
+    .when(portrait, |row| row.pb(px(28.0)))
+    .on_click(cx.listener(move |app, _, _, cx| activate(app, &t_play, cx)))
+    .child(
+        cover(
+            div()
+                .relative()
+                .size(px(ROW_COVER))
+                .flex_none()
+                .rounded(px(corners(palette).thumb))
+                .overflow_hidden()
+                .bg(bg_well)
+                .flex()
+                .items_center()
+                .justify_center()
+                .when_some(glass, |el, mode| {
+                    el.border_1()
+                        .border_color(glass::edge(mode))
+                        .shadow(jacket_shadow(mode))
+                }),
+            art,
+            &track.id,
+            IconName::Music,
+            15.0,
+            fg_muted,
         )
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .absolute()
+                .inset_0()
                 .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .line_height(px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if is_current { accent } else { fg })
-                        .truncate()
-                        .child(title),
-                )
-                .child(meta),
-        )
-        .when_some(state.pill, |row, pill| {
-            let meter = render_active_waveform_pill(
-                ("home-qp-wf-pill", idx),
-                "home-qp-sparkline",
-                "home-qp-micro-bars",
-                pill,
-                palette,
-            );
-            if portrait {
-                row.child(div().absolute().left(px(12.0)).bottom(px(8.0)).child(meter))
-            } else {
-                row.child(meter)
-            }
-        })
-        .child(actions)
-        .track_menu(&track, TrackPlace::Recommendation, app, cx)
+                .items_center()
+                .justify_center()
+                .bg(gpui::black().alpha(0.45))
+                .text_color(gpui::white())
+                .opacity(0.0)
+                .group_hover("home-qp-row", |s| s.opacity(1.0))
+                .child(icon(session::press_glyph(session)).size(px(14.0))),
+        ),
+    )
+    .child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if is_current { accent } else { fg })
+                    .truncate()
+                    .child(title),
+            )
+            .child(meta),
+    )
+    .when_some(state.pill, |row, pill| {
+        let meter = render_active_waveform_pill(
+            ("home-qp-wf-pill", idx),
+            "home-qp-sparkline",
+            "home-qp-micro-bars",
+            pill,
+            palette,
+        );
+        if portrait {
+            row.child(div().absolute().left(px(12.0)).bottom(px(8.0)).child(meter))
+        } else {
+            row.child(meter)
+        }
+    })
+    .child(actions)
+    .track_menu(&track, TrackPlace::Recommendation, app, cx)
 }
 
 fn render_track_card(
@@ -773,18 +724,17 @@ fn render_track_card(
     let is_current = session.is_some();
     let accent = rgb(palette.accent);
     let on_accent = rgb(palette.on_accent);
-    let bg_elevated = rgb(palette.elevated);
-    let card_hover_bg = rgb(mix_accent(palette.elevated, palette.hover, 0.5));
     let bg_well = rgb(palette.well);
-    let border = rgb(palette.border);
-    let border_strong = rgb(palette.border_strong);
     let fg = rgb(palette.foreground);
     let fg_sec = rgb(palette.secondary_text);
     let fg_muted = rgb(palette.muted_text);
-    let (r_card, r_thumb) = card_radii(palette);
-    let dark = palette.dark;
+    let r_thumb = corners(palette).control;
 
-    let art = sized_cover_url(&track.thumbnail_url, width - 2.0 * CARD_PADDING, scale);
+    let art = sized_cover_url(
+        &track.thumbnail_url,
+        width - 2.0 * card_padding(glass),
+        scale,
+    );
     let liked = track.is_liked;
     let title = track.title.clone();
     let meta = song_meta(
@@ -859,138 +809,105 @@ fn render_track_card(
     };
 
     let t_play = track.clone();
-    div()
-        .id(ElementId::Name(format!("home-card-{key}").into()))
-        .key_context(SHORTCUT_CONTEXT)
-        .group("home-track-card")
-        .w(px(width))
-        .p(px(CARD_PADDING))
-        .rounded(px(r_card))
-        .border_1()
-        .map(|card| match glass {
-            Some(mode) => card
-                .bg(glass::surface(palette, mode, Surface::Card))
-                .border_color(if is_current {
-                    accent.alpha(0.7)
-                } else {
-                    glass::edge(mode)
-                })
-                .when(is_current, |el| {
-                    el.shadow(vec![cast(accent, 0.34, 10.0, 28.0, -8.0)])
-                })
-                .hover(move |s| {
-                    s.border_color(accent.alpha(0.6))
-                        .shadow(glass_hover(mode, accent))
-                }),
-            None => card
-                .bg(bg_elevated)
-                .border_color(if is_current {
-                    accent.alpha(0.55)
-                } else {
-                    border
-                })
-                .when(is_current, |el| el.shadow(vec![card_hover_shadow(dark)]))
-                .hover(move |s| {
-                    s.bg(card_hover_bg)
-                        .border_color(border_strong)
-                        .shadow(vec![card_hover_shadow(dark)])
-                }),
-        })
-        .flex()
-        .flex_col()
-        .gap_2()
-        .cursor_pointer()
-        .on_click(cx.listener(move |app, _, _, cx| activate(app, &t_play, cx)))
-        .child(
-            cover(
-                div()
-                    .relative()
-                    .w_full()
-                    .aspect_square()
-                    .rounded(px(r_thumb))
-                    .overflow_hidden()
-                    .bg(bg_well)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when_some(glass, |el, mode| {
-                        el.border_1()
-                            .border_color(glass::edge(mode))
-                            .shadow(jacket_shadow(mode))
-                    }),
-                art,
-                &track.id,
-                IconName::Disc3,
-                28.0,
-                fg_muted,
-            )
-            .child(disc)
-            .when_some(hide, |cover, hide| {
-                cover.child(
-                    hide.absolute()
-                        .top(px(6.0))
-                        .right(px(6.0))
-                        .size(px(26.0))
-                        .rounded_full()
-                        .bg(gpui::black().alpha(0.55))
-                        .border_1()
-                        .border_color(gpui::white().alpha(0.18))
-                        .text_color(gpui::white())
-                        .opacity(0.0)
-                        .group_hover("home-track-card", |s| s.opacity(1.0))
-                        .hover(|s| s.bg(gpui::black().alpha(0.78))),
-                )
-            }),
-        )
-        .child(
+    parts::card(
+        ElementId::Name(format!("home-card-{key}").into()),
+        "home-track-card",
+        width,
+        is_current,
+        palette,
+        glass,
+    )
+    .on_click(cx.listener(move |app, _, _, cx| activate(app, &t_play, cx)))
+    .child(
+        cover(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .line_height(px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if is_current { accent } else { fg })
-                        .truncate()
-                        .child(title),
-                )
-                .child(meta),
-        )
-        .child(
-            div()
-                .h(px(24.0))
+                .relative()
+                .w_full()
+                .aspect_square()
+                .rounded(px(r_thumb))
+                .overflow_hidden()
+                .bg(bg_well)
                 .flex()
                 .items_center()
-                .justify_between()
-                .child(if let Some(pill) = state.pill {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(div().text_size(px(11.0)).text_color(fg_muted).child(dur))
-                        .child(render_active_waveform_pill(
-                            "home-card-wf-pill",
-                            "home-card-sparkline",
-                            "home-card-micro-bars",
-                            pill,
-                            palette,
-                        ))
-                } else {
-                    div().text_size(px(11.0)).text_color(fg_muted).child(dur)
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(queue_chip("hc-next", QueueAction::PlayNext))
-                        .child(queue_chip("hc-q", QueueAction::AddToEnd))
-                        .child(like_chip),
-                ),
+                .justify_center()
+                .when_some(glass, |el, mode| {
+                    el.border_1()
+                        .border_color(glass::edge(mode))
+                        .shadow(jacket_shadow(mode))
+                }),
+            art,
+            &track.id,
+            IconName::Disc3,
+            28.0,
+            fg_muted,
         )
-        .track_menu(&track, TrackPlace::Recommendation, app, cx)
+        .child(disc)
+        .when_some(hide, |cover, hide| {
+            cover.child(
+                hide.absolute()
+                    .top(px(6.0))
+                    .right(px(6.0))
+                    .size(px(26.0))
+                    .rounded_full()
+                    .bg(gpui::black().alpha(0.55))
+                    .border_1()
+                    .border_color(gpui::white().alpha(0.18))
+                    .text_color(gpui::white())
+                    .opacity(0.0)
+                    .group_hover("home-track-card", |s| s.opacity(1.0))
+                    .hover(|s| s.bg(gpui::black().alpha(0.78))),
+            )
+        }),
+    )
+    .child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if is_current { accent } else { fg })
+                    .truncate()
+                    .child(title),
+            )
+            .child(meta),
+    )
+    .child(
+        div()
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(if let Some(pill) = state.pill {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(div().text_size(px(11.0)).text_color(fg_muted).child(dur))
+                    .child(render_active_waveform_pill(
+                        "home-card-wf-pill",
+                        "home-card-sparkline",
+                        "home-card-micro-bars",
+                        pill,
+                        palette,
+                    ))
+            } else {
+                div().text_size(px(11.0)).text_color(fg_muted).child(dur)
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(queue_chip("hc-next", QueueAction::PlayNext))
+                    .child(queue_chip("hc-q", QueueAction::AddToEnd))
+                    .child(like_chip),
+            ),
+    )
+    .track_menu(&track, TrackPlace::Recommendation, app, cx)
 }
 
 /// A titled row of song cards. `key` keeps the elements of one shelf apart from the others.
@@ -1031,19 +948,22 @@ impl SongShelf<'_> {
                     )
                 })
                 .collect();
-            shelf(shelf_heading(self.title, None, style.palette), cards)
+            shelf(
+                heading(self.title, None, style.palette),
+                page.frame.gutter,
+                cards,
+            )
         }))
     }
 }
 
-fn shelf(heading: Div, cards: impl IntoIterator<Item = impl IntoElement>) -> Div {
-    div().flex().flex_col().gap(px(12.0)).child(heading).child(
-        div()
-            .flex()
-            .flex_wrap()
-            .gap(px(layout::GAP))
-            .children(cards),
-    )
+fn shelf(heading: Div, gutter: f32, cards: impl IntoIterator<Item = impl IntoElement>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(space::M))
+        .child(heading)
+        .child(div().flex().flex_wrap().gap(px(gutter)).children(cards))
 }
 
 /// YouTube Music lists albums among its featured playlists.
@@ -1060,114 +980,74 @@ fn render_playlist_card(
     glass: Option<GlassMode>,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement {
-    let accent = rgb(palette.accent);
-    let bg_elevated = rgb(palette.elevated);
-    let card_hover_bg = rgb(mix_accent(palette.elevated, palette.hover, 0.5));
     let bg_well = rgb(palette.well);
-    let border = rgb(palette.border);
-    let border_strong = rgb(palette.border_strong);
     let fg = rgb(palette.foreground);
+    let fg_sec = rgb(palette.secondary_text);
     let fg_muted = rgb(palette.muted_text);
-    let (r_card, r_thumb) = card_radii(palette);
-    let dark = palette.dark;
+    let r_thumb = corners(palette).control;
 
-    let art = sized_cover_url(&pl.thumbnail_url, width - 2.0 * CARD_PADDING, scale);
+    let art = sized_cover_url(&pl.thumbnail_url, width - 2.0 * card_padding(glass), scale);
     let (id, title) = (pl.id.clone(), pl.title.clone());
 
-    div()
-        .id(("home-pl-card", idx))
-        .key_context(SHORTCUT_CONTEXT)
-        .w(px(width))
-        .p(px(CARD_PADDING))
-        .rounded(px(r_card))
-        .border_1()
-        .map(|card| match glass {
-            Some(mode) => glass_plate(card, mode, palette, Surface::Card).hover(move |s| {
-                s.border_color(accent.alpha(0.6))
-                    .shadow(glass_hover(mode, accent))
+    parts::card(
+        ("home-pl-card", idx),
+        "home-playlist-card",
+        width,
+        false,
+        palette,
+        glass,
+    )
+    .on_click(cx.listener(move |app, _, window, cx| {
+        if is_album(&id) {
+            navigation::open_album(app, id.clone(), title.clone(), window, cx);
+        } else {
+            play_playlist(app, id.clone(), cx);
+        }
+    }))
+    .child(cover(
+        div()
+            .relative()
+            .w_full()
+            .aspect_square()
+            .rounded(px(r_thumb))
+            .overflow_hidden()
+            .bg(bg_well)
+            .flex()
+            .items_center()
+            .justify_center()
+            .when_some(glass, |el, mode| {
+                el.border_1()
+                    .border_color(glass::edge(mode))
+                    .shadow(jacket_shadow(mode))
             }),
-            None => card.bg(bg_elevated).border_color(border).hover(move |s| {
-                s.bg(card_hover_bg)
-                    .border_color(border_strong)
-                    .shadow(vec![card_hover_shadow(dark)])
-            }),
-        })
-        .flex()
-        .flex_col()
-        .gap_2()
-        .cursor_pointer()
-        .on_click(cx.listener(move |app, _, window, cx| {
-            if is_album(&id) {
-                navigation::open_album(app, id.clone(), title.clone(), window, cx);
-            } else {
-                play_playlist(app, id.clone(), cx);
-            }
-        }))
-        .child(cover(
-            div()
-                .relative()
-                .w_full()
-                .aspect_square()
-                .rounded(px(r_thumb))
-                .overflow_hidden()
-                .bg(bg_well)
-                .flex()
-                .items_center()
-                .justify_center()
-                .when_some(glass, |el, mode| {
-                    el.border_1()
-                        .border_color(glass::edge(mode))
-                        .shadow(jacket_shadow(mode))
-                }),
-            art,
-            &pl.id,
-            IconName::ListMusic,
-            26.0,
-            fg_muted,
-        ))
-        .child(
-            div()
-                .text_size(px(13.0))
-                .line_height(px(18.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(fg)
-                .truncate()
-                .child(pl.title),
-        )
-        .when_some(pl.subtitle, |card, sub| {
-            card.child(
+        art,
+        &pl.id,
+        IconName::ListMusic,
+        26.0,
+        fg_muted,
+    ))
+    .child(
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(fg)
+                    .truncate()
+                    .child(pl.title),
+            )
+            .children(pl.subtitle.map(|sub| {
                 div()
                     .text_size(px(12.0))
                     .line_height(px(16.0))
-                    .text_color(fg_muted)
+                    .text_color(fg_sec)
                     .truncate()
-                    .child(sub),
-            )
-        })
-}
-
-fn shelf_heading(
-    title: impl Into<SharedString>,
-    glyph: Option<IconName>,
-    palette: &RytmThemePalette,
-) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .when_some(glyph, |heading, glyph| {
-            heading.child(icon(glyph).size(px(16.0)).text_color(rgb(palette.accent)))
-        })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_base()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.foreground))
-                .child(title.into()),
-        )
+                    .child(sub)
+            })),
+    )
 }
 
 fn hidden_songs_button(
@@ -1295,106 +1175,60 @@ pub fn render(
     let about = HeroCard::of(&app.store);
     let nothing_to_show = data.featured_playlists.is_empty() && !matches!(about, HeroCard::Song(_));
 
-    let header = div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .flex_col()
-                .gap_0p5()
-                .child(
-                    div()
-                        .map(|title| {
-                            if glass.is_some() {
-                                title.text_size(px(26.0)).line_height(px(32.0))
-                            } else {
-                                title.text_xl()
-                            }
-                        })
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(fg)
-                        .child(app.store.t("Home", "ホーム")),
-                )
-                .when_some(
-                    current_track.and_then(|_| {
-                        crate::components::dock::next_queued_track(&app.store.playback)
-                    }),
-                    |header, next| {
-                        header.child(div().truncate().text_xs().text_color(fg_sec).child(format!(
-                            "{}  {}",
-                            app.store.t("Up next", "次の曲"),
-                            song_line(&[&next.title, &next.artist])
-                        )))
-                    },
-                )
-                // With nothing on screen, the empty state says it instead.
-                .when(failed && !loading && !nothing_to_show, |header| {
-                    header.child(div().text_xs().text_color(fg_sec).child(app.store.t(
-                        "Couldn't load new recommendations. Check your connection, then choose Retry.",
-                        "新しいおすすめを取得できませんでした。接続を確認して「再試行」を押してください。",
-                    )))
-                }),
-        )
-        .child(
-            div()
-                .id("home-refresh-btn")
-                .key_context(SHORTCUT_CONTEXT)
-                .flex_none()
-                .h(px(30.0))
-                .px_3()
-                .rounded(radius_sm)
-                .border_1()
-                .map(|button| plate(button, glass, &palette, Surface::Card, bg_panel, border))
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(fg_sec)
-                .map(|button| {
-                    if loading {
-                        button.opacity(0.6)
-                    } else {
-                        button.cursor_pointer().hover(move |s| match overlay {
-                            Some(frosted) => s.bg(frosted).text_color(fg),
-                            None => s.bg(bg_hover).text_color(fg),
-                        })
-                    }
-                })
-                .on_click(cx.listener({
-                    let retry = retry.clone();
-                    move |app, _, _, cx| {
-                        if !app.store.home_loading {
-                            fetch_home(app, retry.clone(), cx);
-                            cx.notify();
-                        }
-                    }
-                }))
-                .child(icon(IconName::RefreshCw).size(px(13.0)))
-                .child(if loading {
+    // With nothing on screen, the empty state says it instead.
+    let trouble = (failed && !loading && !nothing_to_show).then(|| {
+        app.store
+            .t(
+                "Couldn't load new recommendations. Check your connection, then choose Retry.",
+                "新しいおすすめを取得できませんでした。接続を確認して「再試行」を押してください。",
+            )
+            .to_owned()
+    });
+    let up_next = current_track
+        .and_then(|_| crate::components::dock::next_queued_track(&app.store.playback))
+        .map(|next| {
+            format!(
+                "{}  {}",
+                app.store.t("Up next", "次の曲"),
+                song_line(&[&next.title, &next.artist])
+            )
+        });
+    let header = PageHeader::new(app.store.t("Home", "ホーム"), &palette)
+        .line(trouble.or(up_next))
+        .action(
+            page_button(
+                "home-refresh-btn",
+                IconName::RefreshCw,
+                if loading {
                     app.store.t("Refreshing…", "更新中…")
                 } else if failed {
                     app.store.t("Retry", "再試行")
                 } else {
                     app.store.t("Refresh", "更新")
-                }),
+                },
+                loading,
+                &palette,
+                glass,
+            )
+            .on_click(cx.listener({
+                let retry = retry.clone();
+                move |app, _, _, cx| {
+                    if !app.store.home_loading {
+                        fetch_home(app, retry.clone(), cx);
+                        cx.notify();
+                    }
+                }
+            })),
         );
 
-    let mut content = div()
-        .id("home-scroll")
-        .size_full()
-        .overflow_y_scroll()
-        .track_scroll(&scroll)
-        .p(px(page.padding))
-        .flex()
-        .flex_col()
-        .gap(px(28.0))
-        .child(header);
+    let mut content = page.frame.begin(
+        div()
+            .id("home-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&scroll),
+        header,
+    );
 
     if loading && home.is_none() && current_track.is_none() {
         let phase = app.store.anim_phase;
@@ -1407,43 +1241,44 @@ pub fn render(
                 ("Almost ready to play", "もうすぐ表示します…"),
             ],
         );
-        let skeleton_bento =
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(28.0))
-                .child(loading::music_loading_card(
-                    phase,
-                    &palette,
-                    app.store.t("Loading Home", "ホームを読み込んでいます"),
-                    sub,
-                ))
-                .child(
-                    div()
-                        .w_full()
-                        .p_4()
-                        .rounded(radius_lg)
-                        .border_1()
-                        .map(|panel| {
-                            plate(panel, glass, &palette, Surface::Card, bg_elevated, border)
-                        })
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .children((0..4).map(|_| {
-                            loading::shimmer_rect(
-                                phase,
-                                0.0,
-                                palette.panel,
-                                palette.panel,
-                                None,
-                                44.0,
-                                r_thumb,
-                            )
-                        })),
-                )
-                .child(div().flex().flex_wrap().gap(px(16.0)).children(
-                    (0..page.card_columns).map(|_| {
+        let skeleton_bento = div()
+            .flex()
+            .flex_col()
+            .gap(px(page.frame.section))
+            .child(loading::music_loading_card(
+                phase,
+                &palette,
+                app.store.t("Loading Home", "ホームを読み込んでいます"),
+                sub,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .p_4()
+                    .rounded(radius_lg)
+                    .border_1()
+                    .map(|panel| plate(panel, glass, &palette, Surface::Card, bg_elevated, border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children((0..4).map(|_| {
+                        loading::shimmer_rect(
+                            phase,
+                            0.0,
+                            palette.panel,
+                            palette.panel,
+                            None,
+                            44.0,
+                            r_thumb,
+                        )
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(page.frame.gutter))
+                    .children((0..page.card_columns).map(|_| {
                         div()
                             .w(px(page.card_width))
                             .p(px(CARD_PADDING))
@@ -1473,8 +1308,8 @@ pub fn render(
                                 12.0,
                                 4.0,
                             ))
-                    }),
-                ));
+                    })),
+            );
         return content.child(skeleton_bento);
     }
 
@@ -1608,7 +1443,7 @@ pub fn render(
                     shadows.extend(glass_flare(mode, 1.0));
                     glass_plate(card, mode, &palette, Surface::Hero).shadow(shadows)
                 }
-                None => card.border_color(border_strong).bg(linear_gradient(
+                None => card.border_color(gpui::transparent_black()).bg(linear_gradient(
                     135.0,
                     linear_color_stop(ambient_primary.alpha(0.22), 0.0),
                     linear_color_stop(bg_elevated, 0.72),
@@ -2040,22 +1875,21 @@ pub fn render(
             .enumerate()
             .map(|(column, songs)| {
                 div()
-                    .flex()
-                    .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(layout::PICKS_GAP))
-                    .children(songs.iter().enumerate().map(|(row, &track)| {
-                        render_quick_pick_row(
-                            column * layout::PICKS_PER_COLUMN + row,
-                            track.clone(),
-                            song_state(track),
-                            portrait,
-                            song_style,
-                            app,
-                            cx,
-                        )
-                    }))
+                    .child(
+                        rows().children(songs.iter().enumerate().map(|(row, &track)| {
+                            render_quick_pick_row(
+                                column * layout::PICKS_PER_COLUMN + row,
+                                track.clone(),
+                                song_state(track),
+                                portrait,
+                                song_style,
+                                app,
+                                cx,
+                            )
+                        })),
+                    )
             })
             .collect();
         let qp_panel = div()
@@ -2068,52 +1902,38 @@ pub fn render(
                     panel.w(px(layout::PICKS_WIDTH)).flex_none()
                 }
             })
-            .p_4()
-            .rounded(radius_lg)
-            .border_1()
-            .map(|panel| match glass {
-                Some(mode) => {
-                    let mut shadows = vec![cast(
-                        gpui::black(),
-                        if mode == GlassMode::Dark { 0.34 } else { 0.1 },
-                        12.0,
-                        32.0,
-                        -12.0,
-                    )];
-                    shadows.extend(glass_bevel(mode));
-                    shadows.extend(glass_flare(mode, 0.8));
-                    glass_plate(panel, mode, &palette, Surface::Card).shadow(shadows)
-                }
-                None => panel.bg(bg_elevated).border_color(border),
+            .when_some(glass, |panel, mode| {
+                let mut shadows = vec![cast(
+                    gpui::black(),
+                    if mode == GlassMode::Dark { 0.34 } else { 0.1 },
+                    12.0,
+                    32.0,
+                    -12.0,
+                )];
+                shadows.extend(glass_bevel(mode));
+                shadows.extend(glass_flare(mode, 0.8));
+                glass_plate(
+                    panel.p(px(space::L)).rounded(radius_lg).border_1(),
+                    mode,
+                    &palette,
+                    Surface::Card,
+                )
+                .shadow(shadows)
             })
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(space::M))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(icon(IconName::Zap).size(px(14.0)).text_color(accent))
-                            .child(
-                                div()
-                                    .text_size(px(15.0))
-                                    .line_height(px(20.0))
-                                    .font_weight(if glass.is_some() {
-                                        FontWeight::BOLD
-                                    } else {
-                                        FontWeight::SEMIBOLD
-                                    })
-                                    .text_color(fg)
-                                    .child(app.store.t("Quick Picks", "クイックピック")),
-                            ),
-                    )
+                    .gap(px(space::S))
+                    .child(heading(
+                        app.store.t("Quick Picks", "クイックピック"),
+                        Some(IconName::Zap),
+                        &palette,
+                    ))
                     .child(
                         div()
                             .flex_none()
@@ -2125,7 +1945,7 @@ pub fn render(
             .child(
                 div()
                     .flex()
-                    .gap(px(layout::PICKS_GAP))
+                    .gap(px(page.frame.gutter))
                     .children(pick_columns),
             );
 
@@ -2134,7 +1954,11 @@ pub fn render(
                 div()
                     .flex()
                     .when(stack_picks, |el| el.flex_col())
-                    .gap(px(layout::GAP))
+                    .gap(px(if stack_picks {
+                        page.frame.section
+                    } else {
+                        page.frame.gutter
+                    }))
                     .child(hero)
                     .when(pick_count > 0, |row| row.child(qp_panel)),
             );
@@ -2173,7 +1997,7 @@ pub fn render(
             let shape = page.shape(shown);
             let playlist_shelf =
                 offscreen::shelf("home-shelf-playlists".into(), shape, window, cx, |cx| {
-                    let heading = shelf_heading(
+                    let heading = heading(
                         app.store.t("Featured Playlists", "注目プレイリスト"),
                         Some(IconName::ListMusic),
                         &palette,
@@ -2190,7 +2014,7 @@ pub fn render(
                             cx,
                         )
                     });
-                    shelf(heading, cards)
+                    shelf(heading, page.frame.gutter, cards)
                 });
             content = content.child(playlist_shelf);
         }
@@ -2222,81 +2046,90 @@ pub fn render(
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
-                    .child(shelf_heading(
+                    .child(heading(
                         sec.title.clone(),
                         Some(IconName::Monitor),
                         &palette,
                     ))
-                    .child(div().flex().flex_wrap().gap(px(layout::GAP)).children(
-                        sec.items.iter().take(8).enumerate().map(|(i, vid)| {
-                            let v_play = vid.clone();
-                            let art = video_thumb_url(&vid.thumbnail_url, scale);
-                            div()
-                                .id(gpui::ElementId::Name(format!("home-yt-{s_idx}-{i}").into()))
-                                .w(px(220.0))
-                                .p(px(10.0))
-                                .rounded(radius_lg)
-                                .border_1()
-                                .map(|card| match glass {
-                                    Some(mode) => glass_plate(card, mode, &palette, Surface::Card)
-                                        .hover(move |s| {
-                                            s.border_color(accent.alpha(0.6))
-                                                .shadow(glass_hover(mode, accent))
-                                        }),
-                                    None => {
-                                        card.bg(bg_elevated).border_color(border).hover(move |s| {
-                                            s.bg(card_hover_bg)
-                                                .border_color(border_strong)
-                                                .shadow(vec![card_hover_shadow(dark)])
-                                        })
-                                    }
-                                })
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    play_video(app, v_play.clone(), cx);
-                                }))
-                                .child(cover(
-                                    div()
-                                        .relative()
-                                        .w_full()
-                                        .aspect_ratio(16.0 / 9.0)
-                                        .rounded(px(r_thumb))
-                                        .overflow_hidden()
-                                        .bg(bg_well)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .when_some(glass, |el, mode| {
-                                            el.border_1()
-                                                .border_color(glass::edge(mode))
-                                                .shadow(jacket_shadow(mode))
-                                        }),
-                                    art,
-                                    &vid.id,
-                                    IconName::Clapperboard,
-                                    22.0,
-                                    fg_muted,
-                                ))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .truncate()
-                                        .child(vid.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(fg_muted)
-                                        .truncate()
-                                        .child(vid.channel.clone()),
-                                )
-                        }),
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(page.frame.gutter))
+                            .children(sec.items.iter().take(8).enumerate().map(|(i, vid)| {
+                                let v_play = vid.clone();
+                                let art = video_thumb_url(&vid.thumbnail_url, scale);
+                                div()
+                                    .id(gpui::ElementId::Name(
+                                        format!("home-yt-{s_idx}-{i}").into(),
+                                    ))
+                                    .w(px(220.0))
+                                    .p(px(10.0))
+                                    .rounded(radius_lg)
+                                    .border_1()
+                                    .map(|card| match glass {
+                                        Some(mode) => {
+                                            glass_plate(card, mode, &palette, Surface::Card).hover(
+                                                move |s| {
+                                                    s.border_color(accent.alpha(0.6))
+                                                        .shadow(glass_hover(mode, accent))
+                                                },
+                                            )
+                                        }
+                                        None => card.bg(bg_elevated).border_color(border).hover(
+                                            move |s| {
+                                                s.bg(card_hover_bg)
+                                                    .border_color(border_strong)
+                                                    .shadow(vec![card_hover_shadow(dark)])
+                                            },
+                                        ),
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        play_video(app, v_play.clone(), cx);
+                                    }))
+                                    .child(cover(
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .aspect_ratio(16.0 / 9.0)
+                                            .rounded(px(r_thumb))
+                                            .overflow_hidden()
+                                            .bg(bg_well)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when_some(glass, |el, mode| {
+                                                el.border_1()
+                                                    .border_color(glass::edge(mode))
+                                                    .shadow(jacket_shadow(mode))
+                                            }),
+                                        art,
+                                        &vid.id,
+                                        IconName::Clapperboard,
+                                        22.0,
+                                        fg_muted,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg)
+                                            .truncate()
+                                            .child(vid.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(fg_muted)
+                                            .truncate()
+                                            .child(vid.channel.clone()),
+                                    )
+                            })),
+                    ),
             );
         }
     }

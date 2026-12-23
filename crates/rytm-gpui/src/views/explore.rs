@@ -5,13 +5,19 @@ use gpui::{
     StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::FluentBuilder as _,
     px, rgb,
 };
+use gpui_component::tooltip::Tooltip;
 use rytm_core::{AppAxis, MusicChartsData, PopularMix, Track};
 use rytm_server::{BackendResult, EnqueueRequest, PlayRequest, RytmBackend};
 
 use crate::{
     app::UltraFastApp,
     components::{
-        SHORTCUT_CONTEXT, loading, names,
+        loading, names,
+        page::{PageFrame, PageHeader, page_button, space},
+        parts::{
+            LENGTH, ROW, ROW_COVER, caption, card, chip, corners, heading, main_button, picture,
+            play_disc, row, rows, segment, segments,
+        },
         track_menu::{TrackPlace, queue_track, track_menu_button, with_track_menu},
     },
     http_client::sized_cover_url,
@@ -22,10 +28,7 @@ use crate::{
 };
 
 use super::{
-    catalog::{SONGS_WIDTH, subtitle},
-    discover::mood_name,
-    facts::song_count,
-    home::queueing::QueueAction,
+    catalog::subtitle, discover::mood_name, facts::song_count, home::queueing::QueueAction,
 };
 
 const COUNTRIES: &[(&str, &str, &str)] = &[
@@ -35,6 +38,17 @@ const COUNTRIES: &[(&str, &str, &str)] = &[
     ("KR", "KR · South Korea", "KR · 韓国"),
     ("GLOBAL", "GLOBAL", "GLOBAL"),
 ];
+
+/// From this width on the countries stand next to each other in one piece.
+const COUNTRIES_IN_ONE_PIECE: f32 = 520.0;
+/// A place on the chart needs this much for its song, its length and what can be done with it.
+const CHART_COLUMN: f32 = 440.0;
+const MIX_CARD: f32 = 176.0;
+
+fn chart_columns(frame: &PageFrame) -> usize {
+    let columns = (frame.column + space::XXXL) / (CHART_COLUMN + space::XXXL);
+    (columns as usize).clamp(1, 3)
+}
 
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     app.active_palette()
@@ -182,7 +196,6 @@ pub fn render(
     let bg_elevated = rgb(palette.elevated);
     let bg_panel = rgb(palette.panel);
     let bg_well = rgb(palette.well);
-    let bg_hover = rgb(palette.hover);
     let border = rgb(palette.border);
     let fg = rgb(palette.foreground);
     let fg_sec = rgb(palette.secondary_text);
@@ -202,107 +215,65 @@ pub fn render(
         .as_ref()
         .map(|t| t.id.clone());
 
-    let header = div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_xl()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(fg)
-                        .child(app.store.t("Explore & Charts", "探索・チャート")),
-                )
-                .child(div().text_xs().text_color(fg_muted).child(app.store.t(
-                    "Regional leaderboards, genre spotlights, and curated mixes",
-                    "地域別トップチャート・ジャンル別ランキング・人気ミックス",
-                ))),
-        )
-        .child(
-            div()
-                .id("explore-refresh-btn")
-                .key_context(SHORTCUT_CONTEXT)
-                .h(px(30.0))
-                .px_3()
-                .rounded(radius_sm)
-                .bg(bg_panel)
-                .border_1()
-                .border_color(border)
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .text_xs()
-                .text_color(fg_sec)
-                .cursor_pointer()
-                .hover(|s| s.bg(bg_hover).text_color(fg))
-                .on_click(cx.listener(|app, _, _, cx| {
-                    if !app.store.explore_loading {
-                        fetch_explore(app, cx);
-                        cx.notify();
-                    }
-                }))
-                .child(icon(IconName::RefreshCw).size(px(13.0)))
-                .child(app.store.t("Refresh", "更新")),
-        );
-
-    // Country selector pills
-    let country_bar = div().flex().flex_wrap().items_center().gap_1p5().children(
-        COUNTRIES.iter().enumerate().map(|(idx, (code, en, ja))| {
-            let selected = active_country.eq_ignore_ascii_case(code);
-            let label = app.store.t(en, ja);
-            let code_owned = (*code).to_string();
-            div()
-                .id(("explore-country", idx))
-                .key_context(SHORTCUT_CONTEXT)
-                .h(px(30.0))
-                .px_3()
-                .rounded_full()
-                .border_1()
-                .border_color(if selected { accent } else { border })
-                .bg(if selected { accent } else { bg_panel })
-                .text_color(if selected { on_accent } else { fg_sec })
-                .text_xs()
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .hover(|s| {
-                    if selected {
-                        s.opacity(0.92)
-                    } else {
-                        s.bg(bg_hover).text_color(fg)
-                    }
-                })
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.store.explore_country = code_owned.clone();
-                    app.store.explore_genre = None;
-                    app.store.explore_genre_params = None;
+    let frame = PageFrame::new(app.content_width(window));
+    let header = PageHeader::new(app.store.t("Explore & Charts", "探索・チャート"), &palette)
+        .line(Some(app.store.t(
+            "Regional leaderboards, genre spotlights, and curated mixes",
+            "地域別トップチャート・ジャンル別ランキング・人気ミックス",
+        )))
+        .action(
+            page_button(
+                "explore-refresh-btn",
+                IconName::RefreshCw,
+                app.store.t("Refresh", "更新"),
+                loading,
+                &palette,
+                None,
+            )
+            .on_click(cx.listener(|app, _, _, cx| {
+                if !app.store.explore_loading {
                     fetch_explore(app, cx);
                     cx.notify();
-                }))
-                .child(label)
-        }),
-    );
+                }
+            })),
+        );
 
-    let mut page = div()
-        .id("explore-scroll")
-        .size_full()
-        .overflow_y_scroll()
-        .track_scroll(&navigation::page_scroll(app))
-        .p_6()
-        .flex()
-        .flex_col()
-        .gap_5()
-        .child(header)
+    // Which country is one of five views of the same chart. A page too narrow for them in one
+    // piece shows them as chips, which wrap.
+    let in_one_piece = frame.column >= COUNTRIES_IN_ONE_PIECE;
+    let country_bar = if in_one_piece {
+        segments(&palette)
+    } else {
+        div().flex().flex_wrap().gap(px(space::S))
+    }
+    .children(COUNTRIES.iter().enumerate().map(|(idx, (code, en, ja))| {
+        let chosen = active_country.eq_ignore_ascii_case(code);
+        let label = app.store.t(en, ja);
+        let code = (*code).to_string();
+        if in_one_piece {
+            segment(("explore-country", idx), label, chosen, &palette)
+        } else {
+            chip(("explore-country", idx), label, chosen, accent, &palette)
+        }
+        .on_click(cx.listener(move |app, _, _, cx| {
+            app.store.explore_country = code.clone();
+            app.store.explore_genre = None;
+            app.store.explore_genre_params = None;
+            fetch_explore(app, cx);
+            cx.notify();
+        }))
+    }));
+    let country_bar = div().flex().child(country_bar);
+
+    let mut page = frame
+        .begin(
+            div()
+                .id("explore-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&navigation::page_scroll(app)),
+            header,
+        )
         .child(country_bar);
 
     if loading && charts.is_none() {
@@ -367,74 +338,49 @@ pub fn render(
     };
 
     if !genre_entries.is_empty() {
-        let all_selected = active_genre.is_none();
+        let all = chip(
+            "explore-genre-all",
+            app.store.t("All Genres", "すべて"),
+            active_genre.is_none(),
+            accent,
+            &palette,
+        )
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.store.explore_genre = None;
+            app.store.explore_genre_params = None;
+            fetch_explore(app, cx);
+            cx.notify();
+        }));
         page = page.child(
             div()
+                // The second line of one set of filters.
+                .mt(px(space::M - frame.section))
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .id("explore-genre-all")
-                        .h(px(26.0))
-                        .px_2p5()
-                        .rounded(radius_sm)
-                        .border_1()
-                        .border_color(if all_selected { accent } else { border })
-                        .bg(if all_selected {
-                            accent.alpha(0.16)
-                        } else {
-                            bg_elevated
-                        })
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if all_selected { accent } else { fg_sec })
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(bg_hover).text_color(fg))
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.store.explore_genre = None;
-                            app.store.explore_genre_params = None;
-                            fetch_explore(app, cx);
-                            cx.notify();
-                        }))
-                        .child(app.store.t("All Genres", "すべて")),
-                )
+                .gap(px(space::S))
+                .child(all)
                 .children(
                     genre_entries
                         .into_iter()
                         .enumerate()
                         .map(|(i, (label, params))| {
-                            let selected = active_genre.as_deref() == Some(label.as_str());
-                            let label_click = label.clone();
-                            div()
-                                .id(("explore-genre", i))
-                                .h(px(26.0))
-                                .px_2p5()
-                                .rounded(radius_sm)
-                                .border_1()
-                                .border_color(if selected { accent } else { border })
-                                .bg(if selected {
-                                    accent.alpha(0.16)
-                                } else {
-                                    bg_elevated
-                                })
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if selected { accent } else { fg_sec })
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(bg_hover).text_color(fg))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.store.explore_genre = Some(label_click.clone());
+                            let chosen = active_genre.as_deref() == Some(label.as_str());
+                            chip(
+                                ("explore-genre", i),
+                                label.clone(),
+                                chosen,
+                                accent,
+                                &palette,
+                            )
+                            .on_click(cx.listener(
+                                move |app, _, _, cx| {
+                                    app.store.explore_genre = Some(label.clone());
                                     app.store.explore_genre_params = params.clone();
                                     fetch_explore(app, cx);
                                     cx.notify();
-                                }))
-                                .child(label)
+                                },
+                            ))
                         }),
                 ),
         );
@@ -483,386 +429,254 @@ pub fn render(
         );
     }
 
-    // Top Tracks Numbered Leaderboard
+    // The chart. A wide page shows its places in two or three columns, so most of them are on
+    // screen at once and no song is far from its length.
     if !data.top_tracks.is_empty() {
         let queue_all_tracks = data.top_tracks.clone();
-        page = page.child(
-            div()
-                .w_full()
-                .max_w(px(SONGS_WIDTH))
-                .p_4()
-                .rounded(radius_lg)
-                .bg(bg_elevated)
-                .border_1()
-                .border_color(border)
-                .flex()
-                .flex_col()
-                .gap_2p5()
+        let columns = chart_columns(&frame);
+        let tracks = &data.top_tracks[..data.top_tracks.len().min(25)];
+        let per_column = tracks.len().div_ceil(columns);
+        let heading_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::L))
+            .child(
+                heading(
+                    app.store.t("Top Tracks", "トップトラック"),
+                    Some(IconName::TrendingUp),
+                    &palette,
+                )
+                .when(loading, |r| {
+                    r.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S))
+                            .child(loading::music_wave_indicator(
+                                app.store.anim_phase,
+                                palette.accent,
+                                44.0,
+                                16.0,
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(accent)
+                                    .child(app.store.tr(Text::Loading)),
+                            ),
+                    )
+                }),
+            )
+            .child(
+                main_button(
+                    "explore-play-all",
+                    IconName::Play,
+                    app.store.t("Play Chart", "チャートを再生"),
+                    &palette,
+                )
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let tracks = queue_all_tracks.clone();
+                    app.run_backend(
+                        move |backend| async move {
+                            backend
+                                .enqueue(EnqueueRequest {
+                                    tracks,
+                                    play_now: Some(true),
+                                    ..Default::default()
+                                })
+                                .await
+                        },
+                        |app, q, _| app.store.playback.queue = q,
+                        cx,
+                    );
+                })),
+            );
+        let place = |i: usize, track: &Track| {
+            let rank = i + 1;
+            let is_cur = current_id.as_deref() == Some(track.id.as_str());
+            let art = sized_cover_url(&track.thumbnail_url, ROW_COVER, scale);
+            let t_play = track.clone();
+            let rank_color = match rank {
+                1 => accent,
+                2 | 3 => accent2,
+                _ => fg_muted,
+            };
+            let queue_action = |id: (&'static str, usize), action: QueueAction| {
+                let track = track.clone();
+                div()
+                    .id(id)
+                    .size(px(28.0))
+                    .rounded(px(corners(&palette).thumb))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(fg_muted)
+                    .hover(|s| s.bg(bg_panel).text_color(fg))
+                    .tooltip({
+                        let label = action.label(app.store.locale);
+                        move |window, cx| Tooltip::new(label).build(window, cx)
+                    })
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        queue_track(app, track.clone(), action, cx);
+                    }))
+                    .child(icon(action.glyph()).size(px(14.0)))
+            };
+            let line = row(("explore-rank-row", i), ROW, is_cur, &palette)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    play_track(app, t_play.clone(), cx);
+                }))
                 .child(
                     div()
+                        .w(px(20.0))
+                        .flex_none()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rank_color)
+                        .child(format!("{rank:02}")),
+                )
+                .child(
+                    div()
+                        .size(px(ROW_COVER))
+                        .flex_none()
+                        .rounded(px(corners(&palette).thumb))
+                        .overflow_hidden()
+                        .bg(bg_well)
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .pb_2()
-                        .border_b_1()
-                        .border_color(border)
+                        .justify_center()
+                        .map(|el| {
+                            if let Some(url) = art {
+                                el.child(img(url).size_full().object_fit(ObjectFit::Cover))
+                            } else {
+                                el.child(icon(IconName::Music).size(px(16.0)).text_color(fg_muted))
+                            }
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(icon(IconName::TrendingUp).size(px(16.0)).text_color(accent))
-                                .child(
-                                    div()
-                                        .text_base()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .child(app.store.t("Top Tracks", "トップトラック")),
-                                )
-                                .when(loading, |r| {
-                                    r.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(loading::music_wave_indicator(
-                                                app.store.anim_phase,
-                                                palette.accent,
-                                                44.0,
-                                                16.0,
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(accent)
-                                                    .child(app.store.tr(Text::Loading)),
-                                            ),
-                                    )
-                                }),
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_cur { accent } else { fg })
+                                .truncate()
+                                .child(track.title.clone()),
                         )
                         .child(
                             div()
-                                .id("explore-play-all")
-                                .h(px(28.0))
-                                .px_3()
-                                .rounded_full()
-                                .bg(accent)
-                                .text_color(on_accent)
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
                                 .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .cursor_pointer()
-                                .hover(|s| s.opacity(0.9))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    let tracks = queue_all_tracks.clone();
-                                    app.run_backend(
-                                        move |backend| async move {
-                                            backend
-                                                .enqueue(EnqueueRequest {
-                                                    tracks,
-                                                    play_now: Some(true),
-                                                    ..Default::default()
-                                                })
-                                                .await
-                                        },
-                                        |app, q, _| app.store.playback.queue = q,
-                                        cx,
-                                    );
-                                }))
-                                .child(icon(IconName::Play).size(px(12.0)))
-                                .child(app.store.t("Play Chart", "チャートを再生")),
+                                .text_xs()
+                                .text_color(fg_sec)
+                                .child(names::artist_names("explore-artists", track, cx)),
                         ),
                 )
-                .children(
-                    data.top_tracks
-                        .iter()
-                        .take(25)
-                        .enumerate()
-                        .map(|(i, track)| {
-                            let rank = i + 1;
-                            let is_cur = current_id.as_deref() == Some(track.id.as_str());
-                            let art = sized_cover_url(&track.thumbnail_url, 42.0, scale);
-                            let t_play = track.clone();
-                            let t_next = track.clone();
-                            let t_queue = track.clone();
-                            let rank_color = match rank {
-                                1 => accent,
-                                2 | 3 => accent2,
-                                _ => fg_muted,
-                            };
-                            let row = div()
-                                .id(("explore-rank-row", i))
-                                .key_context(SHORTCUT_CONTEXT)
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded(radius_sm)
-                                .bg(if is_cur {
-                                    accent.alpha(0.12)
-                                } else {
-                                    gpui::transparent_black().into()
-                                })
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(bg_hover.alpha(0.75)))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    play_track(app, t_play.clone(), cx);
-                                }))
-                                .child(
-                                    div()
-                                        .w(px(26.0))
-                                        .flex_none()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rank_color)
-                                        .text_right()
-                                        .child(format!("{rank:02}")),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(42.0))
-                                        .h(px(42.0))
-                                        .flex_none()
-                                        .rounded(px(6.0))
-                                        .overflow_hidden()
-                                        .bg(bg_well)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .map(|el| {
-                                            if let Some(url) = art {
-                                                el.child(
-                                                    img(url)
-                                                        .size_full()
-                                                        .object_fit(ObjectFit::Cover),
-                                                )
-                                            } else {
-                                                el.child(
-                                                    icon(IconName::Music)
-                                                        .size(px(15.0))
-                                                        .text_color(fg_muted),
-                                                )
-                                            }
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if is_cur { accent } else { fg })
-                                                .truncate()
-                                                .child(track.title.clone()),
-                                        )
-                                        .child(div().flex().text_xs().text_color(fg_muted).child(
-                                            names::artist_names("explore-artists", track, cx),
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(48.0))
-                                        .flex_none()
-                                        .text_xs()
-                                        .text_right()
-                                        .text_color(fg_muted)
-                                        .child(format_duration(track.duration_ms)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .id(("exp-next", i))
-                                                .w(px(26.0))
-                                                .h(px(26.0))
-                                                .rounded(px(5.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_color(fg_muted)
-                                                .hover(|s| s.bg(bg_panel).text_color(fg))
-                                                .on_mouse_down(
-                                                    gpui::MouseButton::Left,
-                                                    |_, _, cx| cx.stop_propagation(),
-                                                )
-                                                .on_click(cx.listener(move |app, _, _, cx| {
-                                                    queue_track(
-                                                        app,
-                                                        t_next.clone(),
-                                                        QueueAction::PlayNext,
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(
-                                                    icon(IconName::CornerDownRight).size(px(13.0)),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("exp-queue", i))
-                                                .w(px(26.0))
-                                                .h(px(26.0))
-                                                .rounded(px(5.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_color(fg_muted)
-                                                .hover(|s| s.bg(bg_panel).text_color(fg))
-                                                .on_mouse_down(
-                                                    gpui::MouseButton::Left,
-                                                    |_, _, cx| cx.stop_propagation(),
-                                                )
-                                                .on_click(cx.listener(move |app, _, _, cx| {
-                                                    queue_track(
-                                                        app,
-                                                        t_queue.clone(),
-                                                        QueueAction::AddToEnd,
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(icon(IconName::ListPlus).size(px(13.0))),
-                                        )
-                                        .child(track_menu_button(
-                                            ("exp-more", i),
-                                            track,
-                                            TrackPlace::List,
-                                            app,
-                                            cx,
-                                        )),
-                                );
-                            with_track_menu(row, track, TrackPlace::List, cx)
-                        }),
+                .child(
+                    div()
+                        .w(px(LENGTH))
+                        .flex_none()
+                        .text_xs()
+                        .text_right()
+                        .text_color(fg_muted)
+                        .child(format_duration(track.duration_ms)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .child(queue_action(("exp-next", i), QueueAction::PlayNext))
+                        .child(queue_action(("exp-queue", i), QueueAction::AddToEnd))
+                        .child(track_menu_button(
+                            ("exp-more", i),
+                            track,
+                            TrackPlace::List,
+                            app,
+                            cx,
+                        )),
+                );
+            with_track_menu(line, track, TrackPlace::List, cx)
+        };
+        page = page.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::M))
+                .child(heading_row)
+                .child(
+                    div().flex().items_start().gap(px(space::XXXL)).children(
+                        tracks
+                            .chunks(per_column)
+                            .enumerate()
+                            .map(|(column, songs)| {
+                                div().flex_1().min_w_0().child(rows().children(
+                                    songs.iter().enumerate().map(|(line, track)| {
+                                        place(column * per_column + line, track)
+                                    }),
+                                ))
+                            }),
+                    ),
                 ),
         );
     }
 
-    // Popular Mixes cards
     if !mixes.is_empty() {
+        let shown = mixes.len().min(12);
+        let (_, card_width) = frame.few_cards(MIX_CARD, shown);
         page = page.child(
             div()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(icon(IconName::Radio).size(px(16.0)).text_color(accent2))
-                        .child(
-                            div()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(fg)
-                                .child(app.store.t("Popular Mixes", "人気のミックス")),
-                        ),
-                )
-                .child(div().flex().flex_wrap().gap_3().children(
-                    mixes.into_iter().take(12).enumerate().map(|(i, mix)| {
-                        let art = sized_cover_url(&mix.thumbnail_url, 184.0, scale);
+                .gap(px(space::M))
+                .child(heading(
+                    app.store.t("Popular Mixes", "人気のミックス"),
+                    Some(IconName::Radio),
+                    &palette,
+                ))
+                .child(div().flex().flex_wrap().gap(px(frame.gutter)).children(
+                    mixes.into_iter().take(shown).enumerate().map(|(i, mix)| {
+                        let art = sized_cover_url(&mix.thumbnail_url, card_width, scale);
                         let mood = mood_name(&mix.mood, app.store.locale);
-                        let count_badge = mix
+                        let songs = mix
                             .track_count_hint
                             .map(|songs| song_count(songs as usize, app.store.locale));
-                        let title = mix.title.clone();
-                        let sub = subtitle(&mix.subtitle);
-                        let mix_click = mix;
-                        div()
-                            .id(("explore-mix-card", i))
-                            .key_context(SHORTCUT_CONTEXT)
-                            .w(px(204.0))
-                            .p_2p5()
-                            .rounded(radius_lg)
-                            .bg(bg_elevated)
-                            .border_1()
-                            .border_color(border)
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(bg_hover.alpha(0.75)).border_color(accent.alpha(0.6)))
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                play_mix(app, mix_click.clone(), cx);
-                            }))
-                            .child(
+                        let line = subtitle(&mix.subtitle);
+                        let words = caption(
+                            mix.title.clone(),
+                            (!line.is_empty()).then(|| line.into()),
+                            &palette,
+                        );
+                        card(
+                            ("explore-mix-card", i),
+                            "explore-mix",
+                            card_width,
+                            false,
+                            &palette,
+                            None,
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            play_mix(app, mix.clone(), cx);
+                        }))
+                        .child(picture(art, IconName::Radio, &palette).child(play_disc(&palette)))
+                        .child(words)
+                        .when(mood.is_some() || songs.is_some(), |card| {
+                            card.child(
                                 div()
-                                    .relative()
-                                    .w_full()
-                                    .aspect_square()
-                                    .rounded(px(6.0))
-                                    .overflow_hidden()
-                                    .bg(bg_well)
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .map(|el| {
-                                        if let Some(url) = art {
-                                            el.child(
-                                                img(url).size_full().object_fit(ObjectFit::Cover),
-                                            )
-                                        } else {
-                                            el.child(
-                                                icon(IconName::Radio)
-                                                    .size(px(24.0))
-                                                    .text_color(fg_muted),
-                                            )
-                                        }
-                                    })
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .bottom_2()
-                                            .right_2()
-                                            .w(px(28.0))
-                                            .h(px(28.0))
-                                            .rounded_full()
-                                            .bg(accent)
-                                            .text_color(on_accent)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(icon(IconName::Play).size(px(12.0))),
+                                    .gap(px(space::S))
+                                    .text_xs()
+                                    .children(
+                                        mood.map(|mood| div().text_color(accent2).child(mood)),
+                                    )
+                                    .children(
+                                        songs.map(|songs| div().text_color(fg_muted).child(songs)),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(fg)
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .child(div().text_xs().text_color(fg_muted).truncate().child(sub))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .children(mood.map(|mood| {
-                                        div()
-                                            .px_1p5()
-                                            .py(px(1.0))
-                                            .rounded_full()
-                                            .bg(accent2.alpha(0.16))
-                                            .text_xs()
-                                            .text_color(accent2)
-                                            .child(mood)
-                                    }))
-                                    .when_some(count_badge, |row, b| {
-                                        row.child(div().text_xs().text_color(fg_muted).child(b))
-                                    }),
-                            )
+                        })
                     }),
                 )),
         );
