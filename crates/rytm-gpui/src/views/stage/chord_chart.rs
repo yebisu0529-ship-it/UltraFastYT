@@ -101,11 +101,15 @@ fn current_update(store: &AppStore) -> Option<&ChordChartUpdate> {
 
 /// Meter and tempo as a player counts them. The transcriber often hears every other beat only: its
 /// 2/4 at 60 is the same bar as 4/4 at 120, and 120 is what the rest of the window says about the song.
+/// The bars keep their length, so the tempo is the chart's own doubled; where that is the same number
+/// but for the rounding, it is written as in the rest of the window.
 fn counted(chart: &TrackChordChart, heard_bpm: Option<f32>) -> (Option<&str>, Option<f32>) {
     let meter = chart.meter_label.as_deref();
     match (meter, chart.bpm, heard_bpm) {
         (Some("2/4"), Some(bpm), Some(heard)) if (heard / bpm - 2.0).abs() < 0.08 => {
-            (Some("4/4"), Some(heard))
+            let doubled = 2.0 * bpm;
+            let same = (doubled - heard).abs() < 1.0;
+            (Some("4/4"), Some(if same { heard } else { doubled }))
         }
         _ => (meter, chart.bpm),
     }
@@ -997,10 +1001,16 @@ mod tests {
         };
         let summary = |chart: &TrackChordChart, heard| chart_summary(chart, heard, false);
         assert_eq!(
-            summary(&chart, Some(119.8)).as_deref(),
-            Some("4/4 · 120 BPM")
+            summary(&chart, Some(121.2)).as_deref(),
+            Some("4/4 · 121 BPM"),
+            "the number the rest of the window shows"
         );
-        for heard in [None, Some(60.0), Some(90.0), Some(240.0)] {
+        assert_eq!(
+            summary(&chart, Some(124.0)).as_deref(),
+            Some("4/4 · 120 BPM"),
+            "too far apart: the chart's own bars count"
+        );
+        for heard in [None, Some(60.0), Some(90.0), Some(126.0), Some(240.0)] {
             assert_eq!(summary(&chart, heard).as_deref(), Some("2/4 · 60 BPM"));
         }
         chart.meter_label = Some("3/4".into());

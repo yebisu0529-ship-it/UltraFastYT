@@ -901,17 +901,19 @@ pub const JAPANESE_FONT_STACK: &[&str] = &["Hiragino Sans"];
 pub const JAPANESE_FONT_STACK: &[&str] = &["Noto Sans CJK JP", "Noto Sans JP"];
 
 /// What the library fills with the danger colour and what it draws on it. Its own dark set puts
-/// dark red on red, so the close button's cross disappeared under the pointer.
+/// dark red on red, so the close button's cross disappeared under the pointer. The words of a button
+/// that deletes lie on a tint of their own colour: they need some of the text colour to be read on it.
 fn danger_colors(palette: &RytmThemePalette, colors: &mut ThemeColor) {
     let danger: Hsla = rgb(palette.danger).into();
     colors.danger = danger;
     colors.danger_hover = rgb(mix_accent(palette.danger, palette.foreground, 0.12)).into();
     colors.danger_active = rgb(mix_accent(palette.danger, palette.canvas, 0.12)).into();
     colors.danger_foreground = rgb(palette.on_accent).into();
-    colors.button_danger = danger.opacity(0.2);
-    colors.button_danger_hover = danger.opacity(0.3);
-    colors.button_danger_active = danger.opacity(0.4);
-    colors.button_danger_foreground = danger;
+    colors.button_danger = danger.opacity(0.12);
+    colors.button_danger_hover = danger.opacity(0.18);
+    colors.button_danger_active = danger.opacity(0.22);
+    colors.button_danger_foreground =
+        rgb(mix_accent(palette.danger, palette.foreground, 0.3)).into();
 }
 
 pub fn sync_gpui_theme(palette: &RytmThemePalette, cx: &mut App) {
@@ -1115,12 +1117,17 @@ mod tests {
                 assert!(ratio >= 4.5, "{tag} {:06x} {ratio}", hex(fill));
             }
             let words = hex(colors.button_danger_foreground);
-            let button = mix_accent(palette.elevated, palette.danger, colors.button_danger.a);
-            assert!(
-                contrast(words, button) >= 4.0,
-                "{tag} words {:?}",
-                contrast(words, button)
-            );
+            for ground in [palette.canvas, palette.elevated, palette.panel] {
+                for fill in [
+                    colors.button_danger,
+                    colors.button_danger_hover,
+                    colors.button_danger_active,
+                ] {
+                    let button = mix_accent(ground, hex(fill.opacity(1.0)), fill.a);
+                    let ratio = contrast(words, button);
+                    assert!(ratio >= 4.5, "{tag} on {ground:06x} at {} {ratio}", fill.a);
+                }
+            }
         }
     }
 

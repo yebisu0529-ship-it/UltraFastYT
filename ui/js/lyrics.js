@@ -1105,11 +1105,13 @@
     }
 
     // Key, meter and tempo. The transcriber often hears every other beat only: its 2/4 at 60 is the same
-    // bar as 4/4 at 120, and 120 is what the rest of the page says about the song.
+    // bar as 4/4 at 120, and 120 is what the rest of the page says about the song. The bars keep their
+    // length, so the tempo is the chart's own doubled, written as on the rest of the page if only the
+    // rounding differs.
     chartMeta({ key_label: key, meter_label: meter, bpm }) {
       const heard = this.waveformTrackId === this.currentTrackId ? this.waveformMap?.bpm : null;
       const halved = meter === "2/4" && bpm > 0 && heard > 0 && Math.abs(heard / bpm - 2) < 0.08;
-      const [bar, tempo] = halved ? ["4/4", heard] : [meter, bpm];
+      const [bar, tempo] = halved ? ["4/4", Math.abs(2 * bpm - heard) < 1 ? heard : 2 * bpm] : [meter, bpm];
       return [key, bar, tempo ? `${Math.round(tempo)} BPM` : ""].filter(Boolean).join(" · ");
     }
 

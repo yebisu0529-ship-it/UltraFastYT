@@ -319,22 +319,24 @@ test("bars run four to a line, break on a new section and carry Japanese or Engl
 
 test("a chart that counts every other beat is written with the tempo that is heard, whichever comes first", async () => {
   const halved = { ...CHART, meter_label: "2/4", bpm: 60.2 };
-  const heard = { sections: [], peaks: [], bpm: 119.8 };
+  const heard = { sections: [], peaks: [], bpm: 121.2 };
   const written = (page) => page.host.querySelector(".chord-meta").textContent;
 
   const page = await openPanel({ bundle: instrumental(), chart: halved });
   assert.equal(written(page), "E♭ major · 2/4 · 60 BPM");
   page.stage.applyWaveformMap("song", heard);
-  assert.equal(written(page), "E♭ major · 4/4 · 120 BPM");
+  assert.equal(written(page), "E♭ major · 4/4 · 121 BPM", "the number the rest of the page shows");
 
   const late = await openPanel({ bundle: instrumental() });
   late.stage.applyWaveformMap("song", heard);
   late.stage.setChordChart({ track_id: "song", stage: "ready", chart: halved });
-  assert.equal(written(late), "E♭ major · 4/4 · 120 BPM");
+  assert.equal(written(late), "E♭ major · 4/4 · 121 BPM");
 
-  const agreed = await openPanel({ bundle: instrumental(), chart: halved });
-  agreed.stage.applyWaveformMap("song", { ...heard, bpm: 60 });
-  assert.equal(written(agreed), "E♭ major · 2/4 · 60 BPM");
+  for (const [bpm, expected] of [[124, "4/4 · 120 BPM"], [126, "2/4 · 60 BPM"], [60, "2/4 · 60 BPM"]]) {
+    const other = await openPanel({ bundle: instrumental(), chart: halved });
+    other.stage.applyWaveformMap("song", { ...heard, bpm });
+    assert.equal(written(other), `E♭ major · ${expected}`, String(bpm));
+  }
 });
 
 test("a bar with three chords or a long run of names is marked dense", async () => {
