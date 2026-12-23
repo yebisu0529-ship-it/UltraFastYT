@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 
 use rytm_core::{PlaybackStatus, VideoItem};
 
-pub(super) const SHELF_GAP: f32 = 12.0;
 pub(super) const SHELF_LIMIT: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,15 +78,6 @@ pub(super) fn with_details<'a>(
             Some((known, position))
         })
         .collect()
-}
-
-/// Cards in one collapsed shelf row, and the width that lets them fill it.
-pub(super) fn shelf_columns(available: f32) -> (usize, f32) {
-    let columns = ((available + SHELF_GAP) / (280.0 + SHELF_GAP))
-        .floor()
-        .max(1.0);
-    let width = ((available - SHELF_GAP * (columns - 1.0)) / columns).floor();
-    (columns as usize, width)
 }
 
 pub(super) fn time_hint(entry: &Entry<'_>, ja: bool) -> Option<String> {
@@ -235,13 +225,6 @@ mod tests {
         assert_eq!(kept[1].0.channel, "Somebody");
         assert_eq!(kept[1].0.duration_ms, 240_000);
         assert_eq!(kept[1].1, 20_000);
-    }
-
-    #[test]
-    fn the_shelf_fills_its_row_and_keeps_one_card_when_narrow() {
-        assert_eq!(shelf_columns(894.0), (3, 290.0));
-        assert_eq!(shelf_columns(1664.0), (5, 323.0));
-        assert_eq!(shelf_columns(240.0), (1, 240.0));
     }
 
     #[test]

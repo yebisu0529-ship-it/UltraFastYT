@@ -377,6 +377,65 @@ pub(crate) fn card(
     }
 }
 
+/// A picture in the shape of a video, 16 to 9, that fills the width of its card.
+pub(crate) fn wide_picture(
+    source: Option<impl Into<gpui::ImageSource>>,
+    glyph: IconName,
+    palette: &RytmThemePalette,
+) -> Div {
+    use super::loading;
+
+    let (well, border, accent) = (palette.well, palette.border, palette.accent);
+    div()
+        .relative()
+        .w_full()
+        .aspect_ratio(16.0 / 9.0)
+        .rounded(px(corners(palette).control))
+        .overflow_hidden()
+        .bg(rgb(well))
+        .flex()
+        .items_center()
+        .justify_center()
+        .map(|frame| match source {
+            Some(source) => frame.child(
+                img(source)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .with_loading(move || loading::thumb_placeholder(well, border, accent, glyph)),
+            ),
+            None => frame.child(
+                icon(glyph)
+                    .size(px(space::XL))
+                    .text_color(rgb(palette.muted_text)),
+            ),
+        })
+}
+
+/// What has the keyboard while a part made into a button with [`pressable`] is focused. It is
+/// not [`SHORTCUT_CONTEXT`], so Space and Enter press the part and nothing else.
+const PRESSABLE_CONTEXT: &str = "UltraFastYTPressable";
+
+/// Gives a part what a button of the interface library has: a stop for the Tab key, a press with
+/// Enter or Space, and a name for screen readers. For a part that stands where such a button
+/// stood. A press with the mouse leaves the keyboard where it was.
+pub(crate) fn pressable(
+    part: Stateful<Div>,
+    name: impl Into<SharedString>,
+    palette: &RytmThemePalette,
+) -> Stateful<Div> {
+    use gpui::StatefulInteractiveElement as _;
+
+    let ring = rgb(palette.accent);
+    part.key_context(PRESSABLE_CONTEXT)
+        .tab_index(0)
+        .role(gpui::accesskit::Role::Button)
+        .aria_label(name)
+        // A spread shadow fills an element without a background, so the mark is an edge and a
+        // tint.
+        .focus_visible(move |s| s.border_color(ring).bg(ring.alpha(0.26)))
+        .on_any_mouse_down(|_, window, _| window.prevent_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

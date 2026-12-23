@@ -30,8 +30,16 @@ use rytm_server::{BackendError, BackendResult, PlayRequest, RytmBackend};
 use crate::{
     WindowAction,
     app::{ControlAction, Overlay, UltraFastApp},
-    components::{loading, volume},
-    glass::{self, Surface, cast, glass_hover, glass_mode, glass_plate, jacket_shadow, plate},
+    components::{
+        loading,
+        page::{PageFrame, PageHeader, TITLE_LINE, page_button, space},
+        parts::{
+            self, OUTSET, ROW_COVER, SLIM_COVER, chip, corners, heading, pressable, row, rows,
+            segment, segments, wide_picture,
+        },
+        volume,
+    },
+    glass::{self, Surface, cast, glass_mode, glass_plate, jacket_shadow, plate},
     http_client::{card_thumbnail_url, hero_cover_url, image_url},
     i18n::{Locale, Text},
     icons::{IconName, icon},
@@ -47,12 +55,14 @@ mod autoplay;
 mod feedback;
 mod gesture;
 mod keys;
+mod layout;
 mod resume;
 
 use autoplay::{EndContext, SleepLatch, SleepTimer, UpNext};
 use feedback::{BezelIcon, Feedback, Side};
 use gesture::{Click, Gesture, Held, Released, StagePointer};
 use keys::{KeyMods, WatchKey, adjacent_chapter, chapter_at};
+use layout::{Cards, ListLayout, TheaterPlan, WatchPlan};
 
 /// The controls that float over the video in fullscreen, and when they step aside.
 #[derive(Default)]
@@ -682,6 +692,10 @@ pub(crate) struct CinemaState {
     /// The related videos are pulled up over the fullscreen video.
     drawer_open: bool,
     drawer_scroll: gpui::ScrollHandle,
+    /// Where the pane beside the video is scrolled to.
+    pane_scroll: gpui::ScrollHandle,
+    /// The height the page of the video was last laid out at.
+    page_height: Rc<Cell<Option<f32>>>,
     mini_pending: bool,
     initialized: bool,
     watcher: bool,
@@ -782,115 +796,251 @@ pub fn render(
 
     let fullscreen = view == YtView::Cinema && window.is_fullscreen();
     let watching = view == YtView::Cinema && current_id(app).is_some();
-    let mut root = div().size_full().min_h_0().flex().flex_col();
-    if !(fullscreen || watching) {
-        root = root.child(navigation(app, window, cx));
-    }
+    let root = div().size_full().min_h_0().flex().flex_col();
     if view != YtView::Cinema {
         ensure_stopped(app, &ui, window, cx);
     }
+    if fullscreen || watching {
+        return root.child(watch(app, &ui, window, cx).into_any_element());
+    }
+    let search = search_input(app, window, cx);
     let body = match view {
-        YtView::Home => home(app, &ui, window, cx).into_any_element(),
-        YtView::Subscriptions => subscriptions(app, &ui, window, cx).into_any_element(),
-        YtView::WatchLater => watch_later(app, &ui, window, cx).into_any_element(),
-        YtView::Search => search_results(app, &ui, window, cx).into_any_element(),
-        YtView::Cinema => watch(app, &ui, window, cx).into_any_element(),
+        YtView::Home => home(app, &ui, &search, window, cx).into_any_element(),
+        YtView::Subscriptions => subscriptions(app, &ui, &search, window, cx).into_any_element(),
+        YtView::WatchLater => watch_later(app, &ui, &search, window, cx).into_any_element(),
+        YtView::Search => search_results(app, &ui, &search, window, cx).into_any_element(),
+        YtView::Cinema => {
+            ensure_stopped(app, &ui, window, cx);
+            nothing_playing(app, &search, window, cx).into_any_element()
+        }
     };
     root.child(body)
 }
 
-fn navigation(
+/// The field that searches YouTube. The first list that is shown makes it.
+fn search_input(
     app: &mut UltraFastApp,
     window: &mut Window,
     cx: &mut Context<UltraFastApp>,
+) -> Entity<InputState> {
+    if let Some(input) = &app.store.cinema_search_input {
+        return input.clone();
+    }
+    let placeholder = app.store.tr(Text::SearchYouTube);
+    let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+    cx.subscribe_in(&input, window, move |app, input, event, window, cx| {
+        if matches!(event, InputEvent::PressEnter { .. }) && !input.read(cx).is_composing() {
+            submit_search(app, input.read(cx).value().to_string(), window, cx);
+        }
+    })
+    .detach();
+    app.store.cinema_search_input = Some(input.clone());
+    input
+}
+
+/// The search field with its button, `width` wide together.
+fn search_box(
+    app: &UltraFastApp,
+    input: &Entity<InputState>,
+    width: f32,
+    cx: &Context<UltraFastApp>,
 ) -> Div {
-    let input = if let Some(input) = &app.store.cinema_search_input {
-        input.clone()
-    } else {
-        let placeholder = app.store.tr(Text::SearchYouTube);
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-        cx.subscribe_in(&input, window, move |app, input, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) && !input.read(cx).is_composing() {
-                submit_search(
-                    app,
-                    input.read(cx).value().to_string(),
-                    window,
-                    cx,
-                );
-            }
-        })
-        .detach();
-        app.store.cinema_search_input = Some(input.clone());
-        input
-    };
-    let search_input = input.clone();
-    let tabs = (!app.show_sidebar()).then(|| {
-        let tabs = [
-            (YtView::Home, Text::Home),
-            (YtView::Subscriptions, Text::Subscriptions),
-            (YtView::WatchLater, Text::WatchLater),
-            (YtView::Search, Text::Search),
-            (YtView::Cinema, Text::Cinema),
-        ];
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .children(tabs.into_iter().enumerate().map(|(index, (view, label))| {
-                pill(
-                    ("youtube-tab", index),
-                    app.store.tr(label),
-                    view == app.store.yt_view,
-                )
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    app.dispatch(ControlAction::YouTube(view), window, cx);
-                    app.window_focus.focus(window, cx);
-                }))
-            }))
-    });
-    let border = cx.theme().border;
     let palette = current_palette(app);
-    let glass = glass_mode(app);
+    let label = app.store.tr(Text::Search);
+    let asked = input.clone();
     div()
+        .flex_none()
+        .w(px(width))
         .flex()
-        .flex_wrap()
         .items_center()
-        .gap_3()
-        .px_4()
-        .py_3()
-        .border_b_1()
-        .map(|bar| match glass {
-            Some(mode) => glass_plate(bar, mode, &palette, Surface::Chrome),
-            None => bar.border_color(border),
-        })
-        .children(tabs)
+        .gap(px(space::S))
         .child(
+            div().flex_1().min_w_0().child(
+                Input::new(input)
+                    .cleanable(true)
+                    .aria_label(app.store.t("Search YouTube", "YouTube を検索")),
+            ),
+        )
+        .child(
+            pressable(
+                page_button(
+                    "yt-search-submit",
+                    IconName::Search,
+                    label,
+                    false,
+                    &palette,
+                    glass_mode(app),
+                ),
+                label,
+                &palette,
+            )
+            .on_click(cx.listener(move |app, _, window, cx| {
+                submit_search(app, asked.read(cx).value().to_string(), window, cx)
+            })),
+        )
+}
+
+/// The other lists to go to. Only a window without its sidebar needs them on the page.
+fn list_tabs(app: &UltraFastApp, list: &ListLayout, cx: &Context<UltraFastApp>) -> Option<Div> {
+    if app.show_sidebar() {
+        return None;
+    }
+    let palette = current_palette(app);
+    let accent = rgb(palette.accent);
+    let tabs = [
+        (YtView::Home, Text::Home),
+        (YtView::Subscriptions, Text::Subscriptions),
+        (YtView::WatchLater, Text::WatchLater),
+        (YtView::Search, Text::Search),
+        (YtView::Cinema, Text::Cinema),
+    ];
+    // Five views of one thing. A page too narrow for them in one piece shows chips, which wrap.
+    let bar = if list.tabs_in_one_piece {
+        segments(&palette)
+    } else {
+        div().flex().flex_wrap().gap(px(space::S))
+    }
+    .children(tabs.into_iter().enumerate().map(|(index, (view, label))| {
+        let label = app.store.tr(label);
+        let chosen = view == app.store.yt_view;
+        let tab = if list.tabs_in_one_piece {
+            segment(("youtube-tab", index), label, chosen, &palette)
+        } else {
+            chip(("youtube-tab", index), label, chosen, accent, &palette)
+        };
+        pressable(tab, label, &palette).on_click(cx.listener(move |app, _, window, cx| {
+            app.dispatch(ControlAction::YouTube(view), window, cx);
+            app.window_focus.focus(window, cx);
+        }))
+    }));
+    Some(div().flex().child(bar))
+}
+
+/// How a list of videos begins: the name of the page with the search beside or under it. Returns
+/// the page, and the column for what the list shows. `shorts` is the Shorts switch when it
+/// stands beside the search.
+fn list_page(
+    app: &UltraFastApp,
+    id: &'static str,
+    name: impl Into<SharedString>,
+    list: &ListLayout,
+    search: &Entity<InputState>,
+    shorts: Option<gpui::Stateful<Div>>,
+    cx: &Context<UltraFastApp>,
+) -> (gpui::Stateful<Div>, Div) {
+    let frame = list.frame;
+    let search = search_box(app, search, list.search, cx);
+    let mut header = PageHeader::new(name, &current_palette(app));
+    let mut under = Vec::new();
+    if list.search_beside {
+        header = header.action(search);
+        if let Some(shorts) = shorts {
+            header = header.action(shorts);
+        }
+    } else {
+        under.push(
             div()
                 .flex()
-                .flex_1()
-                .min_w(px(235.0))
                 .items_center()
-                .gap_2()
-                .child(
-                    div().flex_1().child(
-                        Input::new(&input)
-                            .cleanable(true)
-                            .aria_label(app.store.t("Search YouTube", "YouTube を検索")),
-                    ),
-                )
-                .child(
-                    pill("yt-search-submit", app.store.tr(Text::Search), false).on_click(
-                        cx.listener(move |app, _, window, cx| {
-                            submit_search(
-                                app,
-                                search_input.read(cx).value().to_string(),
-                                window,
-                                cx,
-                            )
-                        }),
-                    ),
-                ),
+                .gap(px(space::S))
+                .child(search)
+                .children(shorts),
+        );
+    }
+    under.extend(list_tabs(app, list, cx));
+    let mut page = frame.begin(
+        div()
+            .id(id)
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&crate::navigation::page_scroll(app)),
+        header,
+    );
+    // The search and the tabs belong to the name of the page: they stand closer to it and to
+    // each other than the parts of the page do.
+    let belongs_to_name = !under.is_empty();
+    for (index, line) in under.into_iter().enumerate() {
+        let above = if index == 0 {
+            frame.lead
+        } else {
+            frame.section
+        };
+        page = page.child(line.mt(px(space::M - above)));
+    }
+    let column = div()
+        .flex()
+        .flex_col()
+        .gap(px(frame.section))
+        .when(belongs_to_name, |column| {
+            column.mt(px(frame.lead - frame.section))
+        });
+    (page, column)
+}
+
+/// A heading with what belongs at the end of its line.
+fn heading_line(
+    title: impl Into<SharedString>,
+    palette: &RytmThemePalette,
+    end: impl IntoIterator<Item = gpui::AnyElement>,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::L))
+        .child(heading(title, None, palette).flex_1().min_w_0())
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(space::S))
+                .children(end),
         )
+}
+
+/// A part of a list: its heading, when it has one, and its videos.
+fn section(heading: Option<Div>, videos: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(space::M))
+        .children(heading)
+        .child(videos)
+}
+
+/// One quiet sentence where a list has nothing to show.
+fn note(text: impl Into<SharedString>, palette: &RytmThemePalette) -> Div {
+    div()
+        .text_sm()
+        .line_height(px(20.0))
+        .text_color(rgb(palette.secondary_text))
+        .child(text.into())
+}
+
+/// The Cinema page while nothing plays.
+fn nothing_playing(
+    app: &UltraFastApp,
+    search: &Entity<InputState>,
+    window: &Window,
+    cx: &Context<UltraFastApp>,
+) -> impl IntoElement + use<> {
+    let list = ListLayout::new(app.content_width(window), false);
+    let (page, column) = list_page(
+        app,
+        "youtube-cinema-empty",
+        app.store.tr(Text::Cinema),
+        &list,
+        search,
+        None,
+        cx,
+    );
+    page.child(column.child(note(
+        app.store.tr(Text::NothingPlaying),
+        &current_palette(app),
+    )))
 }
 
 fn submit_search(
@@ -907,34 +1057,12 @@ fn submit_search(
     crate::navigation::load_video_search(app, query, cx);
 }
 
+/// A choice in one of the player's menus.
 fn pill(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Button {
     Button::new(id)
         .small()
         .label(label)
         .when(selected, |button| button.primary())
-}
-
-fn scroll(id: &'static str) -> gpui::Stateful<Div> {
-    div()
-        .id(id)
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .overflow_y_scroll()
-        .px_4()
-        .py_3()
-}
-
-/// A page that is still where the listener left it when they come back to it.
-fn scroll_page(app: &UltraFastApp, id: &'static str) -> gpui::Stateful<Div> {
-    scroll(id).track_scroll(&crate::navigation::page_scroll(app))
-}
-
-fn title(label: impl Into<SharedString>) -> Div {
-    div()
-        .text_lg()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .child(label.into())
 }
 
 fn load_home(
@@ -1119,184 +1247,236 @@ fn shelf_title(title: &str, locale: Locale) -> &str {
     }
 }
 
+/// A first part that is named like the page itself says nothing the page's name has not said.
+fn repeats_the_page(title: &str) -> bool {
+    let title = title.trim();
+    title.is_empty() || title.eq_ignore_ascii_case("home") || title == "ホーム"
+}
+
+/// The line a part gets for itself while there is no heading whose line it could stand in.
+fn own_line(part: gpui::AnyElement) -> Div {
+    div().flex().justify_end().child(part)
+}
+
 fn home(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
+    search: &Entity<InputState>,
     window: &Window,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
-    let hide = app.store.cinema_hide_shorts;
-    let change = ui.clone();
-    let mut content = scroll_page(app, "youtube-home").child(
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(title(app.store.tr(Text::Home)))
-            .child(
-                pill(
-                    "hide-shorts",
-                    app.store.t("Hide Shorts", "ショートを隠す"),
-                    hide,
-                )
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.store.cinema_hide_shorts = !app.store.cinema_hide_shorts;
-                    app.store.yt_home = None;
-                    app.store.yt_home_loading = false;
-                    load_home(app, &change, None, cx);
-                    cx.notify();
-                })),
-            ),
-    );
-    content = content.children(continue_shelf(app, ui, window, cx));
-    if let Some(home) = &app.store.yt_home {
-        for (index, section) in home.sections.iter().enumerate() {
-            content =
-                content.child(
-                    div()
-                        .pt_4()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .children((!section.title.is_empty()).then(|| {
-                            title(shelf_title(&section.title, app.store.locale).to_owned())
-                        }))
-                        .child(grid(
-                            app,
-                            ui,
-                            section.items.iter(),
-                            index,
-                            false,
-                            window,
-                            cx,
-                        )),
-                );
-        }
-        if let Some(token) = home.continuation.clone() {
-            let button_state = ui.clone();
-            let button_token = token.clone();
-            content = content.child(
-                div().py_3().child(
-                    pill(
-                        "youtube-load-more",
-                        app.store.t("Load more", "さらに表示"),
-                        false,
-                    )
-                    .disabled(app.store.yt_home_loading)
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        load_home(app, &button_state, Some(button_token.clone()), cx)
-                    })),
-                ),
-            );
-            if !app.store.yt_home_loading
-                && ui.read(cx).continuation_attempted.as_ref() != Some(&token)
-            {
-                let entity = cx.weak_entity();
-                let state = ui.downgrade();
-                content = content.child(
-                    canvas(
-                        move |bounds, window, cx| {
-                            let clip = window.content_mask().bounds;
-                            if bounds.origin.y < clip.bottom() && bounds.bottom() > clip.origin.y {
-                                window.defer(cx, move |_, cx| {
-                                    let Some(state) = state.upgrade() else { return };
-                                    let _ = entity.update(cx, |app, cx| {
-                                        if app.store.axis == AppAxis::YouTube
-                                            && app.store.yt_view == YtView::Home
-                                            && app
-                                                .store
-                                                .yt_home
-                                                .as_ref()
-                                                .and_then(|home| home.continuation.as_ref())
-                                                == Some(&token)
-                                            && state.read(cx).continuation_attempted.as_ref()
-                                                != Some(&token)
-                                        {
-                                            load_home(app, &state, Some(token), cx);
-                                            cx.notify();
-                                        }
-                                    });
-                                });
-                            }
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .w_full()
-                    .h(px(1.0)),
-                );
-            }
-        }
-    } else if !app.store.yt_home_loading {
-        let state = ui.clone();
-        content = content.child(
-            pill(
-                "youtube-home-retry",
-                app.store.t("Reload", "再読み込み"),
-                false,
-            )
-            .on_click(cx.listener(move |app, _, _, cx| {
-                load_home(app, &state, None, cx);
-                cx.notify();
-            })),
-        );
-    }
     let palette = current_palette(app);
     let glass = glass_mode(app);
-    let is_ja = app.store.locale == Locale::Ja;
-    if app.store.yt_home_loading && app.store.yt_home.is_none() {
-        return content.child(loading::youtube_skeleton_grid(
-            app.store.anim_phase,
+    let list = ListLayout::new(app.content_width(window), true);
+    let change = ui.clone();
+    let hide_shorts = app.store.t("Hide Shorts", "ショートを隠す");
+    let shorts = pressable(
+        chip(
+            "hide-shorts",
+            hide_shorts,
+            app.store.cinema_hide_shorts,
+            rgb(palette.accent),
             &palette,
-            is_ja,
-            app.store
-                .t("Tuning up YouTube Home", "YouTube ホームを準備中"),
-            8,
-            grid_card_width(app, window),
+        ),
+        hide_shorts,
+        &palette,
+    )
+    .on_click(cx.listener(move |app, _, _, cx| {
+        app.store.cinema_hide_shorts = !app.store.cinema_hide_shorts;
+        app.store.yt_home = None;
+        app.store.yt_home_loading = false;
+        load_home(app, &change, None, cx);
+        cx.notify();
+    }));
+    // On a page too narrow for the switch beside the search, it waits for the first heading.
+    let (beside, mut waiting) = if list.shorts_beside {
+        (Some(shorts), None)
+    } else {
+        (None, Some(shorts.into_any_element()))
+    };
+    let (page, mut column) = list_page(
+        app,
+        "youtube-home",
+        app.store.tr(Text::Home),
+        &list,
+        search,
+        beside,
+        cx,
+    );
+    let started = continue_shelf(app, ui, &list, &mut waiting, cx);
+    let under_started = started.is_some();
+    column = column.children(started);
+
+    let loading = app.store.yt_home_loading;
+    let Some(home) = &app.store.yt_home else {
+        column = column.children(waiting.map(own_line));
+        if loading {
+            return page.child(
+                column.child(loading_cards(
+                    app,
+                    list.cards,
+                    app.store
+                        .t("Tuning up YouTube Home", "YouTube ホームを準備中"),
+                )),
+            );
+        }
+        let state = ui.clone();
+        let reload = app.store.t("Reload", "再読み込み");
+        return page.child(
+            column.child(
+                div().flex().child(
+                    pressable(
+                        page_button(
+                            "youtube-home-retry",
+                            IconName::RefreshCw,
+                            reload,
+                            false,
+                            &palette,
+                            glass,
+                        ),
+                        reload,
+                        &palette,
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        load_home(app, &state, None, cx);
+                        cx.notify();
+                    })),
+                ),
+            ),
+        );
+    };
+
+    for (index, part) in home.sections.iter().enumerate() {
+        let title = shelf_title(&part.title, app.store.locale);
+        let title = if index > 0 || !repeats_the_page(title) {
+            title
+        } else if under_started {
+            // Without a name of their own these would read as more of the started videos.
+            app.store.t("Recommended", "おすすめ")
+        } else {
+            ""
+        };
+        let end = waiting.take();
+        let line = (!title.is_empty() || end.is_some())
+            .then(|| heading_line(title.to_owned(), &palette, end));
+        column = column.child(section(
+            line,
+            grid(app, ui, part.items.iter(), index, false, list.cards, cx),
         ));
     }
-    content.when(app.store.yt_home_loading, |content| {
-        content.child(
-            div().py_3().flex().items_center().child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded_full()
-                    .border_1()
-                    .map(|pill| {
-                        plate(
-                            pill,
-                            glass,
-                            &palette,
-                            Surface::Card,
-                            rgb(palette.elevated),
-                            rgb(palette.border),
-                        )
-                    })
-                    .flex()
-                    .items_center()
-                    .gap_2p5()
-                    .child(loading::cinema_dots_indicator(
-                        app.store.anim_phase,
-                        palette.secondary_text,
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(palette.secondary_text))
-                            .child(app.store.t("Loading more", "さらに読み込み中")),
-                    ),
+    column = column.children(waiting.map(own_line));
+
+    let more = home.continuation.clone().map(|token| {
+        let label = app.store.t("Load more", "さらに表示");
+        let button_state = ui.clone();
+        let button_token = token.clone();
+        let button = pressable(
+            page_button(
+                "youtube-load-more",
+                IconName::ChevronDown,
+                label,
+                loading,
+                &palette,
+                glass,
             ),
+            label,
+            &palette,
         )
-    })
+        .when(!loading, |button| {
+            button.on_click(cx.listener(move |app, _, _, cx| {
+                load_home(app, &button_state, Some(button_token.clone()), cx)
+            }))
+        });
+        // The rest loads by itself once the end of the list comes into view.
+        let in_view = (!loading && ui.read(cx).continuation_attempted.as_ref() != Some(&token))
+            .then(|| {
+                let entity = cx.weak_entity();
+                let state = ui.downgrade();
+                canvas(
+                    move |bounds, window, cx| {
+                        let clip = window.content_mask().bounds;
+                        if bounds.origin.y < clip.bottom() && bounds.bottom() > clip.origin.y {
+                            window.defer(cx, move |_, cx| {
+                                let Some(state) = state.upgrade() else { return };
+                                let _ = entity.update(cx, |app, cx| {
+                                    if app.store.axis == AppAxis::YouTube
+                                        && app.store.yt_view == YtView::Home
+                                        && app
+                                            .store
+                                            .yt_home
+                                            .as_ref()
+                                            .and_then(|home| home.continuation.as_ref())
+                                            == Some(&token)
+                                        && state.read(cx).continuation_attempted.as_ref()
+                                            != Some(&token)
+                                    {
+                                        load_home(app, &state, Some(token), cx);
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .w_full()
+                .h(px(1.0))
+            });
+        div().flex().flex_col().child(button).children(in_view)
+    });
+    let loading_more = loading.then(|| {
+        div()
+            .h(px(parts::CONTROL))
+            .px(px(space::M))
+            .rounded_full()
+            .border_1()
+            .map(|pill| {
+                plate(
+                    pill,
+                    glass,
+                    &palette,
+                    Surface::Card,
+                    rgb(palette.elevated),
+                    rgb(palette.border),
+                )
+            })
+            .flex()
+            .items_center()
+            .gap(px(space::S))
+            .child(loading::cinema_dots_indicator(
+                app.store.anim_phase,
+                palette.secondary_text,
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.secondary_text))
+                    .child(app.store.t("Loading more", "さらに読み込み中")),
+            )
+    });
+    if more.is_some() || loading_more.is_some() {
+        column = column.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::M))
+                .children(more)
+                .children(loading_more),
+        );
+    }
+    page.child(column)
 }
 
 fn continue_shelf(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
-    window: &Window,
+    list: &ListLayout,
+    waiting: &mut Option<gpui::AnyElement>,
     cx: &Context<UltraFastApp>,
 ) -> Option<Div> {
+    let palette = current_palette(app);
+    let glass = glass_mode(app);
     let state = ui.read(cx);
     let entries = resume::entries(
         live_entry(app),
@@ -1307,257 +1487,103 @@ fn continue_shelf(
     if entries.is_empty() {
         return None;
     }
-    let (columns, card_w) = resume::shelf_columns(content_width(app, window));
+    // One row of the cards the lists below are made of. The rest waits behind "Show all".
+    let columns = list.cards.columns;
     let overflow = entries.len() > columns;
     let expanded = overflow && state.resume_expanded;
     let toggle = overflow.then(|| {
         let state = ui.clone();
-        Button::new("youtube-continue-toggle")
-            .ghost()
-            .xsmall()
-            .label(if expanded {
-                app.store.t("Show less", "折りたたむ").to_owned()
-            } else {
-                format!(
-                    "{} ({})",
-                    app.store.t("Show all", "すべて表示"),
-                    entries.len()
-                )
+        let (glyph, label): (_, SharedString) = if expanded {
+            (
+                IconName::ChevronUp,
+                app.store.t("Show less", "折りたたむ").into(),
+            )
+        } else {
+            let all = app.store.t("Show all", "すべて表示");
+            (
+                IconName::ChevronDown,
+                format!("{all} ({})", entries.len()).into(),
+            )
+        };
+        pressable(
+            page_button(
+                "youtube-continue-toggle",
+                glyph,
+                label.clone(),
+                false,
+                &palette,
+                glass,
+            ),
+            label,
+            &palette,
+        )
+        .on_click(cx.listener(move |_, _, _, cx| {
+            state.update(cx, |ui, cx| {
+                ui.resume_expanded = !ui.resume_expanded;
+                cx.notify();
             })
-            .on_click(cx.listener(move |_, _, _, cx| {
-                state.update(cx, |ui, cx| {
-                    ui.resume_expanded = !ui.resume_expanded;
-                    cx.notify();
-                })
-            }))
+        }))
+        .into_any_element()
     });
     let shown = if expanded { entries.len() } else { columns };
-    Some(
-        div()
-            .pt_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(current_palette(app).foreground))
-                            .child(app.store.t("Continue watching", "続きを見る")),
-                    )
-                    .children(toggle),
+    let is_ja = app.store.locale == Locale::Ja;
+    let cards = entries
+        .iter()
+        .take(shown)
+        .enumerate()
+        .map(|(index, entry)| {
+            let video = entry.video;
+            let live = entry.kind != resume::Kind::Saved;
+            let line = [Some(video.channel.clone()), resume::time_hint(entry, is_ja)];
+            let face = Face {
+                picture: state.thumbs.get(&video.thumbnail_url),
+                badge: badge(
+                    app,
+                    live.then_some(entry.kind),
+                    entry.duration_ms.max(video.duration_ms),
+                ),
+                live,
+                progress: Some((entry.position_ms, entry.duration_ms)),
+                line: one_line(line),
+                corner: (!live).then(|| clear_button(app, ui, entry, index, cx).into_any_element()),
+            };
+            let item = video.clone();
+            let position = entry.position_ms;
+            video_card(
+                ("youtube-continue", index),
+                CONTINUE_GROUP,
+                video,
+                face,
+                list.cards.width,
+                &palette,
+                glass,
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(resume::SHELF_GAP))
-                    .children(
-                        entries
-                            .iter()
-                            .take(shown)
-                            .enumerate()
-                            .map(|(index, entry)| continue_card(app, ui, entry, index, card_w, cx)),
-                    ),
-            ),
-    )
+            .on_click(cx.listener(move |app, _, window, cx| {
+                play_video(app, item.clone(), Some(position), window, cx)
+            }))
+        });
+    Some(section(
+        Some(heading_line(
+            app.store.t("Continue watching", "続きを見る"),
+            &palette,
+            toggle.into_iter().chain(waiting.take()),
+        )),
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(list.cards.gutter))
+            .children(cards),
+    ))
 }
 
-fn continue_card(
-    app: &UltraFastApp,
-    ui: &Entity<CinemaState>,
-    entry: &resume::Entry<'_>,
-    index: usize,
-    card_w: f32,
-    cx: &Context<UltraFastApp>,
-) -> gpui::Stateful<Div> {
-    let palette = current_palette(app);
-    let glass = glass_mode(app);
-    let accent = rgb(palette.accent);
-    let video = entry.video;
-    let live = entry.kind != resume::Kind::Saved;
-    let (action, badge) = match entry.kind {
-        resume::Kind::Saved => (app.store.t("Resume", "続きから"), IconName::Play),
-        resume::Kind::Playing => (
-            app.store.t("Now playing", "再生中"),
-            IconName::AudioWaveform,
-        ),
-        resume::Kind::Paused => (app.store.t("Paused", "一時停止中"), IconName::Play),
-    };
-    let hint = resume::time_hint(entry, app.store.locale == Locale::Ja);
-    let thumb_w = (card_w * 0.4).floor().min(136.0);
-    let thumb_h = (thumb_w * 9.0 / 16.0).round();
-    let r_card = (u16::from(palette.radius_large) + 6).clamp(8, 14) as f32;
-    let (hover_bg, hover_border) = (palette.hover, palette.border_strong);
-    let (thumb_bg, thumb_border, thumb_accent) = (palette.well, palette.border, palette.accent);
-    let group: SharedString = format!("youtube-continue-{index}").into();
-    let clear = (!live).then(|| clear_button(app, ui, entry, index, group.clone(), cx));
-    let item = video.clone();
-    let position = entry.position_ms;
-    div()
-        .id(("youtube-continue", index))
-        .group(group)
-        .w(px(card_w))
-        .flex()
-        .items_center()
-        .gap(px(10.0))
-        .p(px(8.0))
-        .rounded(px(r_card))
-        .border_1()
-        .map(|card| match glass {
-            Some(mode) => card
-                .bg(glass::surface(&palette, mode, Surface::Card))
-                .border_color(if live {
-                    accent.alpha(0.7)
-                } else {
-                    glass::edge(mode)
-                })
-                .when(live, |card| {
-                    card.shadow(vec![cast(accent, 0.3, 8.0, 24.0, -8.0)])
-                })
-                .hover(move |card| {
-                    card.border_color(accent.alpha(0.6))
-                        .shadow(glass_hover(mode, accent))
-                }),
-            None => card
-                .border_color(if live {
-                    accent.alpha(0.5)
-                } else {
-                    rgb(palette.border)
-                })
-                .bg(rgb(palette.panel))
-                .hover(move |card| card.bg(rgb(hover_bg)).border_color(rgb(hover_border))),
-        })
-        .cursor_pointer()
-        .on_click(cx.listener(move |app, _, window, cx| {
-            play_video(app, item.clone(), Some(position), window, cx)
-        }))
-        .child(
-            div()
-                .relative()
-                .flex_none()
-                .w(px(thumb_w))
-                .h(px(thumb_h))
-                .rounded(px(r_card - 4.0))
-                .overflow_hidden()
-                .bg(rgb(thumb_bg))
-                .when_some(glass, |thumb, mode| thumb.shadow(jacket_shadow(mode)))
-                .children(ui.read(cx).thumbs.get(&video.thumbnail_url).map(|source| {
-                    img(source)
-                        .size_full()
-                        .object_fit(ObjectFit::Cover)
-                        .with_loading(move || {
-                            loading::thumb_placeholder(
-                                thumb_bg,
-                                thumb_border,
-                                thumb_accent,
-                                IconName::Clapperboard,
-                            )
-                        })
-                }))
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .size(px(26.0))
-                                .rounded_full()
-                                .bg(gpui::black().alpha(0.55))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon(badge).size(px(12.0)).text_color(gpui::white())),
-                        ),
-                )
-                .when(entry.duration_ms > 0, |thumb| {
-                    thumb.child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .left_0()
-                            .right_0()
-                            .h(px(3.0))
-                            .bg(gpui::white().alpha(0.22))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(ratio(entry.position_ms, entry.duration_ms)))
-                                    .bg(rgb(palette.accent)),
-                            ),
-                    )
-                })
-                .children(clear),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .line_height(px(17.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.foreground))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .line_clamp(2)
-                        .child(video.title.clone()),
-                )
-                .when(!video.channel.is_empty(), |text| {
-                    text.child(
-                        div()
-                            .text_size(px(12.0))
-                            .line_height(px(16.0))
-                            .truncate()
-                            .text_color(rgb(palette.muted_text))
-                            .child(video.channel.clone()),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .min_w_0()
-                        .text_size(px(11.5))
-                        .line_height(px(16.0))
-                        .child(
-                            div()
-                                .flex_none()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.accent))
-                                .child(action),
-                        )
-                        .children(hint.map(|hint| {
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(rgb(palette.secondary_text))
-                                .child(format!("· {hint}"))
-                        })),
-                ),
-        )
-}
+/// Names the cards of started videos for what only shows while the pointer is over one.
+const CONTINUE_GROUP: &str = "youtube-continue";
 
 fn clear_button(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
     entry: &resume::Entry<'_>,
     index: usize,
-    card_group: SharedString,
     cx: &Context<UltraFastApp>,
 ) -> gpui::Stateful<Div> {
     let label = app.store.t(
@@ -1567,60 +1593,233 @@ fn clear_button(
     let state = ui.clone();
     let id = entry.video.id.clone();
     let duration = entry.duration_ms;
+    corner_button(("youtube-continue-clear", index), label)
+        .opacity(0.0)
+        .group_hover(CONTINUE_GROUP, |style| style.opacity(1.0))
+        .on_click(
+            cx.listener(move |app, _, _, cx| clear_resume(app, &state, id.clone(), duration, cx)),
+        )
+}
+
+/// A small round button over the top right corner of a picture, which takes its video off the
+/// list. A press on it is not a press on the card.
+fn corner_button(id: impl Into<ElementId>, label: &'static str) -> gpui::Stateful<Div> {
     div()
-        .id(("youtube-continue-clear", index))
+        .id(id)
         .absolute()
-        .top(px(4.0))
-        .right(px(4.0))
-        .size(px(20.0))
+        .top(px(space::S))
+        .right(px(space::S))
+        .size(px(SMALL_BUTTON))
         .rounded_full()
         .flex()
         .items_center()
         .justify_center()
         .bg(gpui::black().alpha(0.6))
-        .opacity(0.0)
-        .group_hover(card_group, |style| style.opacity(1.0))
         .hover(|style| style.bg(gpui::black().alpha(0.85)))
         .role(gpui::accesskit::Role::Button)
         .aria_label(label)
         .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(
-            cx.listener(move |app, _, _, cx| clear_resume(app, &state, id.clone(), duration, cx)),
+        .child(icon(IconName::X).size(px(14.0)).text_color(gpui::white()))
+}
+
+/// A small button inside a row or over a picture is this large, with a glyph of 14.
+const SMALL_BUTTON: f32 = 28.0;
+
+/// A small button that stands for itself beside the thing it acts on. Its name is shown under
+/// the pointer and read by screen readers.
+fn small_button(
+    id: impl Into<ElementId>,
+    glyph: IconName,
+    label: &'static str,
+    palette: &RytmThemePalette,
+) -> gpui::Stateful<Div> {
+    let bright = rgb(palette.foreground);
+    let hover = rgb(palette.hover);
+    pressable(
+        div()
+            .id(id)
+            .flex_none()
+            .size(px(SMALL_BUTTON))
+            .rounded(px(corners(palette).thumb))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(rgb(palette.muted_text))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover).text_color(bright))
+            .child(icon(glyph).size(px(14.0))),
+        label,
+        palette,
+    )
+    .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+}
+
+/// What a card or a row shows of its video besides the name.
+struct Face {
+    picture: Option<SharedUri>,
+    /// Its length, or that it is the video in the player.
+    badge: Option<SharedString>,
+    /// It is the video in the player.
+    live: bool,
+    /// How far it was watched, and of how much.
+    progress: Option<(u64, u64)>,
+    /// The quiet line under the name.
+    line: String,
+    /// What lies over the top right corner of the picture.
+    corner: Option<gpui::AnyElement>,
+}
+
+/// What stands on the picture of a video: that it plays or waits in the player, else its length.
+fn badge(app: &UltraFastApp, live: Option<resume::Kind>, duration_ms: u64) -> Option<SharedString> {
+    match live {
+        Some(resume::Kind::Paused) => Some(app.store.t("Paused", "一時停止中").into()),
+        Some(_) => Some(app.store.t("Now playing", "再生中").into()),
+        None => (duration_ms > 0).then(|| time(duration_ms).into()),
+    }
+}
+
+/// The facts there are, in one line.
+fn one_line(facts: impl IntoIterator<Item = Option<String>>) -> String {
+    facts
+        .into_iter()
+        .flatten()
+        .filter(|fact| !fact.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Who made a video, and how many watched it.
+fn made_by(video: &VideoItem, locale: Locale) -> String {
+    one_line([
+        Some(video.channel.clone()),
+        video
+            .view_count_text
+            .as_deref()
+            .map(|views| views_label(locale, views)),
+    ])
+}
+
+/// The picture of a video with what lies on it.
+fn video_picture(face: &mut Face, palette: &RytmThemePalette, glass: Option<GlassMode>) -> Div {
+    let (badge_bg, badge_fg): (gpui::Hsla, gpui::Hsla) = if face.live {
+        (rgb(palette.accent).into(), rgb(palette.on_accent).into())
+    } else {
+        (gpui::black().alpha(0.78), gpui::white())
+    };
+    wide_picture(face.picture.take(), IconName::Clapperboard, palette)
+        .when_some(glass, |picture, mode| {
+            picture
+                .border_1()
+                .border_color(glass::edge(mode))
+                .shadow(jacket_shadow(mode))
+        })
+        .children(face.badge.take().map(|badge| {
+            div()
+                .absolute()
+                .bottom(px(space::S))
+                .right(px(space::S))
+                .h(px(20.0))
+                .px(px(space::XS + space::HAIR))
+                .rounded(px(corners(palette).thumb))
+                .bg(badge_bg)
+                .flex()
+                .items_center()
+                .text_xs()
+                .text_color(badge_fg)
+                .child(badge)
+        }))
+        .children(face.progress.filter(|(_, duration)| *duration > 0).map(
+            |(position, duration)| {
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(space::XS))
+                    .bg(gpui::white().alpha(0.22))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(ratio(position, duration)))
+                            .bg(rgb(palette.accent)),
+                    )
+            },
+        ))
+        .children(face.corner.take())
+}
+
+/// The name of a video in a list, on two lines at most.
+fn video_name(title: &str, live: bool, palette: &RytmThemePalette) -> Div {
+    div()
+        .text_size(px(14.0))
+        .line_height(px(20.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(rgb(if live {
+            palette.accent
+        } else {
+            palette.foreground
+        }))
+        .overflow_hidden()
+        .text_ellipsis()
+        .line_clamp(2)
+        .child(title.to_owned())
+}
+
+fn quiet_line(line: impl Into<SharedString>, palette: &RytmThemePalette) -> Div {
+    div()
+        .text_xs()
+        .line_height(px(space::L))
+        .text_color(rgb(palette.secondary_text))
+        .truncate()
+        .child(line.into())
+}
+
+/// A video as a card: its picture on the line of the page, its name, and one quiet line.
+fn video_card(
+    id: impl Into<ElementId>,
+    group: &'static str,
+    video: &VideoItem,
+    mut face: Face,
+    width: f32,
+    palette: &RytmThemePalette,
+    glass: Option<GlassMode>,
+) -> gpui::Stateful<Div> {
+    parts::card(id, group, width, face.live, palette, glass)
+        .child(video_picture(&mut face, palette, glass))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::HAIR))
+                // The same room for a name of one line, so that the lines under the names of
+                // one row stand at one height.
+                .child(video_name(&video.title, face.live, palette).h(px(40.0)))
+                .child(quiet_line(face.line, palette)),
         )
-        .child(icon(IconName::X).size(px(11.0)).text_color(gpui::white()))
 }
 
-fn content_width(app: &UltraFastApp, window: &Window) -> f32 {
-    (app.content_width(window) - 32.0).max(240.0)
-}
+/// Names the cards of a list for what only shows while the pointer is over one.
+const CARD_GROUP: &str = "youtube-card";
 
-fn grid_card_width(app: &UltraFastApp, window: &Window) -> f32 {
-    let avail = content_width(app, window);
-    let n = ((avail + 16.0) / 240.0).floor().max(1.0);
-    ((avail - 16.0 * (n - 1.0)) / n).floor().max(180.0)
-}
-
+/// Videos as cards, in rows that end where the page ends.
 fn grid<'a>(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
     videos: impl Iterator<Item = &'a VideoItem>,
     section: usize,
     removable: bool,
-    window: &Window,
+    cards: Cards,
     cx: &Context<UltraFastApp>,
 ) -> Div {
     let palette = current_palette(app);
     let glass = glass_mode(app);
-    let accent = rgb(palette.accent);
-    let card_w = grid_card_width(app, window);
-    let inner_w = (card_w - 12.0).max(120.0);
-    let thumb_h = (inner_w * 9.0 / 16.0).round();
-    let r_card = (u16::from(palette.radius_large) + 6).clamp(8, 14) as f32;
-    let r_thumb = r_card - 4.0;
     let state = ui.read(cx);
     let live = live_entry(app);
-    div().flex().flex_wrap().gap(px(16.0)).children(
+    let remove = app.store.t("Remove", "削除");
+    div().flex().flex_wrap().gap(px(cards.gutter)).children(
         videos
             .filter(|video| !app.store.cinema_hide_shorts || !video.is_short)
             .enumerate()
@@ -1630,191 +1829,133 @@ fn grid<'a>(
                 let progress = live
                     .map(|live| (live.position_ms, live.duration_ms))
                     .or_else(|| state.progress.get(&video.id).copied());
-                let thumbnail = state.thumbs.get(&video.thumbnail_url);
-                let channel = video.channel.clone();
-                let badge: Option<SharedString> = match live.map(|live| live.kind) {
-                    Some(resume::Kind::Paused) => Some(app.store.t("Paused", "一時停止中").into()),
-                    Some(_) => Some(app.store.t("Now playing", "再生中").into()),
-                    None => (video.duration_ms > 0).then(|| time(video.duration_ms).into()),
-                };
-                let (badge_bg, badge_fg): (gpui::Hsla, gpui::Hsla) = if live.is_some() {
-                    (rgb(palette.accent).into(), rgb(palette.on_accent).into())
-                } else {
-                    (gpui::black().alpha(0.78), gpui::white())
-                };
-                let thumb_bg = palette.well;
-                let thumb_border = palette.border;
-                let thumb_accent = palette.accent;
-                let hover_bg = palette.elevated;
-                let hover_border = palette.border_strong;
-                let card_group: SharedString = format!("youtube-card-{section}-{index}").into();
-                let card = div()
-                    .id(card_group.clone())
-                    .group(card_group.clone())
-                    .cursor_pointer()
-                    .p(px(6.0))
-                    .rounded(px(r_card))
-                    .border_1()
-                    .map(|card| match glass {
-                        Some(mode) => {
-                            glass_plate(card, mode, &palette, Surface::Card).hover(move |card| {
-                                card.border_color(accent.alpha(0.6))
-                                    .shadow(glass_hover(mode, accent))
-                            })
-                        }
-                        None => card
-                            .border_color(gpui::transparent_black())
-                            .hover(move |card| {
-                                card.bg(rgb(hover_bg)).border_color(rgb(hover_border))
-                            }),
-                    })
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        play_video(
-                            app,
-                            item.clone(),
-                            progress.map(|(position, _)| position),
-                            window,
-                            cx,
-                        )
-                    }))
-                    .child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .h(px(thumb_h))
-                            .rounded(px(r_thumb))
-                            .overflow_hidden()
-                            .bg(rgb(palette.well))
-                            .when_some(glass, |thumb, mode| thumb.shadow(jacket_shadow(mode)))
-                            .children(thumbnail.map(|source| {
-                                img(source)
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover)
-                                    .with_loading(move || {
-                                        loading::thumb_placeholder(
-                                            thumb_bg,
-                                            thumb_border,
-                                            thumb_accent,
-                                            IconName::Clapperboard,
-                                        )
-                                    })
-                            }))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .rounded(px(r_thumb))
-                                    .border_1()
-                                    .border_color(gpui::white().alpha(0.06)),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .bg(gpui::black().alpha(0.18))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .opacity(0.0)
-                                    .group_hover(card_group, |style| style.opacity(1.0))
-                                    .child(
-                                        div()
-                                            .size(px(44.0))
-                                            .rounded_full()
-                                            .bg(gpui::black().alpha(0.55))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                icon(IconName::Play)
-                                                    .size(px(18.0))
-                                                    .text_color(gpui::white()),
-                                            ),
-                                    ),
-                            )
-                            .children(badge.map(|badge| {
-                                div()
-                                    .absolute()
-                                    .bottom(px(6.0))
-                                    .right(px(6.0))
-                                    .h(px(18.0))
-                                    .px(px(5.0))
-                                    .rounded(px(4.0))
-                                    .bg(badge_bg)
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(11.0))
-                                    .text_color(badge_fg)
-                                    .child(badge)
-                            }))
-                            .children(progress.filter(|(_, duration)| *duration > 0).map(
-                                |(position, duration)| {
-                                    div()
-                                        .absolute()
-                                        .bottom_0()
-                                        .left_0()
-                                        .right_0()
-                                        .h(px(3.0))
-                                        .bg(gpui::white().alpha(0.20))
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(relative(ratio(position, duration)))
-                                                .bg(rgb(palette.accent)),
-                                        )
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .pt(px(8.0))
-                            .px(px(2.0))
-                            .pb(px(2.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .h(px(36.0))
-                                    .text_size(px(13.0))
-                                    .line_height(px(18.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.foreground))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .line_clamp(2)
-                                    .child(video.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .line_height(px(16.0))
-                                    .truncate()
-                                    .text_color(rgb(palette.muted_text))
-                                    .child(channel),
-                            ),
-                    );
-                div()
-                    .w(px(card_w))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(card)
-                    .when(removable, |tile| {
+                let face = Face {
+                    picture: state.thumbs.get(&video.thumbnail_url),
+                    badge: badge(app, live.map(|live| live.kind), video.duration_ms),
+                    live: live.is_some(),
+                    progress,
+                    line: made_by(video, app.store.locale),
+                    corner: removable.then(|| {
                         let id = video.id.clone();
-                        tile.child(
-                            pill(
-                                ("remove-saved-video", index),
-                                app.store.t("Remove", "削除"),
-                                false,
-                            )
-                            .on_click(cx.listener(
-                                move |app, _, _, cx| toggle_watch_later(app, id.clone(), None, cx),
-                            )),
+                        pressable(
+                            corner_button(("remove-saved-video", index), remove),
+                            remove,
+                            &palette,
                         )
-                    })
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            toggle_watch_later(app, id.clone(), None, cx)
+                        }))
+                        .into_any_element()
+                    }),
+                };
+                video_card(
+                    ElementId::Name(format!("youtube-card-{section}-{index}").into()),
+                    CARD_GROUP,
+                    video,
+                    face,
+                    cards.width,
+                    &palette,
+                    glass,
+                )
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    play_video(
+                        app,
+                        item.clone(),
+                        progress.map(|(position, _)| position),
+                        window,
+                        cx,
+                    )
+                }))
             }),
     )
+}
+
+/// The places of videos that are on their way: the cards of the list, still empty, under a line
+/// that says what is being fetched.
+fn loading_cards(app: &UltraFastApp, cards: Cards, headline: &'static str) -> Div {
+    let palette = current_palette(app);
+    let phase = app.store.anim_phase;
+    let waiting = loading::rotating_message(
+        phase,
+        app.store.locale == Locale::Ja,
+        &[
+            (
+                "Lining up fresh HD thumbnails…",
+                "おすすめ動画をピックアップ中…",
+            ),
+            (
+                "Tuning the 4K Cinema feed…",
+                "4K シネマフィードを整えています…",
+            ),
+            ("Almost ready…", "まもなく準備が整います…"),
+        ],
+    );
+    let width = cards.width - 2.0 * parts::card_padding(glass_mode(app));
+    let bar = |share: f32, height: f32| {
+        loading::shimmer_rect(
+            phase,
+            0.0,
+            palette.well,
+            palette.accent,
+            Some((width * share).round()),
+            height,
+            corners(&palette).thumb,
+        )
+    };
+    let card = || {
+        div()
+            .w(px(cards.width))
+            .flex()
+            .flex_col()
+            .gap(px(space::S))
+            .child(loading::shimmer_rect(
+                phase,
+                0.0,
+                palette.well,
+                palette.accent,
+                None,
+                (width * 9.0 / 16.0).round(),
+                corners(&palette).control,
+            ))
+            // A name of one line and the quiet line, in the room a card keeps for them.
+            .child(
+                div()
+                    .h(px(58.0))
+                    .pt(px(space::XS))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::M))
+                    .child(bar(0.84, 14.0))
+                    .child(bar(0.52, 12.0)),
+            )
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(space::M))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::L))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::M))
+                        .child(loading::cinema_dots_indicator(phase, palette.accent))
+                        .child(heading(headline, None, &palette)),
+                )
+                .child(quiet_line(waiting, &palette).flex_none()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(cards.gutter))
+                .children((0..2 * cards.columns).map(|_| card())),
+        )
 }
 
 fn auth_list_request<T: Send + 'static, F, Fut>(
@@ -1876,6 +2017,7 @@ fn load_subscriptions(
 fn subscriptions(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
+    search: &Entity<InputState>,
     window: &Window,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
@@ -1883,108 +2025,125 @@ fn subscriptions(
     let selected = ui.read(cx).channel.as_deref();
     let subs_loading = ui.read(cx).subs_loading == Some(app.store.auth_generation);
     let palette = current_palette(app);
-    let glass = glass_mode(app);
-    let is_ja = app.store.locale == Locale::Ja;
-    scroll_page(app, "youtube-subscriptions").child(
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(title(app.store.tr(Text::Subscriptions)))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        pill(
-                            "yt-channel-all",
-                            app.store.t("All channels", "すべてのチャンネル"),
-                            selected.is_none(),
-                        )
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            all.update(cx, |ui, cx| {
-                                ui.channel = None;
+    let accent = rgb(palette.accent);
+    let list = ListLayout::new(app.content_width(window), false);
+    let (page, column) = list_page(
+        app,
+        "youtube-subscriptions",
+        app.store.tr(Text::Subscriptions),
+        &list,
+        search,
+        None,
+        cx,
+    );
+    let all_channels = app.store.t("All channels", "すべてのチャンネル");
+    let unsubscribe = app.store.t("Unsubscribe", "登録解除");
+    let channels = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(space::M))
+        .gap_y(px(space::S))
+        .child(
+            pressable(
+                chip(
+                    "yt-channel-all",
+                    all_channels,
+                    selected.is_none(),
+                    accent,
+                    &palette,
+                ),
+                all_channels,
+                &palette,
+            )
+            .on_click(cx.listener(move |_, _, _, cx| {
+                all.update(cx, |ui, cx| {
+                    ui.channel = None;
+                    cx.notify();
+                })
+            })),
+        )
+        .children(app.store.yt_subs.iter().enumerate().map(|(index, sub)| {
+            let id = sub.channel_id.clone();
+            let remove = sub.channel_id.clone();
+            let state = ui.clone();
+            let face = sub
+                .avatar_url
+                .as_deref()
+                .and_then(image_url)
+                .map(|source| img(source).flex_none().size(px(20.0)).rounded_full());
+            let channel = chip(
+                ("yt-channel", index),
+                sub.name.clone(),
+                selected == Some(&id),
+                accent,
+                &palette,
+            )
+            // A chip puts its words first. The face is added behind them and shown before them.
+            .when(face.is_some(), |chip| {
+                chip.flex_row_reverse().pl(px(space::S))
+            })
+            .children(face);
+            // The channel, and right behind it what ends the subscription.
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::HAIR))
+                .child(
+                    pressable(channel, sub.name.clone(), &palette).on_click(cx.listener(
+                        move |_, _, _, cx| {
+                            state.update(cx, |ui, cx| {
+                                ui.channel = Some(id.clone());
                                 cx.notify();
                             })
-                        })),
+                        },
+                    )),
+                )
+                .child(
+                    small_button(
+                        ("yt-unsubscribe", index),
+                        IconName::UserMinus,
+                        unsubscribe,
+                        &palette,
                     )
-                    .children(app.store.yt_subs.iter().enumerate().map(|(index, sub)| {
-                        let id = sub.channel_id.clone();
-                        let remove = sub.channel_id.clone();
-                        let state = ui.clone();
-                        let is_selected = selected == Some(&id);
-                        div()
-                            .flex()
-                            .gap_1()
-                            .items_center()
-                            .border_1()
-                            .map(|chip| match glass {
-                                Some(mode) => glass_plate(chip, mode, &palette, Surface::Card),
-                                None => chip.border_color(cx.theme().border),
-                            })
-                            .rounded_md()
-                            .p_1()
-                            .children(
-                                sub.avatar_url
-                                    .as_deref()
-                                    .and_then(image_url)
-                                    .map(|source| img(source).size(px(20.0)).rounded_full()),
-                            )
-                            .child(
-                                pill(("yt-channel", index), sub.name.clone(), is_selected)
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        state.update(cx, |ui, cx| {
-                                            ui.channel = Some(id.clone());
-                                            cx.notify();
-                                        })
-                                    })),
-                            )
-                            .child(
-                                pill(
-                                    ("yt-unsubscribe", index),
-                                    app.store.t("Unsubscribe", "登録解除"),
-                                    false,
-                                )
-                                .on_click(cx.listener(
-                                    move |app, _, _, cx| {
-                                        toggle_subscription(app, remove.clone(), None, None, cx)
-                                    },
-                                )),
-                            )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        toggle_subscription(app, remove.clone(), None, None, cx)
                     })),
-            )
-            .when(subs_loading && app.store.yt_feed.is_empty(), |content| {
-                content.child(loading::youtube_skeleton_grid(
-                    app.store.anim_phase,
-                    &palette,
-                    is_ja,
-                    app.store
-                        .t("Loading subscriptions", "登録チャンネルを読み込み中"),
-                    8,
-                    grid_card_width(app, window),
-                ))
-            })
-            .when(!(subs_loading && app.store.yt_feed.is_empty()), |content| {
-                content
-                    .child(grid(
-                        app,
-                        ui,
-                        app.store.yt_feed.iter().filter(|video| {
-                            selected.is_none() || video.channel_id.as_deref() == selected
-                        }),
-                        0,
-                        false,
-                        window,
-                        cx,
-                    ))
-                    .when(app.store.yt_feed.is_empty(), |content| {
-                        content.child(
-                            app.store
-                                .t("No subscription videos", "登録チャンネルの動画はありません"),
-                        )
-                    })
-            }),
+                )
+        }));
+    let column = column.child(channels);
+    if subs_loading && app.store.yt_feed.is_empty() {
+        return page.child(
+            column.child(loading_cards(
+                app,
+                list.cards,
+                app.store
+                    .t("Loading subscriptions", "登録チャンネルを読み込み中"),
+            )),
+        );
+    }
+    if app.store.yt_feed.is_empty() {
+        return page.child(
+            column.child(note(
+                app.store
+                    .t("No subscription videos", "登録チャンネルの動画はありません"),
+                &palette,
+            )),
+        );
+    }
+    page.child(
+        column.child(grid(
+            app,
+            ui,
+            app.store
+                .yt_feed
+                .iter()
+                .filter(|video| selected.is_none() || video.channel_id.as_deref() == selected),
+            0,
+            false,
+            list.cards,
+            cx,
+        )),
     )
 }
 
@@ -2011,56 +2170,42 @@ fn load_watch_later(app: &UltraFastApp, ui: &Entity<CinemaState>, cx: &mut Conte
 fn watch_later(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
+    search: &Entity<InputState>,
     window: &Window,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
     let watch_later_loading = ui.read(cx).watch_later_loading == Some(app.store.auth_generation);
-    let palette = current_palette(app);
-    let is_ja = app.store.locale == Locale::Ja;
-    scroll_page(app, "youtube-watch-later").child(
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(title(app.store.tr(Text::WatchLater)))
-            .when(
-                watch_later_loading && app.store.yt_watch_later.is_empty(),
-                |content| {
-                    content.child(loading::youtube_skeleton_grid(
-                        app.store.anim_phase,
-                        &palette,
-                        is_ja,
-                        app.store.t("Loading Watch later", "後で見るを読み込み中"),
-                        8,
-                        grid_card_width(app, window),
-                    ))
-                },
-            )
-            .when(
-                !(watch_later_loading && app.store.yt_watch_later.is_empty()),
-                |content| {
-                    content
-                        .child(grid(
-                            app,
-                            ui,
-                            app.store.yt_watch_later.iter(),
-                            0,
-                            true,
-                            window,
-                            cx,
-                        ))
-                        .when(app.store.yt_watch_later.is_empty(), |content| {
-                            content
-                                .child(app.store.t("No saved videos", "保存済みの動画はありません"))
-                        })
-                },
-            ),
-    )
+    let list = ListLayout::new(app.content_width(window), false);
+    let (page, column) = list_page(
+        app,
+        "youtube-watch-later",
+        app.store.tr(Text::WatchLater),
+        &list,
+        search,
+        None,
+        cx,
+    );
+    let videos = &app.store.yt_watch_later;
+    page.child(if watch_later_loading && videos.is_empty() {
+        column.child(loading_cards(
+            app,
+            list.cards,
+            app.store.t("Loading Watch later", "後で見るを読み込み中"),
+        ))
+    } else if videos.is_empty() {
+        column.child(note(
+            app.store.t("No saved videos", "保存済みの動画はありません"),
+            &current_palette(app),
+        ))
+    } else {
+        column.child(grid(app, ui, videos.iter(), 0, true, list.cards, cx))
+    })
 }
 
 fn search_results(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
+    search: &Entity<InputState>,
     window: &Window,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
@@ -2074,55 +2219,61 @@ fn search_results(
         .yt_search_results
         .iter()
         .any(|video| !hide || !video.is_short);
-    let muted = rgb(palette.secondary_text);
-    let note = |text: SharedString| div().text_sm().text_color(muted).child(text);
-    let content = div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(title(if query.is_empty() {
+    let list = ListLayout::new(app.content_width(window), false);
+    let (page, column) = list_page(
+        app,
+        "youtube-search-results",
+        if query.is_empty() {
             app.store.tr(Text::Search).to_owned()
         } else {
             query.clone()
-        }));
-    let content = if query.is_empty() {
-        content.child(note(
-            app.store
-                .t(
-                    "Search for videos with the box above.",
-                    "上の検索欄から動画を検索できます。",
-                )
-                .into(),
+        },
+        &list,
+        search,
+        None,
+        cx,
+    );
+    page.child(if query.is_empty() {
+        column.child(note(
+            app.store.t(
+                "Search for videos with the box above.",
+                "上の検索欄から動画を検索できます。",
+            ),
+            &palette,
         ))
     } else if status == YtSearchStatus::Loading && !found {
-        content.child(loading::youtube_skeleton_grid(
-            app.store.anim_phase,
-            &palette,
-            is_ja,
+        column.child(loading_cards(
+            app,
+            list.cards,
             app.store.t("Searching YouTube", "YouTube を検索中"),
-            8,
-            grid_card_width(app, window),
         ))
     } else if status == YtSearchStatus::Failed {
-        content.child(
+        let retry = app.store.t("Retry", "再試行");
+        column.child(
             div()
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap_3()
+                .gap(px(space::M))
                 .child(note(
-                    app.store
-                        .t(
-                            "Couldn't load search results.",
-                            "検索結果を読み込めませんでした。",
-                        )
-                        .into(),
+                    app.store.t(
+                        "Couldn't load search results.",
+                        "検索結果を読み込めませんでした。",
+                    ),
+                    &palette,
                 ))
                 .child(
-                    pill(
-                        "youtube-search-retry",
-                        app.store.t("Retry", "再試行"),
-                        false,
+                    pressable(
+                        page_button(
+                            "youtube-search-retry",
+                            IconName::RefreshCw,
+                            retry,
+                            false,
+                            &palette,
+                            glass_mode(app),
+                        ),
+                        retry,
+                        &palette,
                     )
                     .on_click(cx.listener(move |app, _, window, cx| {
                         let query = app.store.cinema_search_query.clone();
@@ -2131,26 +2282,25 @@ fn search_results(
                 ),
         )
     } else if !found {
-        content.child(note(
+        column.child(note(
             if is_ja {
                 format!("「{query}」に一致する動画は見つかりませんでした。")
             } else {
                 format!("No videos found for “{query}”.")
-            }
-            .into(),
+            },
+            &palette,
         ))
     } else {
-        content.child(grid(
+        column.child(grid(
             app,
             ui,
             app.store.yt_search_results.iter(),
             0,
             false,
-            window,
+            list.cards,
             cx,
         ))
-    };
-    scroll_page(app, "youtube-search-results").child(content)
+    })
 }
 
 impl CinemaState {
@@ -2215,6 +2365,8 @@ impl CinemaState {
         self.feedback.clear_seek();
         self.menu = None;
         self.drawer_open = false;
+        // What comes after another video is another list, read from its top.
+        self.pane_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         self.hud = Hud::default();
         self.reveal_pointer();
         // Leaving the page clears the bezel too. Another video keeps it, because the bezel of
@@ -3129,24 +3281,54 @@ fn watch(
     if hidden && ui.read(cx).hud.hovered {
         ui.update(cx, |ui, _| ui.hud.hovered = false);
     }
-    let mut body = div()
+    // Talk translation has a pane of its own. The page shares what that pane leaves.
+    let room = app.content_width(window)
+        - if app.store.talk_translate_open {
+            super::talk_translate::WIDTH
+        } else {
+            0.0
+        };
+    let apart = PageFrame::new(room).section;
+    let theater = TheaterPlan::new(room);
+    let page_height = ui.read(cx).page_height.clone();
+    let height = page_height
+        .get()
+        .unwrap_or(f32::from(window.viewport_size().height) - TITLE_BAR_GUESS);
+    let details_min = layout.details_min_height();
+    let plan = (layout == WatchLayout::Default).then(|| {
+        let captions = caption_band_height(app).map_or(0.0, |(lowest, _)| lowest);
+        WatchPlan::new(
+            room,
+            height,
+            CONTROLS_HEIGHT + captions + details_min.unwrap_or(0.0),
+        )
+    });
+    let glass = glass_mode(app);
+    // How far the controls stand in from the sides of their bar.
+    let inset = match layout {
+        WatchLayout::Fullscreen => 24.0,
+        WatchLayout::Theater => theater.margin,
+        WatchLayout::Default if glass.is_some() => space::M,
+        WatchLayout::Default => 0.0,
+    };
+    // The video, and under it what belongs to it. Only the last part scrolls: the video and its
+    // controls stay where they are.
+    let mut column = div()
         .flex()
-        .flex_1()
         .flex_col()
         .min_h_0()
-        .w_full()
-        .when(fullscreen, |body| body.bg(rgb(STAGE_BACKGROUND)))
-        .when(native && fullscreen, |body| {
+        .when(fullscreen, |column| column.bg(rgb(STAGE_BACKGROUND)))
+        .when(native && fullscreen, |column| {
             let bar = top_bar(display_video, cx).when(hidden, |bar| bar.invisible());
-            body.child(reserved_row(bar, cx))
+            column.child(reserved_row(bar, cx))
         })
-        .child(stage(app, ui, display_video, position, layout, window, cx))
+        .child(stage(app, ui, display_video, position, layout, cx))
         .children(caption_band(app, position))
-        .when(native && ui.read(cx).stats_open, |body| {
-            body.child(stats(app, position, cx))
+        .when(native && ui.read(cx).stats_open, |column| {
+            column.child(stats(app, position, cx))
         })
-        .when(native, |body| {
-            body.children(end_card(app, ui, cx).map(|card| {
+        .when(native, |column| {
+            column.children(end_card(app, ui, cx).map(|card| {
                 div()
                     .flex()
                     .flex_shrink_0()
@@ -3157,17 +3339,90 @@ fn watch(
             }))
         });
     if !fullscreen {
-        body = body.child(controls(app, ui, display_video, position, layout, cx));
+        column = column.child(controls(
+            app,
+            ui,
+            display_video,
+            position,
+            layout,
+            inset,
+            cx,
+        ));
     } else if native {
-        let bar = controls(app, ui, display_video, position, layout, cx)
+        let bar = controls(app, ui, display_video, position, layout, inset, cx)
             .when(hidden, |bar| bar.invisible());
-        body = body.child(reserved_row(bar, cx));
+        column = column.child(reserved_row(bar, cx));
     }
 
-    if let Some(min_height) = layout.details_min_height() {
-        body =
-            body.child(metadata(app, ui, display_video, details, window, cx).min_h(px(min_height)));
+    if let Some(min_height) = details_min {
+        // A page without a pane beside the video shows the comments and the related videos
+        // under the description.
+        let related = match plan {
+            Some(plan) => plan.pane.is_none().then(|| plan.cards(room)),
+            None => Some(theater.cards),
+        };
+        // In its frame the video already stands on the line of the page, and what is under the
+        // pointer reaches beyond that line. Without the frame the text needs its margins.
+        let (reach, margin) = if plan.is_some() {
+            (OUTSET, OUTSET)
+        } else {
+            (0.0, theater.margin)
+        };
+        column = column.child(
+            div()
+                .id("youtube-video-details")
+                .flex_1()
+                .min_h(px(min_height))
+                .overflow_y_scroll()
+                .mx(px(-reach))
+                .px(px(margin))
+                .pt(px(space::L))
+                .pb(px(space::XXL))
+                .child(about_video(
+                    app,
+                    ui,
+                    display_video,
+                    details,
+                    related,
+                    apart,
+                    cx,
+                )),
+        );
     }
+    let body = match plan {
+        Some(plan) => div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px(px(plan.margin))
+            .pt(px(plan.top))
+            .gap(px(plan.gutter))
+            .child(column.flex_1().min_w_0())
+            .children(
+                plan.pane
+                    .map(|width| side_pane(app, ui, details, width, cx)),
+            ),
+        None => column.flex_1().w_full(),
+    }
+    // The height the page really has decides how large its video can be. It is known once the
+    // page has been laid out, and a page laid out for another height is drawn again.
+    .relative()
+    .child(
+        canvas(
+            move |bounds, window, _| {
+                let height = f32::from(bounds.size.height);
+                let known = page_height.replace(Some(height));
+                if known.is_none_or(|known| (known - height).abs() > 0.5) {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full(),
+    );
     if app.store.talk_translate_open {
         return div()
             .flex()
@@ -3213,7 +3468,7 @@ impl WatchLayout {
     /// Room kept under the controls so the title stays in view. Fullscreen has no details.
     fn details_min_height(self) -> Option<f32> {
         match self {
-            Self::Default => Some(120.0),
+            Self::Default => Some(ABOUT_IN_VIEW),
             Self::Theater => Some(72.0),
             Self::Fullscreen => None,
         }
@@ -3262,8 +3517,17 @@ impl ControlSize {
 }
 
 const STAGE_BACKGROUND: u32 = 0x080b12;
-const STAGE_MIN_HEIGHT: f32 = 160.0;
-const DEFAULT_STAGE_SHARE: f32 = 0.62;
+const STAGE_MIN_HEIGHT: f32 = layout::VIDEO_LOWEST;
+/// The controls under the video: the timeline (18), the row of buttons (36), and what the bar
+/// keeps free under them (4).
+const CONTROLS_HEIGHT: f32 = 58.0;
+/// The height of the window's title bar. The page of a video is laid out with it once, for its
+/// first picture. From then on the page knows the height it really has.
+const TITLE_BAR_GUESS: f32 = 44.0;
+/// What stays in view under the controls in the usual view: the video's name and who made it,
+/// whole, with the air above the name and a little under the maker. The line after them begins
+/// below it, so a low window cuts between two lines and not through one.
+const ABOUT_IN_VIEW: f32 = space::L + TITLE_LINE + space::M + ROW_COVER + space::XS;
 
 /// The libmpv player is a Win32 child window that paints above GPUI, so nothing may overlap it.
 fn native_video(app: &UltraFastApp) -> bool {
@@ -3276,7 +3540,6 @@ fn stage(
     video: &VideoItem,
     position: u64,
     layout: WatchLayout,
-    window: &Window,
     cx: &Context<UltraFastApp>,
 ) -> Div {
     let engine = &app.video_engine;
@@ -3288,18 +3551,15 @@ fn stage(
         .w_full()
         .bg(rgb(STAGE_BACKGROUND))
         .overflow_hidden();
-    // The in-flow 16:9 spacer gives the stage the video's natural height for the current width.
-    // The cap keeps the controls and title on screen; flex shrink covers short windows.
+    // The in-flow 16:9 spacer gives the stage the video's own shape at the width it is given, so
+    // no bars stand beside the picture. In a window too low for that, the stage shrinks and the
+    // part under it keeps the room for the video's name.
     let video_spacer = || div().w_full().aspect_ratio(16.0 / 9.0);
     let mut content = match layout {
         WatchLayout::Fullscreen => content.flex_1().min_h_0(),
-        WatchLayout::Theater => content.min_h(px(STAGE_MIN_HEIGHT)).child(video_spacer()),
-        WatchLayout::Default => content
-            .min_h(px(STAGE_MIN_HEIGHT))
-            .max_h(px((f32::from(window.viewport_size().height)
-                * DEFAULT_STAGE_SHARE)
-                .max(STAGE_MIN_HEIGHT)))
-            .child(video_spacer()),
+        WatchLayout::Theater | WatchLayout::Default => {
+            content.min_h(px(STAGE_MIN_HEIGHT)).child(video_spacer())
+        }
     };
     let error = ui
         .read(cx)
@@ -3542,7 +3802,7 @@ fn stage(
         content = content
             .child(top_bar(video, cx).absolute().top_0().left_0().right_0())
             .child(
-                controls(app, ui, video, position, layout, cx)
+                controls(app, ui, video, position, layout, 24.0, cx)
                     .absolute()
                     .bottom_0()
                     .left_0()
@@ -3693,16 +3953,24 @@ fn ambient_glow(
     )
 }
 
-/// Native-player captions sit in a band under the video, because nothing can overlap the player.
-fn caption_band(app: &UltraFastApp, position: u64) -> Option<Div> {
+/// How low and how high the band of the native player's captions is: room for one line at rest
+/// and two when the text wraps, at the chosen size. `None` while there is no such band.
+fn caption_band_height(app: &UltraFastApp) -> Option<(f32, f32)> {
     (native_video(app) && app.store.cinema_caption_lang.is_some()).then(|| {
         let percent = app.store.cinema_prefs.caption_size_percent;
-        // Room for one line at rest and two when the text wraps, at the chosen size.
         let line = caption_pixels(percent) * CAPTION_LINE_HEIGHT;
+        ((line + 16.0).max(50.0), (line * 2.0 + 16.0).max(112.0))
+    })
+}
+
+/// Native-player captions sit in a band under the video, because nothing can overlap the player.
+fn caption_band(app: &UltraFastApp, position: u64) -> Option<Div> {
+    caption_band_height(app).map(|(lowest, highest)| {
+        let percent = app.store.cinema_prefs.caption_size_percent;
         div()
             .flex_shrink_0()
-            .min_h(px((line + 16.0).max(50.0)))
-            .max_h(px((line * 2.0 + 16.0).max(112.0)))
+            .min_h(px(lowest))
+            .max_h(px(highest))
             .overflow_hidden()
             .flex()
             .items_center()
@@ -4783,6 +5051,7 @@ fn controls(
     video: &VideoItem,
     position: u64,
     layout: WatchLayout,
+    inset: f32,
     cx: &Context<UltraFastApp>,
 ) -> gpui::Stateful<Div> {
     use gpui_component::Selectable as _;
@@ -4794,6 +5063,12 @@ fn controls(
     let fullscreen = layout == WatchLayout::Fullscreen;
     let size = ControlSize::of(layout);
     let glass = glass_mode(app).filter(|_| !fullscreen);
+    // Under the video the controls stand on the page itself. Their bar is a pane of its own
+    // only on glass, and over the fullscreen video.
+    let on_page = !fullscreen && glass.is_none();
+    // The glyphs of the first and the last button then stand on the edges of the bar, and the
+    // surfaces under the pointer reach beyond them.
+    let reach = if on_page { -OUTSET } else { 0.0 };
     let playing = playing_or_loading(app);
     let ended = reached_eof(&store.playback);
     let duration = if store.playback.duration_ms > 0 {
@@ -4880,6 +5155,7 @@ fn controls(
     let left = div()
         .flex()
         .flex_shrink_0()
+        .ml(px(reach))
         .items_center()
         .gap_0p5()
         .child(play)
@@ -4953,6 +5229,7 @@ fn controls(
         .flex()
         .flex_shrink_0()
         .ml_auto()
+        .mr(px(reach))
         .items_center()
         .gap_0p5();
     let failed = state.streams_error.is_some()
@@ -5161,14 +5438,15 @@ fn controls(
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .px_3()
+        .px(px(inset))
         .pb_1()
         .when(!store.cinema_hud_visible, |bar| bar.pt_1())
-        .when(fullscreen, |bar| bar.px(px(24.0)).pb_2())
-        .border_b_1()
+        .when(fullscreen, |bar| bar.pb_2())
         .map(|bar| match glass {
-            Some(mode) => glass_plate(bar, mode, &palette, Surface::Chrome),
+            Some(mode) => glass_plate(bar.border_b_1(), mode, &palette, Surface::Chrome),
+            None if on_page => bar,
             None => bar
+                .border_b_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().background),
         })
@@ -6243,18 +6521,38 @@ fn segment_color(segment: &SponsorSegment) -> gpui::Rgba {
     })
 }
 
-fn metadata(
+/// Text that is read line by line, such as a description or a comment, is never wider.
+const TEXT_WIDEST: f32 = 760.0;
+/// The picture of a video in the pane beside the one that plays.
+const PANE_PICTURE: f32 = 160.0;
+const PANE_ROW: f32 = PANE_PICTURE * 9.0 / 16.0 + 2.0 * OUTSET;
+
+fn comments_label(app: &UltraFastApp) -> SharedString {
+    format!(
+        "{} ({})",
+        app.store.t("Comments", "コメント"),
+        app.store.yt_comments.len()
+    )
+    .into()
+}
+
+/// What stands under the video: its name, who made it, and what they wrote about it. `related`
+/// is given on a page without a pane beside the video. The comments and the related videos then
+/// follow here, the videos as these cards and `apart` from what was said about the video.
+fn about_video(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
     video: &VideoItem,
     details: Option<&VideoDetails>,
-    window: &Window,
+    related: Option<Cards>,
+    apart: f32,
     cx: &Context<UltraFastApp>,
-) -> gpui::Stateful<Div> {
+) -> Div {
     let locale = app.store.locale;
     let palette = current_palette(app);
     let glass = glass_mode(app);
-    let facts = [
+    let accent = rgb(palette.accent);
+    let facts = one_line([
         video
             .view_count_text
             .as_deref()
@@ -6267,13 +6565,8 @@ fn metadata(
             .and_then(|details| details.like_count_text.as_deref())
             .filter(|likes| !likes.trim().is_empty())
             .map(|likes| format!("{} {likes}", app.store.tr(Text::Liked))),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|fact| !fact.trim().is_empty())
-    .collect::<Vec<_>>()
-    .join(" · ");
-    let mut actions = div().flex().flex_wrap().gap_1();
+    ]);
+    let mut actions = div().flex().flex_wrap().gap(px(space::S));
     if let Some(id) = &video.channel_id {
         let subscribed = app
             .store
@@ -6283,15 +6576,16 @@ fn metadata(
         let id = id.clone();
         let name = (!subscribed).then(|| video.channel.clone());
         let avatar = video.channel_avatar.clone();
+        let label = if subscribed {
+            app.store.t("Unsubscribe", "登録解除")
+        } else {
+            app.store.t("Subscribe", "登録")
+        };
         actions = actions.child(
-            pill(
-                "yt-subscribe-current",
-                if subscribed {
-                    app.store.t("Unsubscribe", "登録解除")
-                } else {
-                    app.store.t("Subscribe", "登録")
-                },
-                subscribed,
+            pressable(
+                chip("yt-subscribe-current", label, subscribed, accent, &palette),
+                label,
+                &palette,
             )
             .on_click(cx.listener(move |app, _, _, cx| {
                 toggle_subscription(app, id.clone(), name.clone(), avatar.clone(), cx)
@@ -6305,175 +6599,414 @@ fn metadata(
         .any(|item| item.id == video.id);
     let id = video.id.clone();
     let item = (!saved).then(|| video.clone());
+    let label = if saved {
+        app.store.t("Remove from Watch later", "後で見るから削除")
+    } else {
+        app.store.tr(Text::WatchLater)
+    };
     actions = actions.child(
-        pill(
-            "yt-save-current",
-            if saved {
-                app.store.t("Remove from Watch later", "後で見るから削除")
-            } else {
-                app.store.tr(Text::WatchLater)
-            },
-            saved,
+        pressable(
+            chip("yt-save-current", label, saved, accent, &palette),
+            label,
+            &palette,
         )
         .on_click(
             cx.listener(move |app, _, _, cx| toggle_watch_later(app, id.clone(), item.clone(), cx)),
         ),
     );
-    let mut info = div()
+    let made_by = div()
         .flex()
-        .flex_col()
-        .gap_3()
-        .child(title(video.title.clone()))
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::M))
+        .children(
+            video
+                .channel_avatar
+                .as_deref()
+                .and_then(image_url)
+                .map(|source| img(source).flex_none().size(px(ROW_COVER)).rounded_full()),
+        )
         .child(
             div()
+                .min_w_0()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .children(
-                    video
-                        .channel_avatar
-                        .as_deref()
-                        .and_then(image_url)
-                        .map(|source| img(source).size(px(30.0)).rounded_full()),
-                )
+                .flex_col()
                 .child(
                     div()
                         .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .line_height(px(20.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(palette.foreground))
+                        .truncate()
                         .child(video.channel.clone()),
                 )
                 .children(
                     details
                         .and_then(|details| details.subscriber_count_text.clone())
-                        .map(|subscribers| div().text_xs().child(subscribers)),
-                )
-                .child(actions),
+                        .map(|subscribers| quiet_line(subscribers, &palette)),
+                ),
         )
-        .when(!facts.is_empty(), |info| {
-            info.child(
+        .child(actions);
+    let mut info = div().flex().flex_col().gap(px(space::L)).child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(space::M))
+            .child(
                 div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(facts),
+                    .text_size(px(24.0))
+                    .line_height(px(TITLE_LINE))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(palette.foreground))
+                    .child(video.title.clone()),
             )
-        })
-        .children(
-            video
-                .description
-                .clone()
-                .filter(|text| !text.is_empty())
-                .map(|description| {
+            .child(made_by)
+            .when(!facts.is_empty(), |about| {
+                about.child(
                     div()
-                        .text_sm()
-                        .map(|text| match glass {
-                            Some(mode) => {
-                                glass_plate(text, mode, &palette, Surface::Card).border_1()
-                            }
-                            None => text.bg(cx.theme().secondary),
-                        })
-                        .rounded_md()
-                        .p_3()
-                        .whitespace_normal()
-                        .child(description)
-                }),
-        );
+                        .text_xs()
+                        .line_height(px(space::L))
+                        .text_color(rgb(palette.muted_text))
+                        .child(facts),
+                )
+            }),
+    );
+    info = info.children(
+        video
+            .description
+            .clone()
+            .filter(|text| !text.is_empty())
+            .map(|description| {
+                div()
+                    .max_w(px(TEXT_WIDEST))
+                    .text_sm()
+                    .line_height(px(20.0))
+                    .text_color(rgb(palette.secondary_text))
+                    .whitespace_normal()
+                    .when_some(glass, |text, mode| {
+                        glass_plate(text, mode, &palette, Surface::Card)
+                            .border_1()
+                            .rounded(px(corners(&palette).panel))
+                            .p(px(space::M))
+                    })
+                    .child(description)
+            }),
+    );
     if !video.chapters.is_empty() {
-        info = info.child(
-            pill(
-                "yt-chapters",
-                app.store.t("Chapters", "チャプター"),
-                app.store.cinema_chapters_open,
-            )
-            .on_click(cx.listener(|app, _, _, cx| {
-                app.store.cinema_chapters_open = !app.store.cinema_chapters_open;
-                cx.notify();
-            })),
-        );
-        if app.store.cinema_chapters_open {
-            info = info.child(div().flex().flex_wrap().gap_1().children(
-                video.chapters.iter().enumerate().map(|(index, chapter)| {
-                    let position = chapter.start_ms;
-                    let state = ui.clone();
-                    pill(
-                        ("yt-chapter", index),
-                        format!("{}  {}", time(position), chapter.title),
-                        false,
-                    )
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        seek(app, &state, position, false, cx);
-                    }))
-                }),
-            ));
-        }
-    }
-    info = info.child(
-        pill(
-            "yt-comments",
-            format!(
-                "{} ({})",
-                app.store.t("Comments", "コメント"),
-                app.store.yt_comments.len()
-            ),
-            app.store.cinema_comments_open,
+        let label = app.store.t("Chapters", "チャプター");
+        let open = app.store.cinema_chapters_open;
+        let toggle = pressable(
+            chip("yt-chapters", label, open, accent, &palette),
+            label,
+            &palette,
         )
         .on_click(cx.listener(|app, _, _, cx| {
-            app.store.cinema_comments_open = !app.store.cinema_comments_open;
+            app.store.cinema_chapters_open = !app.store.cinema_chapters_open;
             cx.notify();
-        })),
-    );
-    if app.store.cinema_comments_open {
-        info = info.child(div().flex().flex_col().gap_2().children(
-            app.store.yt_comments.iter().map(|comment| {
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_2()
-                    .p_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .children(
-                        comment
-                            .avatar_url
-                            .as_deref()
-                            .and_then(image_url)
-                            .map(|source| img(source).size(px(28.0)).rounded_full()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .text_xs()
-                                    .child(comment.author.clone())
-                                    .child(
-                                        div()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(comment.published_text.clone()),
-                                    ),
+        }));
+        info = info.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::M))
+                .child(div().flex().child(toggle))
+                .when(open, |chapters| {
+                    chapters.child(div().flex().flex_wrap().gap(px(space::S)).children(
+                        video.chapters.iter().enumerate().map(|(index, chapter)| {
+                            let position = chapter.start_ms;
+                            let state = ui.clone();
+                            let label: SharedString =
+                                format!("{}  {}", time(position), chapter.title).into();
+                            pressable(
+                                chip(
+                                    ("yt-chapter", index),
+                                    label.clone(),
+                                    false,
+                                    accent,
+                                    &palette,
+                                ),
+                                label,
+                                &palette,
                             )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .whitespace_normal()
-                                    .child(comment.text.clone()),
-                            ),
-                    )
-            }),
-        ));
+                            .on_click(cx.listener(
+                                move |app, _, _, cx| {
+                                    seek(app, &state, position, false, cx);
+                                },
+                            ))
+                        }),
+                    ))
+                }),
+        );
     }
+    let Some(cards) = related else {
+        return info;
+    };
+    let label = comments_label(app);
+    let open = app.store.cinema_comments_open;
+    let toggle = pressable(
+        chip("yt-comments", label.clone(), open, accent, &palette),
+        label,
+        &palette,
+    )
+    .on_click(cx.listener(|app, _, _, cx| {
+        app.store.cinema_comments_open = !app.store.cinema_comments_open;
+        cx.notify();
+    }));
+    info = info.child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(space::L))
+            .child(div().flex().child(toggle))
+            .when(open, |comments| comments.child(comment_list(app, &palette))),
+    );
     if let Some(details) = details.filter(|details| !details.related.is_empty()) {
-        info = info
-            .child(title(app.store.t("Related videos", "関連動画")))
-            .child(grid(app, ui, details.related.iter(), 0, false, window, cx));
+        info = info.child(
+            section(
+                Some(heading_line(
+                    app.store.t("Related videos", "関連動画"),
+                    &palette,
+                    None,
+                )),
+                grid(app, ui, details.related.iter(), 0, false, cards, cx),
+            )
+            // Another part of the page, not another paragraph about the video.
+            .mt(px(apart - space::L)),
+        );
     }
-    scroll("youtube-video-details").child(info)
+    info
+}
+
+/// What people wrote about the video.
+fn comment_list(app: &UltraFastApp, palette: &RytmThemePalette) -> Div {
+    if app.store.yt_comments.is_empty() {
+        return note(
+            app.store
+                .t("No comments to show.", "表示できるコメントはありません。"),
+            palette,
+        );
+    }
+    div()
+        .max_w(px(TEXT_WIDEST))
+        .flex()
+        .flex_col()
+        .gap(px(space::L))
+        .children(app.store.yt_comments.iter().map(|comment| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(space::M))
+                .children(
+                    comment
+                        .avatar_url
+                        .as_deref()
+                        .and_then(image_url)
+                        .map(|source| img(source).flex_none().size(px(SLIM_COVER)).rounded_full()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::HAIR))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S))
+                                .text_xs()
+                                .line_height(px(space::L))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.foreground))
+                                        .child(comment.author.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(rgb(palette.muted_text))
+                                        .child(comment.published_text.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .line_height(px(20.0))
+                                .text_color(rgb(palette.foreground))
+                                .whitespace_normal()
+                                .child(comment.text.clone()),
+                        ),
+                )
+        }))
+}
+
+/// The videos that follow the one in the player, one under the other: the picture small, and
+/// beside it the name, who made it and how many watched it.
+fn related_rows(
+    app: &UltraFastApp,
+    ui: &Entity<CinemaState>,
+    details: Option<&VideoDetails>,
+    cx: &Context<UltraFastApp>,
+) -> Div {
+    let palette = current_palette(app);
+    let glass = glass_mode(app);
+    let Some(details) = details else {
+        return note(app.store.tr(Text::Loading), &palette);
+    };
+    let state = ui.read(cx);
+    let live = live_entry(app);
+    let locale = app.store.locale;
+    let hide = app.store.cinema_hide_shorts;
+    let mut videos = details
+        .related
+        .iter()
+        .filter(|video| !hide || !video.is_short)
+        .peekable();
+    if videos.peek().is_none() {
+        return note(
+            app.store.t("No related videos.", "関連動画はありません。"),
+            &palette,
+        );
+    }
+    rows().children(videos.enumerate().map(|(index, video)| {
+        let item = video.clone();
+        let live = live.filter(|live| live.video.id == video.id);
+        let progress = live
+            .map(|live| (live.position_ms, live.duration_ms))
+            .or_else(|| state.progress.get(&video.id).copied());
+        let mut face = Face {
+            picture: state.thumbs.get(&video.thumbnail_url),
+            badge: badge(app, live.map(|live| live.kind), video.duration_ms),
+            live: live.is_some(),
+            progress,
+            line: one_line([
+                video
+                    .view_count_text
+                    .as_deref()
+                    .map(|views| views_label(locale, views)),
+                video
+                    .published_text
+                    .as_deref()
+                    .map(|published| published_label(locale, published)),
+            ]),
+            corner: None,
+        };
+        row(("youtube-related", index), PANE_ROW, face.live, &palette)
+            .items_start()
+            .py(px(OUTSET))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                play_video(
+                    app,
+                    item.clone(),
+                    progress.map(|(position, _)| position),
+                    window,
+                    cx,
+                )
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(PANE_PICTURE))
+                    .child(video_picture(&mut face, &palette, glass)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::HAIR))
+                    .child(video_name(&video.title, face.live, &palette))
+                    .child(quiet_line(video.channel.clone(), &palette))
+                    .when(!face.line.is_empty(), |words| {
+                        words.child(
+                            quiet_line(face.line, &palette).text_color(rgb(palette.muted_text)),
+                        )
+                    }),
+            )
+    }))
+}
+
+/// The pane beside the video: what comes next, or what people wrote about it.
+fn side_pane(
+    app: &UltraFastApp,
+    ui: &Entity<CinemaState>,
+    details: Option<&VideoDetails>,
+    width: f32,
+    cx: &Context<UltraFastApp>,
+) -> Div {
+    let palette = current_palette(app);
+    let comments = app.store.cinema_comments_open;
+    let show = |comments: bool| {
+        cx.listener(move |app, _: &gpui::ClickEvent, _, cx| {
+            if app.store.cinema_comments_open != comments {
+                app.store.cinema_comments_open = comments;
+                // The other list starts at its top.
+                app.cinema
+                    .read(cx)
+                    .pane_scroll
+                    .set_offset(gpui::point(px(0.0), px(0.0)));
+                cx.notify();
+            }
+        })
+    };
+    let up_next = app.store.t("Up next", "次の動画");
+    let written = comments_label(app);
+    let switch = segments(&palette)
+        .child(
+            pressable(
+                segment("yt-up-next", up_next, !comments, &palette),
+                up_next,
+                &palette,
+            )
+            .on_click(show(false)),
+        )
+        .child(
+            pressable(
+                segment("yt-comments", written.clone(), comments, &palette),
+                written,
+                &palette,
+            )
+            .on_click(show(true)),
+        );
+    let list = if comments {
+        comment_list(app, &palette)
+    } else {
+        related_rows(app, ui, details, cx)
+    };
+    let pane = div()
+        .flex_none()
+        .w(px(width))
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::M))
+        .child(div().flex().child(switch))
+        .child(
+            div()
+                .id("youtube-watch-pane")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&ui.read(cx).pane_scroll)
+                // The rows reach beyond the pane by what they keep free inside.
+                .mx(px(-OUTSET))
+                .px(px(OUTSET))
+                .pb(px(space::XXL))
+                .child(list),
+        );
+    match glass_mode(app) {
+        Some(mode) => glass_plate(pane, mode, &palette, Surface::Card)
+            .border_1()
+            .rounded(px(corners(&palette).panel))
+            .p(px(space::M))
+            .mb(px(space::L)),
+        None => pane,
+    }
 }
 
 /// The watch page reports the upload day as ISO `YYYY-MM-DD`, sometimes followed by a time.
