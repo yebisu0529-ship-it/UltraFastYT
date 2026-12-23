@@ -31,7 +31,7 @@ use crate::{
 /// Below this content width the lyrics sit under the track panel instead of beside it.
 const STACKED_BELOW_W: f32 = 740.0;
 /// Title bar and dock, which focus mode and fullscreen hide.
-const CHROME_H: f32 = 118.0;
+const CHROME_H: f32 = crate::components::titlebar::TITLEBAR_HEIGHT + 74.0;
 pub(super) const QUEUE_MIN_WIDTH: f32 = 1200.0;
 /// Cover flow with its reflection, title block, A-B loop, song arc, analyzer and mode pills.
 const FULL_HERO_H: f32 = 640.0;
@@ -463,8 +463,8 @@ mod tests {
         assert!(plan.stacked && plan.cramped);
         assert!(compact_art(&plan).is_some(), "{:?}", plan.hero);
         assert!(matches!(plan.lyrics_fit, LyricsFit::Rest { .. }));
-        // 700 less the title bar, dock and padding leaves 534 for the stage.
-        assert_eq!(plan.pane_h, 534.0);
+        // 700 less the title bar, dock and padding leaves 530 for the stage.
+        assert_eq!(plan.pane_h, 530.0);
         assert!(
             lyrics_on_screen(&plan) >= 440.0,
             "{}",
@@ -572,7 +572,7 @@ mod tests {
         assert_eq!(plan.container_w, 1_008.0);
         assert_eq!(plan.lyrics_col_w, 496.0);
         assert_eq!(plan.hero_col_w, 496.0);
-        assert_eq!(plan.pane_h, 820.0 - 118.0 - 48.0);
+        assert_eq!(plan.pane_h, 820.0 - CHROME_H - 48.0);
         assert_eq!(plan.lyrics_col_h, plan.pane_h);
 
         let measured = StagePlan::new(StageSpace {
@@ -593,7 +593,7 @@ mod tests {
             measured_pane_h: 1_200.0,
             ..window(900.0, 700.0)
         });
-        assert_eq!(plan.pane_h, 534.0);
+        assert_eq!(plan.pane_h, 530.0);
         assert!(compact_art(&plan).is_some());
     }
 

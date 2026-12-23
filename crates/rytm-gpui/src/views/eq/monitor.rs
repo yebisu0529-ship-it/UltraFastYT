@@ -496,7 +496,8 @@ impl Layout {
         let width = if width.is_finite() { width } else { 0.0 };
         let frame = PageFrame::new(width);
         let single_row = width >= 960.0 - crate::components::sidebar::SIDEBAR_WIDTH;
-        let side = (width >= 1200.0).then(|| ((frame.column - frame.gutter) / 3.0).round());
+        // One of three columns, so the panes above and below stand on the same lines.
+        let side = (width >= 1200.0).then(|| (frame.column - 2.0 * frame.gutter) / 3.0);
         let curve = side.map_or(frame.column, |w| frame.column - frame.gutter - w);
         let inner = curve
             - if glass {

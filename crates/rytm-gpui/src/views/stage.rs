@@ -8,11 +8,10 @@ use std::{
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Background, Bounds, BoxShadow, ClickEvent, Context, DispatchPhase, Div,
-    FontFeatures, FontWeight, HighlightStyle, HitboxBehavior, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Pixels, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, StyledText,
-    UnderlineStyle, Window, canvas, div, fill, img, linear_color_stop, linear_gradient, point, px,
-    rgb, size, svg,
+    FontFeatures, HighlightStyle, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ObjectFit, ParentElement, Pixels, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, StyledImage, StyledText, UnderlineStyle, Window,
+    canvas, div, fill, img, linear_color_stop, linear_gradient, point, px, rgb, size, svg,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable, StyledExt,
@@ -30,13 +29,13 @@ use crate::{
     components::{
         loading, motion, names,
         page::space,
-        parts::{CONTROL, corners},
+        parts::{CONTROL, corners, segment, segments},
         track_menu::{TrackPlace, track_menu_button},
         waveform,
     },
     glass::{Surface, glass_bevel, glass_mode, glass_plate},
     i18n::Text,
-    icons::{IconName, icon},
+    icons::{IconName, heart, icon},
     state::{
         AppStore, IndexedWaveform, LyricsDisplayMode, PlaybackCommand, VisualizerMode,
         WaveformFrameSample,
@@ -737,9 +736,9 @@ fn render_track(
                                 Button::new("stage-like")
                                     .small()
                                     .ghost()
-                                    .icon(icon(IconName::Heart).text_color(rgb(
+                                    .icon(heart(track.is_liked).text_color(rgb(
                                         if track.is_liked {
-                                            p.danger
+                                            p.accent
                                         } else {
                                             p.secondary_text
                                         },
@@ -2755,6 +2754,8 @@ impl<'a> LyricsContent<'a> {
     }
 }
 
+/// A button in the bar above the lyrics.
+const TOOL: f32 = 28.0;
 /// Below this lyric-column width the font-size control joins the Adjust row, so the toolbar's
 /// buttons leave room for the source pill.
 const LYRICS_TOOLBAR_ROOMY_W: f32 = 380.0;
@@ -3249,14 +3250,9 @@ fn render_lyrics(
         .flex()
         .flex_none()
         .items_center()
-        .h(px(if full_bleed { space::XL } else { CONTROL }))
-        .rounded_full()
-        .when(!full_bleed, |el| {
-            el.bg(rgb(p.well).alpha(0.7))
-                .border_1()
-                .border_color(rgb(p.border))
+        .when(full_bleed, |el| {
+            el.h(px(space::XL)).rounded_full().overflow_hidden()
         })
-        .overflow_hidden()
         .children(
             [("A-", -0.1_f32), ("A+", 0.1_f32)]
                 .into_iter()
@@ -3271,8 +3267,13 @@ fn render_lyrics(
                     .into();
                     div()
                         .id(("stage-font", ix))
-                        .w(px(if full_bleed { 22.0 } else { 28.0 }))
-                        .h_full()
+                        .map(|button| {
+                            if full_bleed {
+                                button.w(px(22.0)).h_full()
+                            } else {
+                                button.size(px(TOOL)).rounded(px(corners(&p).control))
+                            }
+                        })
                         .flex()
                         .items_center()
                         .justify_center()
@@ -3293,89 +3294,67 @@ fn render_lyrics(
         );
 
     let synced_possible = matches!(content, LyricsContent::Timed(_) | LyricsContent::Loading);
-    let mode_switch = div()
-        .id("stage-lyrics-style")
-        .flex()
-        .flex_none()
-        .items_center()
-        .h(px(if full_bleed { space::XL } else { CONTROL }))
-        .rounded_full()
-        .when(!full_bleed, |el| {
-            el.bg(rgb(p.well).alpha(0.7))
-                .border_1()
-                .border_color(rgb(p.border))
-        })
-        .overflow_hidden()
-        .children(
-            [
-                (
-                    LyricsDisplayMode::Calm,
-                    store.t("Calm", "しっぽり"),
-                    store.t("Calm scrolling lyrics", "しっぽり歌詞リスト表示"),
-                ),
-                (
-                    LyricsDisplayMode::Kinetic,
-                    store.t("Kinetic", "モーション"),
-                    if synced_possible {
-                        store.t(
-                            "Motion-graphics hero lyrics",
-                            "モーショングラフィックス表示",
-                        )
-                    } else {
-                        store.t(
-                            "Kinetic lyrics need synced lyrics",
-                            "モーション表示には同期歌詞が必要です",
-                        )
-                    },
-                ),
-                (
-                    LyricsDisplayMode::ChordChart,
-                    store.t("Chords", "コード譜"),
+    let mode_switch = if full_bleed {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(space::XL))
+            .rounded_full()
+            .overflow_hidden()
+    } else {
+        segments(&p)
+    }
+    .id("stage-lyrics-style")
+    .children(
+        [
+            (
+                LyricsDisplayMode::Calm,
+                store.t("Calm", "しっぽり"),
+                store.t("Calm scrolling lyrics", "しっぽり歌詞リスト表示"),
+            ),
+            (
+                LyricsDisplayMode::Kinetic,
+                store.t("Kinetic", "モーション"),
+                if synced_possible {
                     store.t(
-                        "Scrolling chord chart and melody contour",
-                        "コード進行とメロディ輪郭の自動スクロール譜",
-                    ),
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(ix, (item_mode, label, tip))| {
-                let selected = mode == item_mode;
-                let tip: SharedString = tip.into();
-                div()
-                    .id(("stage-lyrics-mode", ix))
-                    .h_full()
-                    .px(px(if plan.compact { 6.0 } else { 8.0 }))
-                    .when(
-                        item_mode == LyricsDisplayMode::Kinetic && !synced_possible,
-                        |el| el.opacity(0.45),
+                        "Motion-graphics hero lyrics",
+                        "モーショングラフィックス表示",
                     )
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .bg(rgb(p.accent).alpha(if selected { 0.22 } else { 0.0 }))
-                    .text_color(rgb(if selected { p.accent } else { p.secondary_text }))
-                    .cursor_pointer()
-                    .hover(|s| {
-                        if selected {
-                            s
-                        } else {
-                            s.bg(rgb(p.hover).alpha(0.75)).text_color(rgb(p.foreground))
-                        }
-                    })
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        choose_lyrics_mode(app, item_mode, cx);
-                    }))
-                    .child(label)
-            }),
-        );
+                } else {
+                    store.t(
+                        "Kinetic lyrics need synced lyrics",
+                        "モーション表示には同期歌詞が必要です",
+                    )
+                },
+            ),
+            (
+                LyricsDisplayMode::ChordChart,
+                store.t("Chords", "コード譜"),
+                store.t(
+                    "Scrolling chord chart and melody contour",
+                    "コード進行とメロディ輪郭の自動スクロール譜",
+                ),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(ix, (item_mode, label, tip))| {
+            let selected = mode == item_mode;
+            let tip: SharedString = tip.into();
+            segment(("stage-lyrics-mode", ix), label, selected, &p)
+                .px(px(if plan.compact { 6.0 } else { space::S }))
+                .when(full_bleed, |el| el.rounded_none())
+                .when(
+                    item_mode == LyricsDisplayMode::Kinetic && !synced_possible,
+                    |el| el.opacity(0.45),
+                )
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    choose_lyrics_mode(app, item_mode, cx);
+                }))
+        }),
+    );
 
     let was_fullscreen = store.fullscreen;
     let focus_label = if was_fullscreen {
@@ -3390,13 +3369,20 @@ fn render_lyrics(
     } else {
         store.t("Show queue (Q)", "キューを開く (Q)")
     };
+    let button_corner = px(if full_bleed {
+        TOOL / 2.0
+    } else {
+        corners(&p).control
+    });
+    let accent = rgb(p.accent);
+    let chosen = move |button: Button| button.text_color(accent).bg(accent.alpha(0.16));
     let focus_button = Button::new("stage-focus")
         .ghost()
         .small()
         .compact()
-        .size(px(28.0))
-        .rounded_full()
-        .when(store.focus_mode && !full_bleed, Button::primary)
+        .size(px(TOOL))
+        .rounded(button_corner)
+        .when(store.focus_mode && !full_bleed, chosen)
         .icon(
             icon(if store.focus_mode || was_fullscreen {
                 IconName::Minimize2
@@ -3423,16 +3409,16 @@ fn render_lyrics(
         .ghost()
         .small()
         .compact()
-        .h(px(28.0))
+        .h(px(TOOL))
         .map(|button| {
             if !full_bleed && !can_dock_queue(store, window) && lyrics_col_w >= 420.0 {
                 button.label(store.t("Queue", "再生キュー"))
             } else {
-                button.w(px(28.0))
+                button.w(px(TOOL))
             }
         })
-        .rounded_full()
-        .when(queue_visible(store, window), Button::primary)
+        .rounded(button_corner)
+        .when(queue_visible(store, window), chosen)
         .icon(icon(IconName::ListMusic).size(px(14.0)))
         .accessibility_label(queue_label)
         .tooltip(queue_label)
@@ -3518,16 +3504,16 @@ fn render_lyrics(
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .h(px(24.0))
-                .min_w(px(24.0))
-                .when(badge.is_some(), |el| el.px(px(7.0)))
-                .rounded_full()
+                .h(px(TOOL))
+                .min_w(px(TOOL))
+                .when(badge.is_some(), |el| el.px(px(space::S)))
+                .rounded(button_corner)
                 .text_color(rgb(if adjust_expanded || badge.is_some() {
                     p.accent
                 } else {
                     p.secondary_text
                 }))
-                .when(adjust_expanded, |el| el.bg(rgb(p.accent).alpha(0.22)))
+                .when(adjust_expanded, |el| el.bg(rgb(p.accent).alpha(0.16)))
                 .cursor_pointer()
                 .hover(|s| {
                     if adjust_expanded {
