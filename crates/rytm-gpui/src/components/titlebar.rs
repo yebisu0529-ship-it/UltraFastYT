@@ -953,7 +953,7 @@ pub fn render(
                                                     .child(palette.name(locale)),
                                             ),
                                     )
-                                    .child(div().flex().flex_wrap().gap_1p5().children(
+                                    .child(div().flex().flex_wrap().gap(px(space::XS)).children(
                                         THEME_REGISTRY.iter().enumerate().map(|(idx, entry)| {
                                             let is_selected =
                                                 entry.id == active_id || entry.id == palette.id;
@@ -961,29 +961,19 @@ pub fn render(
                                             let entry_name = entry.name(locale);
                                             div()
                                                 .id(("theme-swatch", idx))
-                                                .w(px(186.0))
-                                                .px_2p5()
-                                                .py_1p5()
+                                                .w(px(188.0))
+                                                .h(px(CONTROL))
+                                                .px(px(space::S))
                                                 .rounded(radius_sm)
-                                                .border_1()
-                                                .border_color(if is_selected {
-                                                    rgb(entry.accent)
-                                                } else {
-                                                    border
-                                                })
-                                                .bg(if is_selected {
-                                                    rgb(entry.accent).alpha(0.14)
-                                                } else {
-                                                    bg_panel.alpha(0.65)
+                                                .when(is_selected, |swatch| {
+                                                    swatch.bg(rgb(entry.accent).alpha(0.16))
                                                 })
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
                                                 .gap_2()
                                                 .cursor_pointer()
-                                                .hover(|s| {
-                                                    s.bg(bg_hover).border_color(border_strong)
-                                                })
+                                                .hover(|s| s.bg(bg_hover))
                                                 .on_click(cx.listener(move |app, _, _, cx| {
                                                     let mut next_cfg = app.store.config.clone();
                                                     next_cfg.theme = entry_id.to_string();

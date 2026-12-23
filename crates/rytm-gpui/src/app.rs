@@ -3005,7 +3005,12 @@ impl Render for UltraFastApp {
                 }
                 Overlay::Shortcuts => {
                     let close_btn = control_button(CLOSE_OVERLAY, self, cx).into_any_element();
-                    let body = views::shortcuts(self, cx).into_any_element();
+                    let lists = if window.viewport_size().width >= px(960.0) {
+                        2
+                    } else {
+                        1
+                    };
+                    let body = views::shortcuts(self, lists, cx).into_any_element();
                     let shortcut_title = self.store.tr(Text::Shortcuts);
                     let (border_c, popover_c) = self.panel_style(cx);
                     shell = shell.child(
@@ -3027,12 +3032,12 @@ impl Render for UltraFastApp {
                             .child(
                                 div()
                                     .id("shortcuts-modal")
-                                    .w(px(460.0))
+                                    .w(px(if lists == 2 { 880.0 } else { 460.0 }))
                                     .max_w_full()
                                     .max_h(px((f32::from(window.viewport_size().height) - 48.0)
                                         .clamp(160.0, 680.0)))
                                     .overflow_y_scroll()
-                                    .p_5()
+                                    .p_6()
                                     .rounded(px(self.applied_palette.radius_large as f32))
                                     .border_1()
                                     .border_color(border_c)
@@ -3046,10 +3051,12 @@ impl Render for UltraFastApp {
                                             .justify_between()
                                             .items_center()
                                             .pb_3()
-                                            .mb_3()
-                                            .border_b_1()
-                                            .border_color(border_c)
-                                            .child(div().text_base().child(shortcut_title))
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .child(shortcut_title),
+                                            )
                                             .child(close_btn),
                                     )
                                     .child(body),

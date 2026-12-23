@@ -18,10 +18,11 @@ pub mod settings;
 pub mod stage;
 pub mod talk_translate;
 
-use gpui::{Context, IntoElement, ParentElement, Styled, Window, div};
+use gpui::{Context, IntoElement, ParentElement, Styled, Window, div, px};
 
 use crate::{
     app::UltraFastApp,
+    components::page::space,
     i18n::Text,
     state::{MusicView, YtView},
 };
@@ -61,7 +62,12 @@ pub fn yt_view(
     cinema::render(app, window, cx).into_any_element()
 }
 
-pub fn shortcuts(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoElement + use<> {
+/// All keys at once: in two lists where the window has room for them.
+pub fn shortcuts(
+    app: &UltraFastApp,
+    lists: usize,
+    cx: &Context<UltraFastApp>,
+) -> impl IntoElement + use<> {
     use gpui_component::ActiveTheme;
     let store = &app.store;
     let video = app.watching_video() && !store.mini_mode;
@@ -154,26 +160,33 @@ pub fn shortcuts(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoEle
         "Ctrl+Shift+C",
     ));
     let muted = cx.theme().muted;
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .text_sm()
-        .children(rows.into_iter().map(|(label, keys)| {
+    let row = |(label, keys): &(&'static str, &'static str)| {
+        div()
+            .min_h(px(28.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S))
+            .child(*label)
+            .child(
+                div()
+                    .flex_none()
+                    .bg(muted)
+                    .rounded_md()
+                    .px_2()
+                    .py_0p5()
+                    .text_xs()
+                    .child(crate::app::shortcut_label(keys)),
+            )
+    };
+    div().flex().gap(px(space::XXXL)).text_sm().children(
+        rows.chunks(rows.len().div_ceil(lists.max(1))).map(|list| {
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(label)
-                .child(
-                    div()
-                        .bg(muted)
-                        .rounded_md()
-                        .px_2()
-                        .py_0p5()
-                        .text_xs()
-                        .child(crate::app::shortcut_label(keys)),
-                )
-        }))
+                .flex_col()
+                .children(list.iter().map(row))
+        }),
+    )
 }
