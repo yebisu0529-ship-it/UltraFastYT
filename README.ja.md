@@ -395,6 +395,8 @@ flowchart LR
 
 CLI と IPC の詳細は [docs/API_CONTRACT.md](docs/API_CONTRACT.md) を参照してください。
 
+画面のレイアウトの決まりは [docs/LAYOUT.md](docs/LAYOUT.md)(英語)にあります。
+
 ## パッケージングとリリース
 
 Windows では `scripts/package.ps1`、macOS と Linux では `bash scripts/package-unix.sh` を使います。アーカイブと `SHA256SUMS.txt` は `dist/` に出力されます。Music 単体版は `-MusicOnly` または `--musiconly` を指定します。

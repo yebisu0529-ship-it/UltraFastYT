@@ -395,6 +395,8 @@ flowchart LR
 
 CLI and IPC details: [docs/API_CONTRACT.md](docs/API_CONTRACT.md)
 
+Layout rules for pages: [docs/LAYOUT.md](docs/LAYOUT.md)
+
 ## Packaging and release
 
 Use `scripts/package.ps1` on Windows or `bash scripts/package-unix.sh` on macOS and Linux. They write the release archive and `SHA256SUMS.txt` under `dist/`. Use `-MusicOnly` or `--musiconly` to package the Music build.
