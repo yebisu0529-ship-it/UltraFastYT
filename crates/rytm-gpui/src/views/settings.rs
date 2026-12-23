@@ -3,13 +3,14 @@ use std::time::Duration;
 
 use futures::future::{Either, select};
 use gpui::{
-    AppContext, Context, Div, InteractiveElement, IntoElement, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    AppContext, Context, Div, ElementId, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Selectable, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
+    switch::Switch,
 };
 use rytm_core::{AppConfig, SHEETSAGE_LICENSE_LABEL, SheetSageStatus, WaveformFxMode};
 
@@ -17,13 +18,13 @@ use crate::{
     app::{ControlAction, UltraFastApp},
     components::{
         page::{Bars, space},
-        parts::corners,
+        parts::{CONTROL, ROW, bare_segment, chip, corners, pressable, segment, segments},
         titlebar::{GlassPicker, glass_section},
     },
     i18n::{Locale, Text, tr_pair},
     icons::{IconName, icon},
     state::{MusicView, SettingsTab},
-    theme::THEME_REGISTRY,
+    theme::{RytmThemePalette, THEME_REGISTRY},
 };
 
 const APPEARANCE_TITLE: (&str, &str) = ("Appearance", "外観");
@@ -33,6 +34,8 @@ const NAV_WIDTH: f32 = 232.0;
 const NAV_ROW: f32 = 36.0;
 const HEADING_LINE: f32 = 24.0;
 const BORDER: f32 = 1.0;
+/// One of the values in a [`segments`] box, which has an edge and some air around it.
+const VALUE: f32 = CONTROL - 6.0;
 const THEME_MIN_WIDTH: f32 = 132.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,7 +112,7 @@ const IDLE_UNLOAD_OPTIONS: [(u32, &str, &str, &str); 3] = [
 
 pub(super) const WAVEFORM_FX_REDUCE_MOTION_NOTE: (&str, &str) = (
     "Particles around the cover follow the music. Reduce Motion hides them and keeps the waveform still.",
-    "音に合わせてジャケットの周りに光の粒が広がります。OS で動きを減らす設定にすると、静止波形だけを表示します。",
+    "音に合わせて光の粒が広がります。OS で動きを減らす設定なら、静止波形だけになります。",
 );
 
 pub(super) const fn waveform_fx_mode_labels(mode: WaveformFxMode) -> (&'static str, &'static str) {
@@ -221,19 +224,51 @@ pub(super) fn close_button(id: &'static str, app: &UltraFastApp, cx: &AppCx<'_>)
 }
 
 pub(super) fn group(title: &'static str, body: impl IntoElement, cx: &AppCx<'_>) -> Div {
+    group_with(title, None::<Button>, body, cx)
+}
+
+/// A [`group`] with something to press at the end of its heading.
+fn group_with(
+    title: &'static str,
+    action: Option<impl IntoElement>,
+    body: impl IntoElement,
+    cx: &AppCx<'_>,
+) -> Div {
     div()
         .flex()
         .flex_col()
         .gap(px(space::M))
         .child(
             div()
-                .text_base()
-                .line_height(px(HEADING_LINE))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(cx.theme().foreground)
-                .child(title),
+                .h(px(HEADING_LINE))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::M))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_base()
+                        .line_height(px(HEADING_LINE))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().foreground)
+                        .child(title),
+                )
+                .children(action),
         )
         .child(body)
+}
+
+/// Settings under each other. Each keeps some air inside, which the list takes back at its two
+/// ends, so that it starts right under its heading.
+fn list() -> Div {
+    div().my(px(-space::S)).flex().flex_col()
+}
+
+/// A button beside a setting, as high as the other controls there.
+pub(super) fn act(id: impl Into<ElementId>) -> Button {
+    Button::new(id).xsmall().h(px(CONTROL)).px(px(space::M))
 }
 
 pub(super) fn property(label: &'static str, control: impl IntoElement) -> Div {
@@ -247,42 +282,56 @@ pub(super) fn property(label: &'static str, control: impl IntoElement) -> Div {
         .child(control)
 }
 
+/// What a setting is and does at the left, and how to change it at the right. In a narrow dialog
+/// the control goes under the words.
 fn setting(
-    label: &'static str,
-    explanation: &'static str,
+    label: impl Into<SharedString>,
+    explanation: impl Into<SharedString>,
     control: impl IntoElement,
     cx: &AppCx<'_>,
 ) -> Div {
+    noted_setting(label, explanation, None, control, cx)
+}
+
+/// A [`setting`] with one more line for what the listener should know right now.
+fn noted_setting(
+    label: impl Into<SharedString>,
+    explanation: impl Into<SharedString>,
+    note: Option<SharedString>,
+    control: impl IntoElement,
+    cx: &AppCx<'_>,
+) -> Div {
+    let line = || div().text_xs().line_height(px(space::L));
     div()
         .w_full()
-        .min_h(px(48.0))
-        .py(px(space::XS))
+        .min_h(px(ROW))
+        .py(px(space::S))
         .flex()
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(space::M))
+        .gap_x(px(space::XL))
+        .gap_y(px(space::S))
         .child(
             div()
                 .flex_1()
-                .min_w(px(160.0))
+                .min_w(px(200.0))
                 .flex()
                 .flex_col()
                 .gap(px(space::HAIR))
                 .child(
                     div()
-                        .truncate()
                         .text_sm()
+                        .line_height(px(20.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(label),
+                        .child(label.into()),
                 )
                 .child(
-                    div()
-                        .truncate()
-                        .text_xs()
+                    line()
                         .text_color(cx.theme().muted_foreground)
-                        .child(explanation),
-                ),
+                        .child(explanation.into()),
+                )
+                .children(note.map(|note| line().child(note))),
         )
         .child(
             div()
@@ -294,30 +343,54 @@ fn setting(
         )
 }
 
+/// What a setting says when there is nothing to change.
+fn fact(value: impl Into<SharedString>) -> Div {
+    div()
+        .max_w(px(360.0))
+        .truncate()
+        .text_sm()
+        .child(value.into())
+}
+
+fn switch(id: &'static str, label: &'static str, on: bool) -> Switch {
+    Switch::new(id).checked(on).accessibility_label(label)
+}
+
 fn toggle(
     id: &'static str,
     label: &'static str,
     explanation: &'static str,
-    checked: bool,
-    app: &UltraFastApp,
+    on: bool,
     cx: &AppCx<'_>,
     change: impl Fn(&mut AppConfig) + Copy + Send + 'static,
 ) -> Div {
     setting(
         label,
         explanation,
-        Button::new(id)
-            .small()
-            .selected(checked)
-            .label(if checked {
-                app.store.t("On", "オン")
-            } else {
-                app.store.t("Off", "オフ")
-            })
-            .tooltip(label)
-            .on_click(cx.listener(move |app, _, _, cx| change_config(app, cx, change))),
+        switch(id, label, on)
+            .on_change(cx.listener(move |app, _: &bool, _, cx| change_config(app, cx, change))),
         cx,
     )
+}
+
+/// Holds [`value`]s of which one is always chosen. They take a second line where one is too
+/// short.
+fn values(palette: &RytmThemePalette) -> Div {
+    segments(palette).h_auto().flex_wrap().max_w_full()
+}
+
+fn value(
+    id: impl Into<ElementId>,
+    title: &'static str,
+    chosen: bool,
+    palette: &RytmThemePalette,
+) -> Stateful<Div> {
+    pressable(
+        segment(id, title, chosen, palette).h(px(VALUE)),
+        title,
+        palette,
+    )
+    .aria_selected(chosen)
 }
 
 fn choices(
@@ -326,25 +399,21 @@ fn choices(
     explanation: &'static str,
     current: &str,
     options: &[(&'static str, &'static str)],
+    app: &UltraFastApp,
     cx: &AppCx<'_>,
     set: fn(&mut AppConfig, &'static str),
 ) -> Div {
+    let palette = app.active_palette();
     setting(
         label,
         explanation,
-        div()
-            .flex()
-            .flex_wrap()
-            .gap(px(space::XS))
-            .children(options.iter().map(|&(value, title)| {
-                Button::new(format!("{id}-{value}"))
-                    .small()
-                    .selected(current == value)
-                    .label(title)
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        change_config(app, cx, move |config| set(config, value))
-                    }))
-            })),
+        values(&palette).children(options.iter().map(|&(option, title)| {
+            value(format!("{id}-{option}"), title, current == option, &palette).on_click(
+                cx.listener(move |app, _, _, cx| {
+                    change_config(app, cx, move |config| set(config, option))
+                }),
+            )
+        })),
         cx,
     )
 }
@@ -352,22 +421,14 @@ fn choices(
 fn waveform_fx_control(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
     let current = app.store.config.waveform_fx_mode;
     let (note_en, note_ja) = WAVEFORM_FX_REDUCE_MOTION_NOTE;
+    let palette = app.active_palette();
     setting(
         app.store.t("Waveform & particles", "波形と粒子"),
         app.store.t(note_en, note_ja),
-        div()
-            .flex()
-            .flex_wrap()
-            .gap(px(space::XS))
-            .children(WAVEFORM_FX_OPTIONS.iter().map(|&(mode, id, en, ja)| {
-                Button::new(id)
-                    .small()
-                    .selected(current == mode)
-                    .label(app.store.t(en, ja))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.set_waveform_fx_mode(mode, cx);
-                    }))
-            })),
+        values(&palette).children(WAVEFORM_FX_OPTIONS.iter().map(|&(mode, id, en, ja)| {
+            value(id, app.store.t(en, ja), current == mode, &palette)
+                .on_click(cx.listener(move |app, _, _, cx| app.set_waveform_fx_mode(mode, cx)))
+        })),
         cx,
     )
 }
@@ -376,38 +437,54 @@ fn stepper(
     id: &'static str,
     label: &'static str,
     explanation: &'static str,
-    value: String,
+    amount: String,
+    app: &UltraFastApp,
     cx: &AppCx<'_>,
     can_decrease: bool,
     can_increase: bool,
     change: impl Fn(&mut AppConfig, i64) + Copy + Send + 'static,
 ) -> Div {
+    let palette = app.active_palette();
+    let step = |glyph: IconName, end: &str, name: &'static str, possible: bool, by: i64| {
+        let button = bare_segment(format!("{id}-{end}"), false, &palette)
+            .size(px(VALUE))
+            .px_0()
+            .justify_center()
+            .child(icon(glyph).size(px(14.0)));
+        if possible {
+            pressable(button, name, &palette).on_click(cx.listener(move |app, _, _, cx| {
+                change_config(app, cx, move |config| change(config, by))
+            }))
+        } else {
+            button.opacity(0.35).cursor_default()
+        }
+    };
     setting(
         label,
         explanation,
-        div()
-            .flex()
-            .items_center()
-            .gap(px(space::S))
+        segments(&palette)
+            .child(step(
+                IconName::Minus,
+                "minus",
+                app.store.t("Less", "下げる"),
+                can_decrease,
+                -1,
+            ))
             .child(
-                Button::new(format!("{id}-minus"))
-                    .small()
-                    .label("−")
-                    .disabled(!can_decrease)
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        change_config(app, cx, move |config| change(config, -1))
-                    })),
+                div()
+                    .min_w(px(72.0))
+                    .text_center()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(amount),
             )
-            .child(div().min_w(px(66.)).text_center().child(value))
-            .child(
-                Button::new(format!("{id}-plus"))
-                    .small()
-                    .label("+")
-                    .disabled(!can_increase)
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        change_config(app, cx, move |config| change(config, 1))
-                    })),
-            ),
+            .child(step(
+                IconName::Plus,
+                "plus",
+                app.store.t("More", "上げる"),
+                can_increase,
+                1,
+            )),
         cx,
     )
 }
@@ -579,41 +656,75 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
                 .child(themes),
         );
     let custom = &app.store.config.custom_theme;
-    let wallpaper_controls = div()
-        .flex()
-        .flex_col()
-        .gap(px(space::M))
+    let wallpaper_controls = list()
         .child(toggle(
             "custom-theme",
-            app.store.t("Enable custom theme", "カスタムテーマを有効にする"),
+            app.store
+                .t("Enable custom theme", "カスタムテーマを有効にする"),
             app.store.t(
                 "Use your own wallpaper and surface opacity.",
                 "壁紙とパネルの不透明度をカスタマイズします。",
             ),
             custom.enabled,
-            app,
             cx,
             |config| config.custom_theme.enabled = !config.custom_theme.enabled,
         ))
         .child(setting(
-            app.store.t("Wallpaper image URL", "壁紙画像の URL"),
+            app.store
+                .t("Wallpaper from this PC", "この PC の画像を壁紙にする"),
             app.store.t(
-                "Use an HTTP or HTTPS image as the wallpaper.",
-                "HTTP または HTTPS の画像を壁紙にします。",
+                "PNG, JPEG, GIF or WebP. You can also drop an image on the window.",
+                "PNG、JPEG、GIF、WebP が使えます。ウィンドウに画像をドロップしても設定できます。",
+            ),
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(space::S))
+                .child(
+                    act("wallpaper-clear")
+                        .ghost()
+                        .label(app.store.t("Clear wallpaper", "壁紙を消去"))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            clear.update(cx, |input, cx| input.set_value("", window, cx));
+                            app.run_backend(
+                                |backend| async move {
+                                    let _guard = CONFIG_WRITE.lock().await;
+                                    backend.delete_wallpaper().await?;
+                                    let mut config = backend.get_config().await?;
+                                    config.custom_theme.wallpaper_source = None;
+                                    backend.update_config(config).await
+                                },
+                                |app, config, cx| app.apply_config(config, cx),
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    act("wallpaper-picker")
+                        .label(app.store.t("Choose image…", "画像を選択…"))
+                        .on_click(cx.listener(|_, _, _, cx| wallpaper_picker(cx))),
+                ),
+            cx,
+        ))
+        .child(setting(
+            app.store
+                .t("Wallpaper from the web", "Web の画像を壁紙にする"),
+            app.store.t(
+                "The address of an image, with HTTP or HTTPS.",
+                "HTTP または HTTPS の画像の URL を入れます。",
             ),
             div()
                 .flex()
                 .items_center()
                 .gap(px(space::S))
                 .child(
-                    div().flex_1().min_w_0().child(
+                    div().w(px(240.0)).child(
                         Input::new(&wallpaper)
                             .aria_label(app.store.t("Wallpaper image URL", "壁紙画像の URL")),
                     ),
                 )
                 .child(
-                    Button::new("wallpaper-apply")
-                        .small()
+                    act("wallpaper-apply")
                         .label(app.store.t("Apply URL", "URL を適用"))
                         .on_click(cx.listener(move |app, _, _, cx| {
                             let value = apply.read(cx).value();
@@ -630,13 +741,13 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
                 "壁紙の見え方を調整します。",
             ),
             format!("{:.0}%", custom.wallpaper_alpha * 100.),
+            app,
             cx,
             custom.wallpaper_alpha > 0.,
             custom.wallpaper_alpha < 1.,
             |config, step| {
-                config.custom_theme.wallpaper_alpha = (config.custom_theme.wallpaper_alpha
-                    + step as f32 * 0.05)
-                    .clamp(0., 1.)
+                config.custom_theme.wallpaper_alpha =
+                    (config.custom_theme.wallpaper_alpha + step as f32 * 0.05).clamp(0., 1.)
             },
         ))
         .child(stepper(
@@ -647,61 +758,15 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
                 "ダイアログとパネルの不透明度を設定します。",
             ),
             format!("{:.0}%", custom.surface_alpha * 100.),
+            app,
             cx,
             custom.surface_alpha > 0.35,
             custom.surface_alpha < 1.,
             |config, step| {
-                config.custom_theme.surface_alpha = (config.custom_theme.surface_alpha
-                    + step as f32 * 0.05)
-                    .clamp(0.35, 1.)
+                config.custom_theme.surface_alpha =
+                    (config.custom_theme.surface_alpha + step as f32 * 0.05).clamp(0.35, 1.)
             },
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(space::S))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(app.store.t(
-                            "Drop a PNG, JPEG, GIF, or WebP image on the window to set it as wallpaper.",
-                            "ウィンドウに PNG、JPEG、GIF、WebP 画像をドロップして壁紙に設定できます。",
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(space::S))
-                        .child(
-                            Button::new("wallpaper-picker")
-                                .small()
-                                .label(app.store.t("Choose image…", "画像を選択…"))
-                                .on_click(cx.listener(|_, _, _, cx| wallpaper_picker(cx))),
-                        )
-                        .child(
-                            Button::new("wallpaper-clear")
-                                .small()
-                                .ghost()
-                                .label(app.store.t("Clear wallpaper", "壁紙を消去"))
-                                .on_click(cx.listener(move |app, _, window, cx| {
-                                    clear.update(cx, |input, cx| input.set_value("", window, cx));
-                                    app.run_backend(
-                                        |backend| async move {
-                                            let _guard = CONFIG_WRITE.lock().await;
-                                            backend.delete_wallpaper().await?;
-                                            let mut config = backend.get_config().await?;
-                                            config.custom_theme.wallpaper_source = None;
-                                            backend.update_config(config).await
-                                        },
-                                        |app, config, cx| app.apply_config(config, cx),
-                                        cx,
-                                    );
-                                })),
-                        ),
-                ),
-        );
+        ));
     div()
         .flex()
         .flex_col()
@@ -713,10 +778,7 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
         ))
         .child(group(
             app.store.t("Interface", "インターフェース"),
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
+            list()
                 .child(choices(
                     "settings-locale",
                     app.store.t("Language", "言語"),
@@ -727,9 +789,10 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
                     &app.store.config.locale,
                     &[
                         ("auto", app.store.t("System", "システム設定")),
-                        ("ja", "JA"),
-                        ("en", "EN"),
+                        ("ja", "日本語"),
+                        ("en", "English"),
                     ],
+                    app,
                     cx,
                     |config, value| config.locale = value.into(),
                 ))
@@ -746,6 +809,7 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
                         ("standard", app.store.t("Standard", "標準")),
                         ("comfortable", app.store.t("Comfortable", "ゆったり")),
                     ],
+                    app,
                     cx,
                     |config, value| config.ui_density = value.into(),
                 ))
@@ -763,74 +827,76 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
 fn account(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
     let account = &app.store.account;
     let signed_in = account.signed_in;
-    let identity = account.name.as_deref().unwrap_or(if signed_in {
-        app.store.t("Signed in", "ログイン済み")
-    } else {
-        app.store.t("Signed out", "未ログイン")
+    let identity = account.name.clone().unwrap_or_else(|| {
+        if signed_in {
+            app.store.t("Signed in", "ログイン済み")
+        } else {
+            app.store.t("Signed out", "未ログイン")
+        }
+        .to_owned()
     });
+    let about = if signed_in {
+        [
+            account.handle.clone(),
+            account
+                .is_premium
+                .then(|| app.store.t("Premium member", "Premium 会員").to_owned()),
+            (!account.auth_source.is_empty()).then(|| {
+                let source = app.store.t("Signed in with", "認証元");
+                format!("{source}: {}", account.auth_source)
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+    } else {
+        app.store
+            .t(
+                "Sign in to see your YouTube Music library.",
+                "ログインすると YouTube Music のライブラリを表示できます。",
+            )
+            .to_owned()
+    };
     group(
         "YouTube Music",
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(div().text_lg().child(identity.to_owned()))
-            .when_some(account.handle.clone(), |view, handle| view.child(handle))
-            .when(signed_in, |view| {
-                view.child(setting(
-                    app.store.t("Authentication source", "認証元"),
-                    app.store.t(
-                        "How this account was signed in.",
-                        "このアカウントに使用した認証方式です。",
-                    ),
-                    account.auth_source.clone(),
-                    cx,
-                ))
-            })
-            .when(account.is_premium, |view| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().primary)
-                        .child("YouTube Premium"),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Button::new("account-auth")
-                            .small()
-                            .primary()
-                            .label(app.store.tr(if signed_in {
-                                Text::SwitchAccount
-                            } else {
-                                Text::SignIn
-                            }))
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.dispatch(ControlAction::Auth(signed_in), window, cx)
+        list().child(setting(
+            identity,
+            about,
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(space::S))
+                .when(signed_in, |view| {
+                    view.child(
+                        act("account-sign-out")
+                            .label(app.store.t("Sign out", "ログアウト"))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.run_backend(
+                                    |backend| async move { backend.auth_sign_out().await },
+                                    |app, status, _| {
+                                        app.store.apply_ws_event(rytm_core::WsEvent::Auth(status));
+                                        app.invalidate_ui_snapshot();
+                                    },
+                                    cx,
+                                )
                             })),
                     )
-                    .when(signed_in, |view| {
-                        view.child(
-                            Button::new("account-sign-out")
-                                .small()
-                                .label(app.store.t("Sign out", "ログアウト"))
-                                .on_click(cx.listener(|app, _, _, cx| {
-                                    app.run_backend(
-                                        |backend| async move { backend.auth_sign_out().await },
-                                        |app, status, _| {
-                                            app.store
-                                                .apply_ws_event(rytm_core::WsEvent::Auth(status));
-                                            app.invalidate_ui_snapshot();
-                                        },
-                                        cx,
-                                    )
-                                })),
-                        )
-                    }),
-            ),
+                })
+                .child(
+                    act("account-auth")
+                        .when(!signed_in, |button| button.primary())
+                        .label(app.store.tr(if signed_in {
+                            Text::SwitchAccount
+                        } else {
+                            Text::SignIn
+                        }))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.dispatch(ControlAction::Auth(signed_in), window, cx)
+                        })),
+                ),
+            cx,
+        )),
         cx,
     )
 }
@@ -854,21 +920,14 @@ pub(super) mod audio;
 
 fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
     let config = &app.store.config;
+    let palette = app.active_palette();
     div()
         .flex()
         .flex_col()
         .gap(px(space::XXL))
         .child(group(
-            app.store.t("Video engine", "動画エンジン"),
-            app.store.video_engine_label.clone(),
-            cx,
-        ))
-        .child(group(
             app.store.t("Video playback", "動画再生"),
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
+            list()
                 .child(choices(
                     "video-quality",
                     app.store.t("Preferred quality", "優先画質"),
@@ -886,6 +945,7 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                         ("480p", "480p"),
                         ("360p", "360p"),
                     ],
+                    app,
                     cx,
                     |config, value| config.video_preferred_quality = value.into(),
                 ))
@@ -894,14 +954,13 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                         .t("Keep video and sound in sync", "映像と音をそろえる"),
                     app.store
                         .t("Always on in this app.", "このアプリではいつもオンです。"),
-                    div()
-                        .px(px(space::S))
-                        .py(px(space::XS))
-                        .rounded_md()
-                        .text_xs()
-                        .bg(cx.theme().secondary)
-                        .text_color(cx.theme().accent)
-                        .child(app.store.t("Active", "有効")),
+                    switch(
+                        "video-sync",
+                        app.store
+                            .t("Keep video and sound in sync", "映像と音をそろえる"),
+                        true,
+                    )
+                    .disabled(true),
                     cx,
                 ))
                 .child(toggle(
@@ -912,18 +971,29 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                         "検索結果にショート動画を表示しません。",
                     ),
                     config.hide_shorts,
-                    app,
                     cx,
                     |config| config.hide_shorts = !config.hide_shorts,
+                ))
+                .child(setting(
+                    app.store.t("Video engine", "動画エンジン"),
+                    app.store.t(
+                        "What decodes the picture on this PC.",
+                        "この PC で映像を再生しているしくみです。",
+                    ),
+                    fact(
+                        super::cinema::engine_message(
+                            app.store.locale,
+                            &app.store.video_engine_label,
+                        )
+                        .to_owned(),
+                    ),
+                    cx,
                 )),
             cx,
         ))
         .child(group(
             "SponsorBlock",
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
+            list()
                 .child(toggle(
                     "sponsorblock-music",
                     app.store
@@ -933,7 +1003,6 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                         "音楽の再生にも SponsorBlock を適用します。",
                     ),
                     config.sponsorblock_music_skip,
-                    app,
                     cx,
                     |config| config.sponsorblock_music_skip = !config.sponsorblock_music_skip,
                 ))
@@ -941,10 +1010,10 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                     app.store
                         .t("Segments to skip in videos", "動画でスキップする区間"),
                     app.store.t(
-                        "Choose which kinds of YouTube segments to skip.",
-                        "スキップする YouTube 動画の区間を選びます。",
+                        "The chosen kinds are skipped.",
+                        "選んだ種類の区間を飛ばします。",
                     ),
-                    div().flex().flex_wrap().gap(px(space::XS)).children(
+                    div().flex().flex_wrap().gap(px(space::S)).children(
                         [
                             ("sponsor", "Sponsor", "スポンサー"),
                             ("selfpromo", "Self-promotion", "自己宣伝"),
@@ -953,16 +1022,28 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                             ("outro", "Outro", "アウトロ"),
                         ]
                         .map(|(id, en, ja)| {
-                            Button::new(format!("sponsor-category-{id}"))
-                                .small()
-                                .label(app.store.t(en, ja))
-                                .selected(
-                                    config
-                                        .sponsorblock_video_categories
-                                        .iter()
-                                        .any(|category| category == id),
-                                )
-                                .on_click(cx.listener(move |app, _, _, cx| {
+                            let title = app.store.t(en, ja);
+                            let skipped = config
+                                .sponsorblock_video_categories
+                                .iter()
+                                .any(|category| category == id);
+                            pressable(
+                                chip(
+                                    format!("sponsor-category-{id}"),
+                                    title,
+                                    skipped,
+                                    rgb(palette.accent),
+                                    &palette,
+                                ),
+                                title,
+                                &palette,
+                            )
+                            .aria_selected(skipped)
+                            .when(skipped, |chip| {
+                                chip.child(icon(IconName::Check).size(px(12.0)))
+                            })
+                            .on_click(cx.listener(
+                                move |app, _, _, cx| {
                                     change_config(app, cx, move |config| {
                                         let categories = &mut config.sponsorblock_video_categories;
                                         if categories.iter().any(|category| category == id) {
@@ -971,7 +1052,8 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                                             categories.push(id.into());
                                         }
                                     })
-                                }))
+                                },
+                            ))
                         }),
                     ),
                     cx,
@@ -980,10 +1062,7 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
         ))
         .child(group(
             app.store.t("Labs", "実験機能"),
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
+            list()
                 .child(toggle(
                     "labs-talk-translate",
                     app.store.t(
@@ -995,7 +1074,6 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                         "この PC の PLaMo でトーク風の文章を翻訳します。",
                     ),
                     config.talk_translate.enabled,
-                    app,
                     cx,
                     |config| config.talk_translate.enabled = !config.talk_translate.enabled,
                 ))
@@ -1004,10 +1082,9 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                     app.store.t("Easy Japanese rewrite", "やさしい日本語で翻訳"),
                     app.store.t(
                         "Rewrite translations in simpler Japanese.",
-                        "翻訳を読みやすい やさしい日本語に書き換えます。",
+                        "翻訳をやさしい日本語に書き換えます。",
                     ),
                     config.talk_translate.easy_japanese,
-                    app,
                     cx,
                     |config| {
                         config.talk_translate.easy_japanese = !config.talk_translate.easy_japanese;
@@ -1025,6 +1102,7 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                         ("light", app.store.t("Light", "ライト")),
                         ("dark", app.store.t("Dark", "ダーク")),
                     ],
+                    app,
                     cx,
                     |config, theme| config.talk_translate.theme = theme.into(),
                 ))
@@ -1039,7 +1117,6 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                         "この PC で曲を解析してコード譜を表示します。",
                     ),
                     config.sheetsage.enabled,
-                    app,
                     cx,
                     |config| config.sheetsage.enabled = !config.sheetsage.enabled,
                 ))
@@ -1054,7 +1131,6 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                         "歌詞がない曲やインスト曲でコード譜を自動表示します。",
                     ),
                     config.sheetsage.auto_switch_no_lyrics,
-                    app,
                     cx,
                     |config| {
                         config.sheetsage.auto_switch_no_lyrics =
@@ -1070,7 +1146,6 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                         "次の曲が始まる前にコード譜を準備します。",
                     ),
                     config.sheetsage.prefetch_next,
-                    app,
                     cx,
                     |config| config.sheetsage.prefetch_next = !config.sheetsage.prefetch_next,
                 ))
@@ -1081,9 +1156,8 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                         "Check this PC and choose a local analysis engine.",
                         "この PC を診断してローカル解析エンジンを選びます。",
                     ),
-                    Button::new("labs-hardware-setup")
-                        .small()
-                        .label(app.store.t("Hardware setup", "PC環境に合わせて選択"))
+                    act("labs-hardware-setup")
+                        .label(app.store.t("Check this PC…", "診断して選ぶ…"))
                         .on_click(cx.listener(|app, _, window, cx| {
                             app.dispatch(
                                 ControlAction::Toggle(crate::app::Overlay::HardwareSetup),
@@ -1123,6 +1197,7 @@ fn sheetsage_summary(locale: Locale, status: Option<&SheetSageStatus>) -> String
 
 fn idle_unload_choices(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
     let current = app.store.config.sheetsage.idle_unload_secs;
+    let palette = app.active_palette();
     setting(
         app.store
             .t("Idle auto-unload", "アイドル時の自動アンロード"),
@@ -1130,21 +1205,15 @@ fn idle_unload_choices(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
             "Free the local model after this much idle time.",
             "一定時間使わないときにローカルモデルを解放します。",
         ),
-        div()
-            .flex()
-            .flex_wrap()
-            .gap(px(space::XS))
-            .children(IDLE_UNLOAD_OPTIONS.map(|(secs, id, en, ja)| {
-                Button::new(id)
-                    .small()
-                    .selected(current == secs)
-                    .label(app.store.t(en, ja))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        change_config(app, cx, move |config| {
-                            config.sheetsage.idle_unload_secs = secs;
-                        })
-                    }))
-            })),
+        values(&palette).children(IDLE_UNLOAD_OPTIONS.map(|(secs, id, en, ja)| {
+            value(id, app.store.t(en, ja), current == secs, &palette).on_click(cx.listener(
+                move |app, _, _, cx| {
+                    change_config(app, cx, move |config| {
+                        config.sheetsage.idle_unload_secs = secs;
+                    })
+                },
+            ))
+        })),
         cx,
     )
 }
@@ -1161,84 +1230,49 @@ fn sheetsage_status_row(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
             status.error.clone()
         }
     });
-    div()
-        .w_full()
-        .min_h(px(48.0))
-        .py(px(space::XS))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(space::M))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(160.0))
-                .flex()
-                .flex_col()
-                .gap(px(space::HAIR))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(app.store.t("Local analysis status", "ローカル解析の状態")),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(sheetsage_summary(app.store.locale, status)),
-                )
-                .when_some(note.filter(|note| !note.is_empty()), |column, note| {
-                    column.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(note),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .gap_1()
-                .child(
-                    Button::new("labs-sheetsage-start")
-                        .small()
-                        .label(app.store.t("Start", "起動"))
-                        .disabled(!installed || running)
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.run_sheetsage_command(
-                                |backend| async move { backend.sheetsage_start().await },
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    Button::new("labs-sheetsage-stop")
-                        .small()
-                        .label(app.store.t("Stop", "停止"))
-                        .disabled(!running || !managed)
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.run_sheetsage_command(
-                                |backend| async move { backend.sheetsage_stop().await },
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    Button::new("labs-sheetsage-refresh")
-                        .small()
-                        .label(app.store.t("Refresh", "状態を更新"))
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.run_sheetsage_command(
-                                |backend| async move { backend.sheetsage_status().await },
-                                cx,
-                            );
-                        })),
-                ),
-        )
+    noted_setting(
+        app.store.t("Local analysis status", "ローカル解析の状態"),
+        sheetsage_summary(app.store.locale, status),
+        note.filter(|note| !note.is_empty()).map(Into::into),
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S))
+            .child(
+                act("labs-sheetsage-refresh")
+                    .ghost()
+                    .label(app.store.t("Refresh", "状態を更新"))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.run_sheetsage_command(
+                            |backend| async move { backend.sheetsage_status().await },
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                act("labs-sheetsage-start")
+                    .label(app.store.t("Start", "起動"))
+                    .disabled(!installed || running)
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.run_sheetsage_command(
+                            |backend| async move { backend.sheetsage_start().await },
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                act("labs-sheetsage-stop")
+                    .label(app.store.t("Stop", "停止"))
+                    .disabled(!running || !managed)
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.run_sheetsage_command(
+                            |backend| async move { backend.sheetsage_stop().await },
+                            cx,
+                        );
+                    })),
+            ),
+        cx,
+    )
 }
 
 fn storage(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> Div {
@@ -1248,10 +1282,9 @@ fn storage(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
         .flex()
         .flex_col()
         .gap(px(space::XXL))
-        .child(cache)
         .child(group(
-            app.store.t("Cache capacity", "キャッシュ上限"),
-            stepper(
+            app.store.t("Audio cache", "オーディオキャッシュ"),
+            list().child(cache).child(stepper(
                 "cache-capacity",
                 app.store.t("Maximum size", "最大容量"),
                 app.store.t(
@@ -1259,6 +1292,7 @@ fn storage(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
                     "ダウンロードしたメディアをこの容量内に保持します。",
                 ),
                 format!("{capacity} MiB"),
+                app,
                 cx,
                 capacity > 256,
                 capacity < 8192,
@@ -1268,12 +1302,17 @@ fn storage(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
                         .saturating_add_signed(step * 256)
                         .clamp(256, 8192);
                 },
-            ),
+            )),
             cx,
         ))
         .child(group(
-            app.store.t("Data directory", "データフォルダー"),
-            app.store.data_dir.display().to_string(),
+            app.store.t("Data on this PC", "この PC のデータ"),
+            list().child(setting(
+                app.store.t("Data directory", "データフォルダー"),
+                app.store.data_dir.display().to_string(),
+                div(),
+                cx,
+            )),
             cx,
         ))
 }
@@ -1283,28 +1322,28 @@ fn security(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
     group(
         app.store
             .t("Locked to config.toml", "config.toml でのみ変更できます"),
-        div().flex().flex_col().gap_3().children(
+        list().children(
             [
-                ("yt_dlp_path", config.yt_dlp_path.as_deref()),
-                ("cookies_path", config.cookies_path.as_deref()),
-                ("invidious_url", config.invidious_url.as_deref()),
+                (
+                    app.store.t("Path to yt-dlp", "yt-dlp の場所"),
+                    "yt_dlp_path",
+                    config.yt_dlp_path.as_deref(),
+                ),
+                (
+                    app.store
+                        .t("Path to the cookies file", "Cookie ファイルの場所"),
+                    "cookies_path",
+                    config.cookies_path.as_deref(),
+                ),
+                (
+                    app.store.t("Address of Invidious", "Invidious のアドレス"),
+                    "invidious_url",
+                    config.invidious_url.as_deref(),
+                ),
             ]
-            .map(|(field, value)| {
-                div()
-                    .pb_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(field),
-                    )
-                    .child(
-                        value
-                            .unwrap_or(app.store.t("Not configured", "未設定"))
-                            .to_owned(),
-                    )
+            .map(|(label, key, value)| {
+                let value = value.unwrap_or(app.store.t("Not configured", "未設定"));
+                setting(label, key, fact(value.to_owned()), cx)
             }),
         ),
         cx,
@@ -1424,15 +1463,12 @@ fn updates(app: &UltraFastApp, ui: &gpui::Entity<SettingsUi>, cx: &AppCx<'_>) ->
         .gap(px(space::XXL))
         .child(group(
             app.store.t("Application updates", "アプリの更新"),
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
+            list()
                 .child(setting(
                     app.store.t("Current version", "現在のバージョン"),
                     app.store
                         .t("The version running now.", "現在実行中のバージョンです。"),
-                    current,
+                    fact(current),
                     cx,
                 ))
                 .child(setting(
@@ -1441,7 +1477,7 @@ fn updates(app: &UltraFastApp, ui: &gpui::Entity<SettingsUi>, cx: &AppCx<'_>) ->
                         "The newest version found by the update check.",
                         "更新チェックで見つかった最新バージョンです。",
                     ),
-                    version.clone().unwrap_or_else(|| "—".into()),
+                    fact(version.clone().unwrap_or_else(|| "—".into())),
                     cx,
                 ))
                 .child(toggle(
@@ -1453,34 +1489,24 @@ fn updates(app: &UltraFastApp, ui: &gpui::Entity<SettingsUi>, cx: &AppCx<'_>) ->
                         "正式版だけでなくテスト版も更新候補にします。",
                     ),
                     app.store.config.update_include_prereleases,
-                    app,
                     cx,
                     |config| config.update_include_prereleases = !config.update_include_prereleases,
                 ))
-                .child(
-                    div()
-                        .rounded_md()
-                        .bg(cx.theme().muted)
-                        .px_2()
-                        .py_1()
-                        .text_sm()
-                        .child(verifies),
-                )
-                .when_some(
+                .child(noted_setting(
+                    app.store.t("Update the app", "アプリを更新する"),
+                    verifies,
                     status
                         .error
                         .clone()
                         .or_else(|| status.message.clone())
-                        .or_else(|| status.cannot_self_update_reason.clone()),
-                    |view, message| view.child(div().text_sm().child(message)),
-                )
-                .child(
+                        .or_else(|| status.cannot_self_update_reason.clone())
+                        .map(Into::into),
                     div()
                         .flex()
-                        .gap_2()
+                        .flex_wrap()
+                        .gap(px(space::S))
                         .child(
-                            Button::new("update-check")
-                                .small()
+                            act("update-check")
                                 .label(app.store.t("Check now", "更新を確認"))
                                 .disabled(busy)
                                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -1488,8 +1514,7 @@ fn updates(app: &UltraFastApp, ui: &gpui::Entity<SettingsUi>, cx: &AppCx<'_>) ->
                                 })),
                         )
                         .child(
-                            Button::new("update-install")
-                                .small()
+                            act("update-install")
                                 .primary()
                                 .label(app.store.t("Install & restart", "インストールして再起動"))
                                 .disabled(
@@ -1501,7 +1526,8 @@ fn updates(app: &UltraFastApp, ui: &gpui::Entity<SettingsUi>, cx: &AppCx<'_>) ->
                                     run_update(app, version.clone(), true, &install, cx)
                                 })),
                         ),
-                ),
+                    cx,
+                )),
             cx,
         ))
         .when_some(status.release_notes.clone(), |view, notes| {
@@ -1521,38 +1547,35 @@ fn updates(app: &UltraFastApp, ui: &gpui::Entity<SettingsUi>, cx: &AppCx<'_>) ->
 const REPORT_URL: &str = "https://github.com/yebisu0529-ship-it/UltraFastYT/issues/new";
 
 fn help(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(div().text_sm().child(app.store.t(
-            "The log shows what happened. Add it to your report and the cause is much easier to find. It holds no passwords and no account data.",
-            "何が起きたかはログに残っています。報告に添えると、原因がずっと見つけやすくなります。パスワードやアカウントの情報は含まれません。",
-        )))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .child(
-                    Button::new("help-open-log")
-                        .small()
-                        .label(app.store.t("Open the log folder", "ログの場所を開く"))
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.run_backend(
-                                |backend| async move { backend.open_log_folder().await },
-                                |_, _, _| {},
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    Button::new("help-report")
-                        .small()
-                        .label(app.store.t("Report on GitHub", "GitHub で報告する"))
-                        .on_click(|_, _, cx| cx.open_url(REPORT_URL)),
-                ),
-        )
+    list()
+        .child(setting(
+            app.store.t("The log", "ログ"),
+            app.store.t(
+                "It shows what happened. It holds no passwords and no account data.",
+                "何が起きたかが残っています。パスワードやアカウントの情報は含まれません。",
+            ),
+            act("help-open-log")
+                .label(app.store.t("Open the log folder", "ログの場所を開く"))
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.run_backend(
+                        |backend| async move { backend.open_log_folder().await },
+                        |_, _, _| {},
+                        cx,
+                    );
+                })),
+            cx,
+        ))
+        .child(setting(
+            app.store.t("Report a problem", "不具合を報告する"),
+            app.store.t(
+                "Add the log to your report and the cause is much easier to find.",
+                "報告にログを添えると、原因がずっと見つけやすくなります。",
+            ),
+            act("help-report")
+                .label(app.store.t("Report on GitHub", "GitHub で報告する"))
+                .on_click(|_, _, cx| cx.open_url(REPORT_URL)),
+            cx,
+        ))
 }
 
 pub fn render(

@@ -1,5 +1,8 @@
 use super::*;
-use crate::icons::{IconName, icon};
+use crate::components::{
+    dock::hints::Hinted as _,
+    parts::{SLIM_ROW, row, rows},
+};
 use crate::state::AppStore;
 use rytm_core::{AudioDeviceInfo, AudioOptimizationProfile, OutputFormat};
 
@@ -74,36 +77,16 @@ fn output_panel(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
     } else {
         None
     };
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .rounded_lg()
-        .bg(cx.theme().muted)
-        .p_4()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(icon(IconName::Volume2))
-                .child(store.t("Current output", "現在の出力")),
-        )
-        .child(
-            div()
-                .text_lg()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(name.to_owned()),
-        )
-        .when(!info.is_empty(), |v| {
-            v.child(div().text_sm().child(info.join(" · ")))
-        })
-        .when_some(hint, |v, text| v.child(div().text_xs().child(text)))
+    noted_setting(
+        name.to_owned(),
+        info.join(" · "),
+        hint.map(Into::into),
+        div(),
+        cx,
+    )
 }
 
-fn profile_card(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+fn sound_profile(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
     let store = &app.store;
     let output = &store.audio_output;
     let active = output
@@ -113,47 +96,20 @@ fn profile_card(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
     let labels = crate::views::hardware_setup::profile_labels(
         AudioOptimizationProfile::detect_active(&store.config, active),
     );
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .rounded_lg()
-        .bg(cx.theme().muted)
-        .p_4()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(store.t("Sound profile", "音質プロファイル")),
+    setting(
+        store.t("Sound profile", "音質プロファイル"),
+        store.t(labels.title.0, labels.title.1),
+        act("audio-hardware-setup")
+            .label(store.t("Check this PC…", "診断して選ぶ…"))
+            .on_click(cx.listener(|app, _, window, cx| {
+                app.dispatch(
+                    ControlAction::Toggle(crate::app::Overlay::HardwareSetup),
+                    window,
+                    cx,
                 )
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(store.t(labels.title.0, labels.title.1)),
-                ),
-        )
-        .child(
-            Button::new("audio-hardware-setup")
-                .small()
-                .icon(icon(IconName::SlidersHorizontal))
-                .label(store.t("Hardware & sound setup", "環境診断と音質プロファイル"))
-                .on_click(cx.listener(|app, _, window, cx| {
-                    app.dispatch(
-                        ControlAction::Toggle(crate::app::Overlay::HardwareSetup),
-                        window,
-                        cx,
-                    )
-                })),
-        )
+            })),
+        cx,
+    )
 }
 
 pub(in crate::views) fn device_detail(device: &AudioDeviceInfo, ja: bool) -> String {
@@ -234,97 +190,93 @@ pub(super) fn render(app: &UltraFastApp, ui: &gpui::Entity<SettingsUi>, cx: &App
         !output.devices.is_empty() && !output.devices.iter().any(|d| d.id == pin)
     });
     let refresh = ui.clone();
-    let controls = div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .flex_wrap()
-        .gap_2()
-        .child(
-            Button::new("audio-system-output")
-                .small()
-                .selected(pinned.is_none())
-                .label(store.t("Follow system default", "システム既定に追従"))
-                .on_click(cx.listener(|app, _, _, cx| {
-                    set_output(app, None, app.store.config.wasapi_exclusive, cx)
-                })),
-        )
-        .child(
-            Button::new("audio-refresh")
-                .ghost()
-                .small()
-                .icon(icon(IconName::RefreshCw))
-                .tooltip(store.t("Refresh devices", "機器を再検出"))
-                .on_click(
-                    cx.listener(move |app, _, _, cx| request_devices(app, &refresh, true, cx)),
-                ),
-        );
-    let devices = div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(controls)
+    let palette = app.active_palette();
+    let device_row = |id: ElementId, name: String, detail: String, chosen: bool| {
+        pressable(row(id, SLIM_ROW, chosen, &palette), name.clone(), &palette)
+            .aria_selected(chosen)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().text_sm().line_height(px(20.0)).child(name))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .line_height(px(space::L))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(detail),
+                    ),
+            )
+            .when(chosen, |row| {
+                row.child(
+                    icon(IconName::Check)
+                        .size(px(16.0))
+                        .flex_none()
+                        .text_color(rgb(palette.accent)),
+                )
+            })
+    };
+    let listed = || {
+        output
+            .devices
+            .iter()
+            .filter(|d| d.id != "default" && !d.id.is_empty())
+    };
+    let system = listed()
+        .find(|device| device.is_default)
+        .map_or_else(String::new, |device| device.name.clone());
+    let devices = rows()
         .when(missing, |v| {
-            v.child(div().text_sm().child(store.t(
-                "The selected device is offline. It will be used again when it reconnects.",
-                "選んだ機器が未接続です。再接続するとその機器に戻ります。",
-            )))
+            v.child(
+                div()
+                    .px(px(space::S))
+                    .pb(px(space::S))
+                    .text_xs()
+                    .child(store.t(
+                        "The selected device is offline. It will be used again when it reconnects.",
+                        "選んだ機器が未接続です。再接続するとその機器に戻ります。",
+                    )),
+            )
         })
-        .children(
-            output
-                .devices
+        .child(
+            device_row(
+                "audio-system-output".into(),
+                store
+                    .t("Follow the system default", "システムの既定に合わせる")
+                    .to_owned(),
+                system,
+                pinned.is_none(),
+            )
+            .on_click(cx.listener(|app, _, _, cx| {
+                set_output(app, None, app.store.config.wasapi_exclusive, cx)
+            })),
+        )
+        .children(listed().enumerate().map(|(index, device)| {
+            let id = device.id.clone();
+            let name = device.name.clone();
+            let rates = device
+                .supported_rates
                 .iter()
-                .filter(|d| d.id != "default" && !d.id.is_empty())
-                .enumerate()
-                .map(|(index, device)| {
-                    let id = device.id.clone();
-                    let detail = device_detail(device, ja);
-                    let name = device.name.clone();
-                    let rates = device
-                        .supported_rates
-                        .iter()
-                        .map(|hz| format!("{}", f64::from(*hz) / 1000.0))
-                        .collect::<Vec<_>>()
-                        .join(" / ");
-                    let tip = if rates.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{name} · {rates} kHz")
-                    };
-                    let selected = pinned == Some(&id);
-                    Button::new(("audio-output", index))
-                        .small()
-                        .w_full()
-                        .min_h(px(48.0))
-                        .justify_between()
-                        .selected(selected)
-                        .tooltip(tip)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::HAIR))
-                                .child(div().truncate().text_sm().child(name))
-                                .when(!detail.is_empty(), |row| {
-                                    row.child(
-                                        div()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(detail),
-                                    )
-                                }),
-                        )
-                        .when(selected, |row| {
-                            row.child(icon(IconName::Check).size(px(16.0)))
-                        })
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            set_output(app, Some(id.clone()), app.store.config.wasapi_exclusive, cx)
-                        }))
-                }),
-        );
+                .map(|hz| format!("{}", f64::from(*hz) / 1000.0))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            let tip = if rates.is_empty() {
+                name.clone()
+            } else {
+                format!("{name} · {rates} kHz")
+            };
+            device_row(
+                ("audio-output", index).into(),
+                name,
+                device_detail(device, ja),
+                pinned == Some(&id),
+            )
+            .hint(tip)
+            .on_click(cx.listener(move |app, _, _, cx| {
+                set_output(app, Some(id.clone()), app.store.config.wasapi_exclusive, cx)
+            }))
+        }));
     let music = toggle(
         "bluetooth-music",
         store.t("Bluetooth music mode", "Bluetooth 音楽モード"),
@@ -333,68 +285,81 @@ pub(super) fn render(app: &UltraFastApp, ui: &gpui::Entity<SettingsUi>, cx: &App
             "既定出力では同じヘッドセットのステレオを優先します。ピークリミッターが有効なら、無線変換に備えて上限を 1 dB 下げます。",
         ),
         store.config.bluetooth_music_mode,
-        app,
         cx,
         |config| config.bluetooth_music_mode = !config.bluetooth_music_mode,
     );
-    let exclusive_control = setting(
-        store.t("WASAPI Exclusive", "WASAPI 排他モード"),
+    let exclusive_label = store.t("WASAPI Exclusive", "WASAPI 排他モード");
+    let exclusive_control = noted_setting(
+        exclusive_label,
         store.t(
             "Take direct control of the selected audio output.",
             "選択したオーディオ出力をこのアプリが直接制御します。",
         ),
-        Button::new("audio-exclusive")
-            .small()
-            .selected(exclusive)
-            .label(if exclusive {
-                store.t("On", "オン")
-            } else {
-                store.t("Off", "オフ")
-            })
-            .on_click(cx.listener(move |app, _, _, cx| {
+        (exclusive && !store.playback.wasapi_exclusive_active).then(|| {
+            store
+                .t(
+                    "Exclusive mode is unavailable on this output.",
+                    "この出力では現在、排他モードを使用できません。",
+                )
+                .into()
+        }),
+        switch("audio-exclusive", exclusive_label, exclusive).on_change(cx.listener(
+            move |app, _: &bool, _, cx| {
                 set_output(
                     app,
                     app.store.config.audio_output_device.clone(),
                     !app.store.config.wasapi_exclusive,
                     cx,
                 )
+            },
+        )),
+        cx,
+    );
+    let equalizer = setting(
+        store.t("EQ Studio", "EQ スタジオ"),
+        store.t(
+            "Shape the sound with ten bands.",
+            "音の高さごとの強さを 10 本のつまみで整えます。",
+        ),
+        act("audio-eq")
+            .label(store.t("Open", "開く"))
+            .on_click(cx.listener(|app, _, window, cx| {
+                app.dispatch(ControlAction::CloseOverlay, window, cx);
+                app.dispatch(ControlAction::Music(MusicView::Eq), window, cx);
             })),
         cx,
     );
     div()
         .flex()
         .flex_col()
-        .gap_3()
-        .child(profile_card(app, cx))
-        .child(output_panel(app, cx))
+        .gap(px(space::XXL))
         .child(group(
-            store.t("Playback", "再生"),
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(music)
-                .child(exclusive_control)
-                .when(exclusive && !store.playback.wasapi_exclusive_active, |v| {
-                    v.child(div().text_xs().child(store.t(
-                        "Exclusive mode is unavailable on this output.",
-                        "この出力では現在、排他モードを使用できません。",
-                    )))
-                })
-                .child(
-                    Button::new("audio-eq")
-                        .small()
-                        .icon(icon(IconName::AudioWaveform))
-                        .label(store.t("Open EQ Studio", "EQ スタジオを開く"))
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.dispatch(ControlAction::CloseOverlay, window, cx);
-                            app.dispatch(ControlAction::Music(MusicView::Eq), window, cx);
-                        })),
-                ),
+            store.t("Current output", "現在の出力"),
+            list()
+                .child(output_panel(app, cx))
+                .child(sound_profile(app, cx)),
             cx,
         ))
         .child(group(
+            store.t("Playback", "再生"),
+            list()
+                .child(music)
+                .child(exclusive_control)
+                .child(equalizer),
+            cx,
+        ))
+        .child(group_with(
             store.t("Output devices", "出力デバイス"),
+            Some(
+                Button::new("audio-refresh")
+                    .ghost()
+                    .small()
+                    .icon(icon(IconName::RefreshCw))
+                    .tooltip(store.t("Refresh devices", "機器を再検出"))
+                    .on_click(
+                        cx.listener(move |app, _, _, cx| request_devices(app, &refresh, true, cx)),
+                    ),
+            ),
             devices,
             cx,
         ))

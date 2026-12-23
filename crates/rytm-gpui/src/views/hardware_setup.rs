@@ -6,17 +6,16 @@ use gpui::{
     App, Context, Div, ElementId, Entity, Hsla, InteractiveElement, IntoElement, ParentElement,
     Stateful, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
-use gpui_component::{
-    ActiveTheme, Disableable, Sizable,
-    button::{Button, ButtonVariants},
-};
+use gpui_component::{ActiveTheme, Disableable, button::ButtonVariants};
 use rytm_core::{
     AppConfig, ApplyHardwareSetupRequest, AudioDeviceInfo, AudioOptimizationProfile,
     DEFAULT_SHEETSAGE_IDLE_UNLOAD_SECS, DetectedGpu, HardwareDiagnosis, SHEETSAGE_LICENSE_LABEL,
     SheetSageBackendTier, SheetSageStatus,
 };
 
-use super::settings::{audio::device_detail, close_button, group, panel_surface, property, scrim};
+use super::settings::{
+    act, audio::device_detail, close_button, group, panel_surface, property, scrim,
+};
 use crate::{
     app::UltraFastApp,
     components::{
@@ -453,11 +452,13 @@ pub fn render(
         .gap_2()
         .border_b_1()
         .border_color(border)
-        .py_3()
-        .px_5()
+        .py(px(space::M))
+        .pl(px(space::XL))
+        .pr(px(space::L))
         .child(
             div()
                 .text_lg()
+                .line_height(px(space::XXL))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(store.t(TITLE.0, TITLE.1)),
         )
@@ -467,9 +468,8 @@ pub fn render(
                 .items_center()
                 .gap_1()
                 .child(
-                    Button::new("hardware-refresh")
+                    act("hardware-refresh")
                         .ghost()
-                        .small()
                         .icon(icon(IconName::RefreshCw))
                         .label(if loading {
                             store.t("Checking…", "確認中…")
@@ -492,11 +492,10 @@ pub fn render(
         .gap_2()
         .border_t_1()
         .border_color(border)
-        .py_3()
-        .px_5()
+        .py(px(space::M))
+        .px(px(space::XL))
         .child(
-            Button::new("hardware-keep")
-                .small()
+            act("hardware-keep")
                 .label(store.t("Keep current", "変更せず閉じる"))
                 .on_click(cx.listener(|app, _, window, cx| {
                     app.dismiss_hardware_setup(cx);
@@ -504,8 +503,7 @@ pub fn render(
                 })),
         )
         .child(
-            Button::new("hardware-apply")
-                .small()
+            act("hardware-apply")
                 .primary()
                 .label(if applying {
                     store.t("Applying…", "適用中…")
@@ -556,7 +554,8 @@ pub fn render(
                         .id("hardware-setup-body")
                         .max_h(px(available - HEADER_AND_FOOTER))
                         .overflow_y_scroll()
-                        .p_4()
+                        .px(px(space::XL))
+                        .py(px(space::L))
                         .child(body),
                 )
                 .child(footer),
@@ -646,8 +645,7 @@ fn failure(app: &UltraFastApp, message: &str, cx: &AppCx<'_>) -> Div {
             )
             .child(
                 div().flex().child(
-                    Button::new("hardware-retry")
-                        .small()
+                    act("hardware-retry")
                         .label(app.store.t("Retry", "再試行"))
                         .on_click(cx.listener(|app, _, _, cx| app.refresh_hardware_diagnosis(cx))),
                 ),
@@ -824,7 +822,7 @@ fn output_picker(
     let p = app.active_palette();
     let accent = rgb(p.accent);
     let ja = store.locale == Locale::Ja;
-    let system_label = store.t("Follow system default", "システム既定に追従");
+    let system_label = store.t("Follow the system default", "システムの既定に合わせる");
     let devices: Vec<&AudioDeviceInfo> = diagnosis
         .audio_devices
         .iter()
@@ -862,8 +860,7 @@ fn output_picker(
                 .child(icon(IconName::Check)),
         );
     let toggle_ui = ui.clone();
-    let toggle = Button::new("hardware-output-toggle")
-        .small()
+    let toggle = act("hardware-output-toggle")
         .label(if open {
             store.t("Close", "閉じる")
         } else {
@@ -1111,8 +1108,7 @@ fn install_block(
                         .child(command),
                 )
                 .child(
-                    Button::new("hardware-copy-command")
-                        .small()
+                    act("hardware-copy-command")
                         .icon(icon(IconName::Copy))
                         .label(store.t("Copy command", "コピー"))
                         .on_click(cx.listener(move |app, _, _, cx| {

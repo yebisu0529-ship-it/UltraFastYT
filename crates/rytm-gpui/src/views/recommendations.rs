@@ -6,7 +6,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     notification::Notification,
     tooltip::Tooltip,
@@ -15,6 +15,7 @@ use rytm_core::{HiddenRecommendation, Track};
 
 use crate::{
     app::{ControlAction, UltraFastApp},
+    components::{page::space, parts::SLIM_ROW},
     i18n::{Locale, Text},
     icons::{IconName, icon},
     state::{AppStore, SettingsTab},
@@ -305,7 +306,6 @@ pub(super) fn hidden_songs(
     }
 
     let muted = cx.theme().muted_foreground;
-    let border = cx.theme().border;
     let list = state.read(cx);
     let body = match &list.listing {
         Listing::Loading => div()
@@ -323,8 +323,7 @@ pub(super) fn hidden_songs(
                 "非表示にした曲を読み込めませんでした。",
             ))
             .child(
-                Button::new("hidden-songs-retry")
-                    .small()
+                super::settings::act("hidden-songs-retry")
                     .label(app.store.t("Retry", "再試行"))
                     .on_click({
                         let state = state.clone();
@@ -337,9 +336,9 @@ pub(super) fn hidden_songs(
                     }),
             ),
         Listing::Ready(songs) if songs.is_empty() => {
-            div().text_sm().text_color(muted).child(app.store.t(
-                "No hidden songs. Point at a song in Quick Picks, Home or Discover and choose the eye button to hide it.",
-                "非表示にした曲はありません。クイックピック・ホーム・ディスカバリーで曲にポインターを合わせ、目のボタンを押すと非表示にできます。",
+            div().text_sm().child(app.store.t(
+                "No hidden songs. Point at a song and choose the eye button to hide it.",
+                "非表示の曲はありません。曲にポインターを合わせて目のボタンを押すと、非表示になります。",
             ))
         }
         Listing::Ready(songs) => {
@@ -362,9 +361,8 @@ pub(super) fn hidden_songs(
                     div()
                         .flex()
                         .items_center()
-                        .gap_3()
-                        .py_1p5()
-                        .when(index > 0, |row| row.border_t_1().border_color(border))
+                        .gap(px(space::M))
+                        .min_h(px(SLIM_ROW))
                         .child(
                             div()
                                 .flex_1()
@@ -383,8 +381,7 @@ pub(super) fn hidden_songs(
                                 }),
                         )
                         .child(
-                            Button::new(("hidden-song-show", index))
-                                .small()
+                            super::settings::act(("hidden-song-show", index))
                                 .label(show_again)
                                 .loading(busy)
                                 .disabled(busy)
@@ -400,8 +397,7 @@ pub(super) fn hidden_songs(
                 .when(remaining > 0, |rows| {
                     let state = state.clone();
                     rows.child(
-                        Button::new("hidden-songs-more")
-                            .small()
+                        super::settings::act("hidden-songs-more")
                             .ghost()
                             .label(more_label(app.store.locale, remaining.min(LIST_PAGE)))
                             .on_click(move |_, _, cx| {
@@ -420,8 +416,8 @@ pub(super) fn hidden_songs(
         .flex_col()
         .gap_3()
         .child(div().text_xs().text_color(muted).child(app.store.t(
-            "Hidden songs stay out of Quick Picks, Home and Discover. Your history, likes and search results don't change.",
-            "非表示にした曲は、クイックピック・ホーム・ディスカバリーに表示されません。再生履歴・高評価・検索結果はそのままです。",
+            "They stay out of Quick Picks, Home and Discover. Your history, likes and search results don't change.",
+            "クイックピック・ホーム・ディスカバリーには出ません。再生履歴・高評価・検索結果はそのままです。",
         )))
         .child(body)
 }

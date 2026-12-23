@@ -580,23 +580,117 @@ pub(super) fn cache_panel(
         (used as f64 / 1_048_576. / max).clamp(0., 1.) as f32
     };
     let (toggle, cancel, commit) = (state.clone(), state.clone(), state);
+    let muted = cx.theme().muted_foreground;
+    let controls = div().flex().flex_none().gap(px(space::S));
+    let controls = if confirm {
+        controls
+            .child(
+                super::settings::act("cache-clear-cancel")
+                    .ghost()
+                    .label(app.store.t("Cancel", "キャンセル"))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cancel.update(cx, |state, cx| {
+                            state.confirm = false;
+                            cx.notify();
+                        })
+                    })),
+            )
+            .child(
+                super::settings::act("cache-clear-confirm")
+                    .danger()
+                    .label(app.store.t("Clear cache", "キャッシュを消去"))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if commit.read(cx).running {
+                            return;
+                        }
+                        commit.update(cx, |state, cx| {
+                            state.running = true;
+                            state.confirm = false;
+                            cx.notify();
+                        });
+                        let commit = commit.clone();
+                        let success = app
+                            .store
+                            .t("Audio cache cleared", "オーディオキャッシュを消去しました");
+                        app.run_backend(
+                            |backend| async move { Ok(backend.clear_cache().await) },
+                            move |app, result, cx| {
+                                commit.update(cx, |state, cx| {
+                                    state.running = false;
+                                    cx.notify();
+                                });
+                                match result {
+                                    Ok(summary) => {
+                                        app.store.cache_summary = Some(summary);
+                                        app.store.toast("info", success);
+                                    }
+                                    Err(error) => app.store.toast("error", error.to_string()),
+                                }
+                            },
+                            cx,
+                        );
+                    })),
+            )
+    } else {
+        controls.child(
+            super::settings::act("cache-clear-start")
+                .label(app.store.t("Clear cache", "キャッシュを消去"))
+                .disabled(running)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    toggle.update(cx, |state, cx| {
+                        state.confirm = true;
+                        cx.notify();
+                    })
+                })),
+        )
+    };
     div()
-        .p_4()
-        .rounded_lg()
-        .bg(cx.theme().muted)
+        .w_full()
+        .py(px(space::S))
         .flex()
         .flex_col()
-        .gap_2()
-        .child(app.store.t("Audio LRU Cache", "オーディオキャッシュ"))
-        .child(format!(
-            "{count} {} · {:.1} / {max:.0} MiB",
-            app.store.t("entries", "件"),
-            used as f64 / 1_048_576.
-        ))
+        .gap(px(space::M))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(200.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .line_height(px(20.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(format!("{:.1} / {max:.0} MiB", used as f64 / 1_048_576.)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .line_height(px(space::L))
+                                .text_color(muted)
+                                .child(if confirm {
+                                    app.store
+                                        .t(
+                                            "Remove all cached audio?",
+                                            "キャッシュ済み音声をすべて削除しますか？",
+                                        )
+                                        .to_owned()
+                                } else {
+                                    super::facts::song_count(count as usize, app.store.locale)
+                                }),
+                        ),
+                )
+                .child(controls),
+        )
         .child(
             div()
                 .w_full()
-                .h(px(5.))
+                .h(px(space::XS))
                 .rounded_full()
                 .bg(cx.theme().border)
                 .child(
@@ -607,82 +701,6 @@ pub(super) fn cache_panel(
                         .bg(cx.theme().primary),
                 ),
         )
-        .when(!confirm, |view| {
-            view.child(
-                Button::new("cache-clear-start")
-                    .small()
-                    .label(app.store.t("Clear cache", "キャッシュを消去"))
-                    .disabled(running)
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        toggle.update(cx, |state, cx| {
-                            state.confirm = true;
-                            cx.notify();
-                        })
-                    })),
-            )
-        })
-        .when(confirm, |view| {
-            view.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(app.store.t(
-                        "Remove all cached audio?",
-                        "キャッシュ済み音声をすべて削除しますか？",
-                    ))
-                    .child(
-                        action("cache-clear-cancel", app.store.t("Cancel", "キャンセル")).on_click(
-                            cx.listener(move |_, _, _, cx| {
-                                cancel.update(cx, |state, cx| {
-                                    state.confirm = false;
-                                    cx.notify();
-                                })
-                            }),
-                        ),
-                    )
-                    .child(
-                        Button::new("cache-clear-confirm")
-                            .danger()
-                            .small()
-                            .label(app.store.t("Clear cache", "キャッシュを消去"))
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                if commit.read(cx).running {
-                                    return;
-                                }
-                                commit.update(cx, |state, cx| {
-                                    state.running = true;
-                                    state.confirm = false;
-                                    cx.notify();
-                                });
-                                let commit = commit.clone();
-                                let success = app
-                                    .store
-                                    .t("Audio cache cleared", "オーディオキャッシュを消去しました");
-                                app.run_backend(
-                                    |backend| async move { Ok(backend.clear_cache().await) },
-                                    move |app, result, cx| {
-                                        commit.update(cx, |state, cx| {
-                                            state.running = false;
-                                            cx.notify();
-                                        });
-                                        match result {
-                                            Ok(summary) => {
-                                                app.store.cache_summary = Some(summary);
-                                                app.store.toast("info", success);
-                                            }
-                                            Err(error) => {
-                                                app.store.toast("error", error.to_string())
-                                            }
-                                        }
-                                    },
-                                    cx,
-                                );
-                            })),
-                    ),
-            )
-        })
 }
 
 pub fn render(

@@ -1,4 +1,4 @@
-pub(super) mod hints;
+pub(crate) mod hints;
 mod layout;
 mod output;
 

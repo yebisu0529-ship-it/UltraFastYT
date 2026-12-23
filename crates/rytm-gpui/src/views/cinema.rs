@@ -4004,8 +4004,12 @@ fn caption_text(text: String, percent: u16) -> Div {
         .child(text)
 }
 
-/// Japanese text for the English status lines `video.rs` reports. Unknown text passes through.
-const ENGINE_MESSAGES_JA: [(&str, &str); 8] = [
+/// Japanese text for the English status lines and engine names `video.rs` reports. Unknown text
+/// passes through.
+const ENGINE_MESSAGES_JA: [(&str, &str); 11] = [
+    ("libmpv · Hardware video", "libmpv · ハードウェア再生"),
+    ("FFmpeg · Native video", "FFmpeg · ネイティブ再生"),
+    ("Native video unavailable", "動画を再生できません"),
     ("Buffering video…", "映像をバッファ中…"),
     ("Starting FFmpeg video…", "FFmpeg で映像を準備中…"),
     ("Detecting native video decoder…", "映像デコーダーを確認中…"),
@@ -4031,7 +4035,7 @@ const ENGINE_MESSAGES_JA: [(&str, &str); 8] = [
     ),
 ];
 
-fn engine_message(locale: crate::i18n::Locale, message: &str) -> &str {
+pub(super) fn engine_message(locale: crate::i18n::Locale, message: &str) -> &str {
     match locale {
         crate::i18n::Locale::En => message,
         crate::i18n::Locale::Ja => ENGINE_MESSAGES_JA
