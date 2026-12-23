@@ -716,6 +716,9 @@ pub(crate) struct CinemaState {
     audio_anchor: Option<(u64, u64, Instant)>,
     pending_seek: bool,
     seek_override: Option<(u64, u64, Instant)>,
+    /// What YouTube says about the video, and what people wrote about it.
+    details: Answer,
+    comments: Answer,
     sponsor_retry_after: Option<Instant>,
     subs_loading: Option<u64>,
     watch_later_loading: Option<u64>,
@@ -1373,23 +1376,22 @@ fn home(
         let label = app.store.t("Load more", "さらに表示");
         let button_state = ui.clone();
         let button_token = token.clone();
-        let button = pressable(
-            page_button(
-                "youtube-load-more",
-                IconName::ChevronDown,
-                label,
-                loading,
-                &palette,
-                glass,
-            ),
+        let button = page_button(
+            "youtube-load-more",
+            IconName::ChevronDown,
             label,
+            loading,
             &palette,
-        )
-        .when(!loading, |button| {
-            button.on_click(cx.listener(move |app, _, _, cx| {
+            glass,
+        );
+        // While it loads it cannot be pressed, and the Tab key passes it by.
+        let button = if loading {
+            button
+        } else {
+            pressable(button, label, &palette).on_click(cx.listener(move |app, _, _, cx| {
                 load_home(app, &button_state, Some(button_token.clone()), cx)
             }))
-        });
+        };
         // The rest loads by itself once the end of the list comes into view.
         let in_view = (!loading && ui.read(cx).continuation_attempted.as_ref() != Some(&token))
             .then(|| {
@@ -2826,6 +2828,8 @@ fn load_watch(
         ui.seek_override = None;
         ui.sponsor_retry_after = None;
         ui.menu = None;
+        ui.details = Answer::Awaited;
+        ui.comments = Answer::Awaited;
     });
 
     watch_result_in(
@@ -2835,7 +2839,10 @@ fn load_watch(
         |backend, id| async move { backend.youtube_video(id).await },
         |app, result, window, cx| match result {
             Ok(details) => details_arrived(app, details, window, cx),
-            Err(error) => app.store.toast("error", error.to_string()),
+            Err(error) => {
+                app.cinema.update(cx, |ui, _| ui.details = Answer::Failed);
+                app.store.toast("error", error.to_string());
+            }
         },
         cx,
     );
@@ -2844,7 +2851,15 @@ fn load_watch(
         app,
         id,
         |backend, id| async move { backend.youtube_comments(id, 30).await },
-        |app, result, _| app.store.yt_comments = result.unwrap_or_default(),
+        |app, result, cx| {
+            let answer = if result.is_ok() {
+                Answer::Here
+            } else {
+                Answer::Failed
+            };
+            app.cinema.update(cx, |ui, _| ui.comments = answer);
+            app.store.yt_comments = result.unwrap_or_default();
+        },
         cx,
     );
     watch_result(
@@ -3960,13 +3975,17 @@ fn ambient_glow(
     )
 }
 
-/// How low and how high the band of the native player's captions is: room for one line at rest
-/// and two when the text wraps, at the chosen size. `None` while there is no such band.
+/// How low and how high the band of the native player's captions is. It always has room for two
+/// lines at the chosen size, so the video above it keeps its size from one caption to the next.
+/// `None` while there is no such band.
 fn caption_band_height(app: &UltraFastApp) -> Option<(f32, f32)> {
     (native_video(app) && app.store.cinema_caption_lang.is_some()).then(|| {
         let percent = app.store.cinema_prefs.caption_size_percent;
         let line = caption_pixels(percent) * CAPTION_LINE_HEIGHT;
-        ((line + 16.0).max(50.0), (line * 2.0 + 16.0).max(112.0))
+        (
+            (line * 2.0 + 16.0).max(50.0),
+            (line * 3.0 + 16.0).max(112.0),
+        )
     })
 }
 
@@ -6770,7 +6789,9 @@ fn about_video(
             .flex_col()
             .gap(px(space::L))
             .child(div().flex().child(toggle))
-            .when(open, |comments| comments.child(comment_list(app, &palette))),
+            .when(open, |comments| {
+                comments.child(comment_list(app, ui.read(cx).comments, &palette))
+            }),
     );
     if let Some(details) = details.filter(|details| !details.related.is_empty()) {
         info = info.child(
@@ -6789,12 +6810,29 @@ fn about_video(
     info
 }
 
+/// How far an answer of YouTube is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Answer {
+    #[default]
+    Awaited,
+    Here,
+    Failed,
+}
+
 /// What people wrote about the video.
-fn comment_list(app: &UltraFastApp, palette: &RytmThemePalette) -> Div {
+fn comment_list(app: &UltraFastApp, answer: Answer, palette: &RytmThemePalette) -> Div {
     if app.store.yt_comments.is_empty() {
         return note(
-            app.store
-                .t("No comments to show.", "表示できるコメントはありません。"),
+            match answer {
+                Answer::Awaited => app.store.tr(Text::Loading),
+                Answer::Here => app
+                    .store
+                    .t("No comments to show.", "表示できるコメントはありません。"),
+                Answer::Failed => app.store.t(
+                    "Couldn't load the comments.",
+                    "コメントを読み込めませんでした。",
+                ),
+            },
             palette,
         );
     }
@@ -6869,10 +6907,18 @@ fn related_rows(
     let room = width - PANE_PICTURE - space::M;
     let palette = current_palette(app);
     let glass = glass_mode(app);
-    let Some(details) = details else {
-        return note(app.store.tr(Text::Loading), &palette);
-    };
     let state = ui.read(cx);
+    let Some(details) = details else {
+        let text = if state.details == Answer::Failed {
+            app.store.t(
+                "Couldn't load related videos.",
+                "関連動画を読み込めませんでした。",
+            )
+        } else {
+            app.store.tr(Text::Loading)
+        };
+        return note(text, &palette);
+    };
     let live = live_entry(app);
     let locale = app.store.locale;
     let hide = app.store.cinema_hide_shorts;
@@ -6969,13 +7015,14 @@ fn side_pane(
             }
         })
     };
-    let up_next = app.store.t("Up next", "次の動画");
+    // Not "Up next": the player skips Shorts and what was watched already.
+    let related = app.store.t("Related", "関連動画");
     let written = comments_label(app);
     let switch = segments(&palette)
         .child(
             pressable(
-                segment("yt-up-next", up_next, !comments, &palette),
-                up_next,
+                segment("yt-related", related, !comments, &palette),
+                related,
                 &palette,
             )
             .on_click(show(false)),
@@ -6989,7 +7036,7 @@ fn side_pane(
             .on_click(show(true)),
         );
     let list = if comments {
-        comment_list(app, &palette)
+        comment_list(app, ui.read(cx).comments, &palette)
     } else {
         related_rows(app, ui, details, width, cx)
     };

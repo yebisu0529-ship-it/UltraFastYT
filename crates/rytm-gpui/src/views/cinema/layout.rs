@@ -96,6 +96,9 @@ const PANE_WIDEST: f32 = 412.0;
 const PANE_SHARE: f32 = 0.25;
 /// A video is never lower than this, however low the window is.
 pub(super) const VIDEO_LOWEST: f32 = 160.0;
+/// The controls stand in one row from this width on. In a low window the video is narrower than
+/// that, and its controls are not.
+const CONTROLS_ROW: f32 = 560.0;
 
 /// The page of one video in its usual view. Theater mode and fullscreen give the video the whole
 /// width instead.
@@ -112,7 +115,8 @@ pub(super) struct WatchPlan {
     pub top: f32,
     /// Between the video and the pane.
     pub gutter: f32,
-    /// The width of the video, and of what is said about it underneath.
+    /// The width of the video, its controls and what is said about it. Only in a low window
+    /// something is left free beside the picture.
     pub video: f32,
     /// The pane beside the video with what comes next and the comments. `None` puts them under
     /// the video.
@@ -140,7 +144,8 @@ impl WatchPlan {
         // Without a pane beside it the video starts higher, and more is seen of what is under it.
         let top = if pane.is_some() { frame.top } else { space::M };
         let tallest = (height - top - under).max(VIDEO_LOWEST);
-        let video = (widest - beside).min((tallest * 16.0 / 9.0).floor());
+        let room = widest - beside;
+        let video = room.min((tallest * 16.0 / 9.0).floor().max(CONTROLS_ROW));
         let page = video + beside;
         Self {
             margin: ((content_width - page) / 2.0).floor().max(side),
@@ -309,13 +314,30 @@ mod tests {
                 let plan = WatchPlan::new(width as f32, height, UNDER);
                 let room = (height - plan.top - UNDER).max(VIDEO_LOWEST);
                 let tall = plan.video * 9.0 / 16.0;
-                assert!(tall <= room, "{width}x{height}: {tall} of {room}");
+                assert!(
+                    tall <= room || plan.video <= CONTROLS_ROW,
+                    "{width}x{height}: {tall} of {room}"
+                );
                 // Either the height or the width is used up.
                 let side = side(&PageFrame::new(width as f32));
                 assert!(
                     room - tall < 1.0 || plan.margin == side,
                     "{width}x{height}: {} beside a video {tall} high in {room}",
                     plan.margin
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_low_window_makes_the_picture_smaller_and_keeps_its_controls_in_one_row() {
+        for width in [736.0, 1_056.0, 1_312.0, 1_696.0, 2_336.0] {
+            for height in (240..=600).step_by(20) {
+                let plan = WatchPlan::new(width, height as f32, UNDER);
+                assert!(
+                    plan.video >= CONTROLS_ROW,
+                    "{width}x{height}: {}",
+                    plan.video
                 );
             }
         }

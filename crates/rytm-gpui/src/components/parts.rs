@@ -450,10 +450,14 @@ pub(crate) struct Title {
 
 impl Title {
     pub(crate) fn new(text: impl Into<SharedString>, room: f32) -> Self {
-        Self {
-            text: text.into(),
-            room,
-        }
+        let text = text.into();
+        // Names come from outside, and a line cannot be measured with a break in it.
+        let text = if text.contains(['\n', '\r']) {
+            text.split_whitespace().collect::<Vec<_>>().join(" ").into()
+        } else {
+            text
+        };
+        Self { text, room }
     }
 }
 
