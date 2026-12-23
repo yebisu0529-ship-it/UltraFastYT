@@ -32,7 +32,11 @@ use serde_json::{Value, json};
 
 use crate::{
     app::{ControlAction, UltraFastApp},
-    components::loading,
+    components::{
+        loading,
+        page::space,
+        parts::{corners, segments},
+    },
     http_client::track_cover_url,
     icons::{IconName, icon},
     state::{AiUiMessage, AppStore, CopilotTab, MusicView, ProposalUiState, ProposalUiStatus},
@@ -771,7 +775,8 @@ fn render_proposal_card(
             let open_label = if playing {
                 app.store.t("Open player", "プレイヤーを開く")
             } else if cloud {
-                app.store.t("YouTube Music playlists", "YouTube Music のプレイリスト")
+                app.store
+                    .t("YouTube Music playlists", "YouTube Music のプレイリスト")
             } else {
                 app.store.t("Open playlist", "プレイリストを開く")
             };
@@ -1288,12 +1293,11 @@ fn chat(
         })
         .child(
             div()
-                .p_3()
-                .border_t_1()
-                .border_color(border)
+                .px(px(space::L))
+                .py(px(space::M))
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap(px(space::S))
                 .child(
                     div()
                         .flex()
@@ -1895,6 +1899,7 @@ pub fn render(
     let border = cx.theme().border;
     let surface = super::settings::panel_surface(app, cx);
     let text_muted = cx.theme().muted_foreground;
+    let palette = app.active_palette();
     let badge = app
         .store
         .ai_settings
@@ -1906,12 +1911,137 @@ pub fn render(
                 .find(|(id, _)| *id == provider)
                 .map(|(_, name)| *name)
         });
-    let width = f32::from(window.viewport_size().width).min(504.);
+    let beside = app.side_pane(window);
+    let width = beside.unwrap_or_else(|| f32::from(window.viewport_size().width).min(440.));
     let body = if chat_open {
         chat(app, &input, &drawer, window, cx)
     } else {
         connection(app, window, cx)
     };
+    let pane = div()
+        .relative()
+        .occlude()
+        .flex_none()
+        .w(px(width))
+        .max_w_full()
+        .h_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .bg(surface)
+        .when_some(crate::glass::glass_mode(app), |el, mode| {
+            el.bg(crate::glass::surface(
+                &app.active_palette(),
+                mode,
+                crate::glass::Surface::Overlay,
+            ))
+        })
+        .border_l_1()
+        .border_color(border)
+        .child(
+            div()
+                .px(px(space::L))
+                .py(px(space::M))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S))
+                .child(
+                    icon(IconName::Bot)
+                        .size(px(16.))
+                        .text_color(cx.theme().primary),
+                )
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("AI Copilot"),
+                )
+                .when_some(badge, |el, badge| {
+                    el.child(div().text_xs().text_color(text_muted).child(badge))
+                })
+                .child(div().flex_1())
+                .when(app.store.ai_listening.is_some(), |el| {
+                    el.child(
+                        Button::new("pilot-restore-active")
+                            .small()
+                            .label(app.store.t("Restore EQ", "EQ を戻す"))
+                            .disabled(app.store.ai_eq_busy)
+                            .on_click(
+                                cx.listener(|app, _, _, cx| eq_card::stop_if_listening(app, cx)),
+                            ),
+                    )
+                })
+                .when(!app.store.ai_messages.is_empty(), |el| {
+                    el.child(
+                        Button::new("copilot-history-clear")
+                            .ghost()
+                            .small()
+                            .label(app.store.t("Clear history", "履歴を消去"))
+                            .disabled(
+                                app.store.ai_busy
+                                    || app.store.ai_local_busy
+                                    || app.store.ai_eq_busy,
+                            )
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                if !app.store.ai_busy
+                                    && !app.store.ai_local_busy
+                                    && !app.store.ai_eq_busy
+                                {
+                                    eq_card::stop_if_listening(app, cx);
+                                    app.store.ai_messages.clear();
+                                    app.store.ai_reply_context = None;
+                                    app.store.ai_proposals.clear();
+                                    app.store.pending_ai_confirm = None;
+                                    app.store.copilot_tab = CopilotTab::Samples;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                })
+                .child(super::settings::close_button("copilot-close", app, cx)),
+        )
+        .child(
+            div().px(px(space::L)).pb(px(space::S)).flex().child(
+                segments(&palette).children(
+                    [
+                        (CopilotTab::Samples, "Samples", "サンプル"),
+                        (CopilotTab::Chat, "Chat", "チャット"),
+                        (CopilotTab::Connection, "Connection & MCP", "接続と MCP"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (tab, en, ja))| {
+                        let chosen = tab == app.store.copilot_tab;
+                        let accent = cx.theme().primary;
+                        Button::new(("copilot-tab", index))
+                            .ghost()
+                            .small()
+                            .h(px(26.))
+                            .rounded(px(corners(&palette).thumb))
+                            .selected(chosen)
+                            .when(chosen, |tab| {
+                                tab.text_color(accent).bg(accent.opacity(0.16))
+                            })
+                            .label(app.store.t(en, ja))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.store.copilot_tab = tab;
+                                cx.notify();
+                            }))
+                    }),
+                ),
+            ),
+        )
+        .child(body)
+        .with_animation(
+            "copilot-slide",
+            Animation::new(Duration::from_millis(180))
+                .with_easing(|progress| 1. - (1. - progress).powi(3)),
+            move |panel, progress| panel.left(px(width * (1. - progress))),
+        );
+    if beside.is_some() {
+        return pane.into_any_element();
+    }
     div()
         .absolute()
         .inset_0()
@@ -1919,127 +2049,8 @@ pub fn render(
         .justify_end()
         .overflow_hidden()
         .child(super::settings::scrim("copilot-scrim", cx))
-        .child(
-            div()
-                .relative()
-                .occlude()
-                .w(px(width))
-                .max_w_full()
-                .h_full()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .bg(surface)
-                .when_some(crate::glass::glass_mode(app), |el, mode| {
-                    el.bg(crate::glass::surface(
-                        &app.active_palette(),
-                        mode,
-                        crate::glass::Surface::Overlay,
-                    ))
-                })
-                .border_l_1()
-                .border_color(border)
-                .child(
-                    div()
-                        .p_3()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(border)
-                        .child(
-                            icon(IconName::Sparkles)
-                                .small()
-                                .text_color(cx.theme().primary),
-                        )
-                        .child(
-                            div()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("AI Copilot"),
-                        )
-                        .when_some(badge, |el, badge| {
-                            el.child(div().text_xs().text_color(text_muted).child(badge))
-                        })
-                        .child(div().flex_1())
-                        .when(app.store.ai_listening.is_some(), |el| {
-                            el.child(
-                                Button::new("pilot-restore-active")
-                                    .small()
-                                    .label(app.store.t("Restore EQ", "EQ を戻す"))
-                                    .disabled(app.store.ai_eq_busy)
-                                    .on_click(cx.listener(|app, _, _, cx| {
-                                        eq_card::stop_if_listening(app, cx)
-                                    })),
-                            )
-                        })
-                        .when(!app.store.ai_messages.is_empty(), |el| {
-                            el.child(
-                                Button::new("copilot-history-clear")
-                                    .ghost()
-                                    .small()
-                                    .label(app.store.t("Clear history", "履歴を消去"))
-                                    .disabled(
-                                        app.store.ai_busy
-                                            || app.store.ai_local_busy
-                                            || app.store.ai_eq_busy,
-                                    )
-                                    .on_click(cx.listener(|app, _, _, cx| {
-                                        if !app.store.ai_busy
-                                            && !app.store.ai_local_busy
-                                            && !app.store.ai_eq_busy
-                                        {
-                                            eq_card::stop_if_listening(app, cx);
-                                            app.store.ai_messages.clear();
-                                            app.store.ai_reply_context = None;
-                                            app.store.ai_proposals.clear();
-                                            app.store.pending_ai_confirm = None;
-                                            app.store.copilot_tab = CopilotTab::Samples;
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                        })
-                        .child(super::settings::close_button("copilot-close", app, cx)),
-                )
-                .child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(border)
-                        .children(
-                            [
-                                (CopilotTab::Samples, "Samples", "サンプル"),
-                                (CopilotTab::Chat, "Chat", "チャット"),
-                                (CopilotTab::Connection, "Connection & MCP", "接続と MCP"),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, (tab, en, ja))| {
-                                Button::new(("copilot-tab", index))
-                                    .ghost()
-                                    .small()
-                                    .selected(tab == app.store.copilot_tab)
-                                    .label(app.store.t(en, ja))
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        app.store.copilot_tab = tab;
-                                        cx.notify();
-                                    }))
-                            }),
-                        ),
-                )
-                .child(body)
-                .with_animation(
-                    "copilot-slide",
-                    Animation::new(Duration::from_millis(180))
-                        .with_easing(|progress| 1. - (1. - progress).powi(3)),
-                    move |panel, progress| panel.left(px(width * (1. - progress))),
-                ),
-        )
+        .child(pane)
+        .into_any_element()
 }
 
 #[cfg(test)]

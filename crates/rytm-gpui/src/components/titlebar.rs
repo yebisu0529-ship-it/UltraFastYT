@@ -686,7 +686,7 @@ pub fn render(
         .flex_none()
         .pl(px(space::XS))
         .when(over_sidebar, |zone| {
-            let page = SIDEBAR_WIDTH + PageFrame::new(width - SIDEBAR_WIDTH).margin;
+            let page = SIDEBAR_WIDTH + PageFrame::new(app.content_width(window)).margin;
             zone.min_w(px(page - BAR_START - space::M))
         })
         .child(

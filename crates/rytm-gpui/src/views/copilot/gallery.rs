@@ -1,5 +1,9 @@
 use super::{AiUiMessage, AppCx, Drawer, UltraFastApp, run_backend_result, send};
 use crate::{
+    components::{
+        page::space,
+        parts::{OUTSET, SLIM_COVER, corners},
+    },
     icons::{IconName, icon},
     state::{AppStore, CopilotTab},
 };
@@ -488,7 +492,7 @@ fn highlight(app: &UltraFastApp, item: LocalizedSample, cx: &AppCx<'_>) -> Div {
             .flex()
             .items_center()
             .gap_3()
-            .rounded_xl()
+            .rounded(px(corners(&p).panel))
             .bg(linear_gradient(
                 118.,
                 linear_color_stop(color.alpha(0.16), 0.),
@@ -508,7 +512,7 @@ fn highlight(app: &UltraFastApp, item: LocalizedSample, cx: &AppCx<'_>) -> Div {
                     .child(div().text_xs().text_color(color).truncate().child(title))
                     .child(
                         div()
-                            .text_size(px(18.))
+                            .text_size(px(16.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(p.foreground))
                             .child(
@@ -548,6 +552,7 @@ fn row(app: &UltraFastApp, item: LocalizedSample, cx: &AppCx<'_>) -> Div {
         .flex()
         .items_center()
         .flex_shrink_0()
+        .mx(px(-OUTSET))
         .child(
             div()
                 .id(format!("pilot-{}", item.id))
@@ -556,16 +561,16 @@ fn row(app: &UltraFastApp, item: LocalizedSample, cx: &AppCx<'_>) -> Div {
                 .flex()
                 .items_center()
                 .gap_3()
-                .rounded_lg()
-                .px_2()
-                .py_2()
+                .rounded(px(corners(&p).control))
+                .px(px(OUTSET))
+                .py(px(space::S))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(34.))
-                        .rounded_lg()
+                        .size(px(SLIM_COVER))
+                        .rounded(px(corners(&p).thumb))
                         .bg(hue.alpha(0.11))
                         .flex_shrink_0()
                         .child(icon(glyph(item)).small().text_color(hue)),
@@ -720,9 +725,8 @@ pub(super) fn render(app: &UltraFastApp, drawer: &Entity<Drawer>, cx: &AppCx<'_>
                     .flex()
                     .items_center()
                     .gap_2()
-                    .pt_2()
-                    .pb_1()
-                    .px_2()
+                    .pt(px(space::S))
+                    .pb(px(space::XS))
                     .text_xs()
                     .text_color(rgb(p.secondary_text))
                     .child(div().rounded_full().size(px(6.)).bg(rgb(color)))
@@ -750,10 +754,10 @@ pub(super) fn render(app: &UltraFastApp, drawer: &Entity<Drawer>, cx: &AppCx<'_>
     }
     let controls = div()
         .flex()
-        .px_3()
-        .py_2()
+        .px(px(space::L))
+        .py(px(space::XS))
         .items_center()
-        .gap_1()
+        .gap(px(space::XS))
         .flex_shrink_0()
         .when_some(finder.clone(), |el, input| {
             el.child(
@@ -783,7 +787,8 @@ pub(super) fn render(app: &UltraFastApp, drawer: &Entity<Drawer>, cx: &AppCx<'_>
                     .min_w_0()
                     .flex()
                     .flex_wrap()
-                    .gap(px(3.))
+                    .ml(px(-space::S))
+                    .gap(px(space::HAIR))
                     .items_center()
                     .children(
                         std::iter::once(None)
@@ -800,9 +805,11 @@ pub(super) fn render(app: &UltraFastApp, drawer: &Entity<Drawer>, cx: &AppCx<'_>
                                 let accent = rgb(p.accent);
                                 div()
                                     .id(("copilot-group", i))
-                                    .px(px(7.))
-                                    .py(px(5.))
-                                    .rounded_md()
+                                    .h(px(28.))
+                                    .px(px(space::S))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(corners(&p).control))
                                     .cursor_pointer()
                                     .text_size(px(12.))
                                     .text_color(if selected {
@@ -857,14 +864,34 @@ pub(super) fn render(app: &UltraFastApp, drawer: &Entity<Drawer>, cx: &AppCx<'_>
         .child(controls)
         .child(
             div()
-                .id("copilot-samples")
-                .track_scroll(&scroll)
+                .relative()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .px_3()
-                .pb_3()
-                .child(list),
+                .child(
+                    div()
+                        .id("copilot-samples")
+                        .track_scroll(&scroll)
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(px(space::L))
+                        .pb(px(space::XL))
+                        .child(list),
+                )
+                // What goes on below fades instead of being cut in two. Glass has no colour of
+                // its own to fade to.
+                .when(crate::glass::glass_mode(app).is_none(), |pane| {
+                    let surface = crate::views::settings::panel_surface(app, cx);
+                    pane.child(div().absolute().bottom_0().w_full().h(px(space::XL)).bg(
+                        linear_gradient(
+                            180.,
+                            linear_color_stop(surface.opacity(0.), 0.),
+                            linear_color_stop(surface, 1.),
+                        ),
+                    ))
+                }),
         )
 }
 

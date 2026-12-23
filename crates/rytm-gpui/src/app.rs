@@ -239,7 +239,8 @@ impl FailedArtworkTracker {
     }
 
     fn record(&mut self, key: u64, now: Instant) {
-        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= self.max_entries
             && let Some(oldest_key) = self
                 .entries
                 .iter()
@@ -381,7 +382,13 @@ impl ImageCache for BoundedImageCache {
             }
             self.budget.set_bytes(key, entry_bytes);
         } else if let Some(Err(_)) = &result {
-            handle_failed_artwork_key(&mut self.items, &mut self.budget, &mut self.failed, key, now);
+            handle_failed_artwork_key(
+                &mut self.items,
+                &mut self.budget,
+                &mut self.failed,
+                key,
+                now,
+            );
         }
         for evicted_key in self.budget.pop_evictions(key, self.paint_gen) {
             if let Some(item) = self.items.remove(&evicted_key)
@@ -577,6 +584,16 @@ impl KeyFocus {
     pub(crate) fn takes_shortcuts(self) -> bool {
         !self.text_input && (self.window || self.own_control)
     }
+}
+
+/// The width a drawer takes beside the page. The page keeps at least that of a narrow window.
+fn side_pane_width(overlay: Overlay, window_width: f32) -> Option<f32> {
+    let pane = match overlay {
+        Overlay::Copilot => 400.0,
+        Overlay::Queue => 352.0,
+        _ => return None,
+    };
+    (window_width >= 1280.0).then_some(pane)
 }
 
 /// Alt with an arrow walks the pages, as in a browser. On macOS, Option with an arrow moves by
@@ -853,10 +870,19 @@ impl UltraFastApp {
     pub(crate) fn content_width(&self, window: &Window) -> f32 {
         let width = f32::from(window.viewport_size().width);
         if self.show_sidebar() {
-            width - sidebar::width_for(width)
+            width - sidebar::width_for(width) - self.side_pane(window).unwrap_or(0.0)
         } else {
             width
         }
+    }
+
+    /// What the Copilot or the queue takes of the window while it stands beside the page.
+    /// Without enough room it lies over the page, as it does over a video.
+    pub(crate) fn side_pane(&self, window: &Window) -> Option<f32> {
+        if self.store.mini_mode || self.watching_video() || !self.show_sidebar() {
+            return None;
+        }
+        side_pane_width(self.overlay()?, f32::from(window.viewport_size().width))
     }
 
     pub(crate) fn is_effectively_visible(&self) -> bool {
@@ -878,8 +904,8 @@ impl UltraFastApp {
             && self.video_engine.is_loaded()
             && !self.video_engine.viewport_hidden()
             && self.video_engine.status().is_none();
-        let visualizer_active =
-            self.store.visualizer_mode != VisualizerMode::Off || self.store.music_view == MusicView::Eq;
+        let visualizer_active = self.store.visualizer_mode != VisualizerMode::Off
+            || self.store.music_view == MusicView::Eq;
         let loading_anim = !reduce_motion && self.store.loading_indicator_visible();
         let cover_flow_anim = self.store.cover_flow_animating
             && music_axis
@@ -2013,9 +2039,9 @@ impl UltraFastApp {
                 keep_keys.push(hash(&resource));
             }
         }
-        let dropped = self
-            .artwork_cache
-            .update(cx, |cache, cx| cache.drop_non_active(&keep_keys, Some(window), cx));
+        let dropped = self.artwork_cache.update(cx, |cache, cx| {
+            cache.drop_non_active(&keep_keys, Some(window), cx)
+        });
         if dropped > 0 {
             tracing::debug!(dropped, "hibernated non-active decoded artwork images");
         }
@@ -2742,7 +2768,8 @@ impl UltraFastApp {
         }
     }
 
-    /// The Copilot or the queue. It covers the page and leaves the title bar and the dock alone.
+    /// The Copilot or the queue. It stands beside the page or lies over it, see
+    /// [`Self::side_pane`], and leaves the title bar and the dock alone.
     fn drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         match self.overlay()? {
             Overlay::Copilot => Some(views::copilot::render(self, window, cx).into_any_element()),
@@ -2756,6 +2783,36 @@ impl UltraFastApp {
         let queue_title = views::stage::queue_heading(self, cx);
         let (border_c, popover_c) = self.panel_style(cx);
         let queue_body = views::stage::render_queue_drawer(self, window, cx);
+        let beside = self.side_pane(window);
+        let pane = div()
+            .id("queue-overlay")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(beside.unwrap_or(360.0)))
+            .max_w_full()
+            .h_full()
+            .min_h_0()
+            .p_4()
+            .border_l_1()
+            .border_color(border_c)
+            .bg(popover_c)
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .pb_3()
+                    .child(queue_title)
+                    .child(close_btn),
+            )
+            .child(queue_body);
+        if beside.is_some() {
+            return pane.into_any_element();
+        }
         div()
             .id("queue-backdrop")
             .occlude()
@@ -2770,36 +2827,7 @@ impl UltraFastApp {
                     app.dispatch(ControlAction::CloseOverlay, window, cx);
                 }),
             )
-            .child(
-                div()
-                    .id("queue-overlay")
-                    .flex()
-                    .flex_col()
-                    .w(px(360.0))
-                    .max_w_full()
-                    .h_full()
-                    .min_h_0()
-                    .p_4()
-                    .border_l_1()
-                    .border_color(border_c)
-                    .bg(popover_c)
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .items_center()
-                            .pb_3()
-                            .mb_3()
-                            .border_b_1()
-                            .border_color(border_c)
-                            .child(queue_title)
-                            .child(close_btn),
-                    )
-                    .child(queue_body),
-            )
+            .child(pane)
             .into_any_element()
     }
 }
@@ -3085,7 +3113,10 @@ fn should_visual_ticker_notify(state: VisualTickerState) -> bool {
 }
 
 fn initial_normal_size(config: &rytm_core::AppConfig) -> Size<Pixels> {
-    match (config.window_placement.width, config.window_placement.height) {
+    match (
+        config.window_placement.width,
+        config.window_placement.height,
+    ) {
         (Some(w), Some(h)) if w.is_finite() && h.is_finite() && w >= 360.0 && h >= 112.0 => {
             size(px(w), px(h))
         }
@@ -3127,7 +3158,9 @@ fn clamp_resized_window_origin(
     if let Some(raw) = hwnd(window) {
         use windows::Win32::{
             Foundation::{HWND, RECT},
-            UI::WindowsAndMessaging::{GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos},
+            UI::WindowsAndMessaging::{
+                GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+            },
         };
         let handle = HWND(raw as *mut _);
         let scale = window.scale_factor();
@@ -3308,7 +3341,23 @@ fn resolve_click_control(
 
 #[cfg(test)]
 mod tests {
-    use super::{LruBudget, decode_wallpaper_render_image};
+    use super::{LruBudget, Overlay, decode_wallpaper_render_image, side_pane_width, sidebar};
+
+    #[test]
+    fn a_pane_beside_the_page_leaves_the_page_room_to_stand_on_its_own() {
+        for overlay in [Overlay::Copilot, Overlay::Queue] {
+            assert_eq!(side_pane_width(overlay, 1279.0), None);
+            for width in 1280..=2560 {
+                let width = width as f32;
+                let pane = side_pane_width(overlay, width).expect("room for the pane");
+                assert!(
+                    width - sidebar::width_for(width) - pane >= 640.0,
+                    "{width}px"
+                );
+            }
+        }
+        assert_eq!(side_pane_width(Overlay::Settings, 2560.0), None);
+    }
 
     #[test]
     fn command_keys_respect_the_os_input_modifiers_and_do_not_toggle_on_repeat() {
