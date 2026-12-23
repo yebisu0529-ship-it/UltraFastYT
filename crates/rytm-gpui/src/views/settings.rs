@@ -16,11 +16,12 @@ use rytm_core::{AppConfig, SHEETSAGE_LICENSE_LABEL, SheetSageStatus, WaveformFxM
 use crate::{
     app::{ControlAction, UltraFastApp},
     components::{
-        page::space,
+        page::{Bars, space},
         parts::corners,
         titlebar::{GlassPicker, glass_section},
     },
     i18n::{Locale, Text, tr_pair},
+    icons::{IconName, icon},
     state::{MusicView, SettingsTab},
     theme::THEME_REGISTRY,
 };
@@ -28,8 +29,10 @@ use crate::{
 const APPEARANCE_TITLE: (&str, &str) = ("Appearance", "外観");
 const THEMES_CAPTION: (&str, &str) = ("Themes", "テーマ");
 const SETTINGS_GLASS_ID: &str = "settings-glass";
-const TITLEBAR_HEIGHT: f32 = 48.0;
-const NAV_WIDTH: f32 = 200.0;
+const NAV_WIDTH: f32 = 232.0;
+const NAV_ROW: f32 = 36.0;
+const HEADING_LINE: f32 = 24.0;
+const BORDER: f32 = 1.0;
 const THEME_MIN_WIDTH: f32 = 132.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,22 +40,33 @@ struct SettingsLayout {
     width: f32,
     height: f32,
     stacked: bool,
+    /// Between the border of the dialog and its name, the glyphs of its parts and the settings.
+    edge: f32,
     content_width: f32,
 }
 
 impl SettingsLayout {
-    fn new(viewport_width: f32, viewport_height: f32) -> Self {
+    fn new(viewport_width: f32, room: f32) -> Self {
         let width = (viewport_width - 2.0 * space::XXL).min(1040.0).max(0.0);
-        let height = (viewport_height - 96.0).min(760.0).max(0.0);
         let stacked = viewport_width < 640.0;
-        let content_width =
-            (width - if stacked { 0.0 } else { NAV_WIDTH } - 2.0 * space::L).max(0.0);
+        let (nav, edge) = if stacked {
+            (0.0, space::L)
+        } else {
+            (NAV_WIDTH, space::XL)
+        };
         Self {
             width,
-            height,
+            height: room.min(760.0),
             stacked,
-            content_width,
+            edge,
+            content_width: (width - 2.0 * BORDER - nav - 2.0 * edge).max(0.0),
         }
+    }
+
+    fn in_window(app: &UltraFastApp, window: &Window) -> Self {
+        let viewport = window.viewport_size();
+        let room = Bars::around(&app.store, viewport).room(viewport.height.into());
+        Self::new(viewport.width.into(), room)
     }
 
     fn theme_grid(&self) -> (usize, f32) {
@@ -199,7 +213,7 @@ pub(super) fn close_button(id: &'static str, app: &UltraFastApp, cx: &AppCx<'_>)
     Button::new(id)
         .ghost()
         .small()
-        .icon(crate::icons::icon(crate::icons::IconName::X))
+        .icon(icon(IconName::X))
         .tooltip(app.store.t("Close", "閉じる"))
         .on_click(
             cx.listener(|app, _, window, cx| app.dispatch(ControlAction::CloseOverlay, window, cx)),
@@ -214,7 +228,7 @@ pub(super) fn group(title: &'static str, body: impl IntoElement, cx: &AppCx<'_>)
         .child(
             div()
                 .text_base()
-                .line_height(px(space::XL))
+                .line_height(px(HEADING_LINE))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(cx.theme().foreground)
                 .child(title),
@@ -462,9 +476,7 @@ fn wallpaper_picker(cx: &mut AppCx<'_>) {
 }
 
 fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> Div {
-    let viewport = window.viewport_size();
-    let layout = SettingsLayout::new(viewport.width.into(), viewport.height.into());
-    let (_, theme_width) = layout.theme_grid();
+    let (_, theme_width) = SettingsLayout::in_window(app, window).theme_grid();
     let wallpaper = if let Some(wallpaper) = &app.store.wallpaper_url_input {
         wallpaper.clone()
     } else {
@@ -1550,8 +1562,7 @@ pub fn render(
 ) -> impl IntoElement + use<> {
     let ui = window.use_keyed_state("settings-studio-ui", cx, |_, _| SettingsUi::default());
     let tab = app.store.settings_tab;
-    let viewport = window.viewport_size();
-    let layout = SettingsLayout::new(viewport.width.into(), viewport.height.into());
+    let layout = SettingsLayout::in_window(app, window);
     let stacked = layout.stacked;
     if tab == SettingsTab::Audio
         && (ui.read(cx).last_tab != Some(tab)
@@ -1597,45 +1608,66 @@ pub fn render(
         SettingsTab::Updates => updates(app, &ui, cx),
     };
     let nav = [
-        (SettingsTab::General, "General", "一般"),
+        (
+            SettingsTab::General,
+            IconName::SlidersHorizontal,
+            "General",
+            "一般",
+        ),
         (
             SettingsTab::Account,
+            IconName::CircleUser,
             "Account & hidden songs",
             "アカウントと非表示の曲",
         ),
-        (SettingsTab::Audio, "Audio & output", "音声と出力"),
+        (
+            SettingsTab::Audio,
+            IconName::AudioLines,
+            "Audio & output",
+            "音声と出力",
+        ),
         (
             SettingsTab::Video,
+            IconName::Monitor,
             "Video & SponsorBlock",
             "動画と SponsorBlock",
         ),
-        (SettingsTab::Storage, "Storage & cache", "ストレージ"),
+        (
+            SettingsTab::Storage,
+            IconName::HardDrive,
+            "Storage & cache",
+            "ストレージ",
+        ),
         (
             SettingsTab::Security,
+            IconName::ShieldCheck,
             "Security & paths",
             "セキュリティとパス",
         ),
-        (SettingsTab::Updates, "Updates & help", "更新とサポート"),
+        (
+            SettingsTab::Updates,
+            IconName::LifeBuoy,
+            "Updates & help",
+            "更新とサポート",
+        ),
     ];
     let palette = app.active_palette();
     let accent = rgb(palette.accent);
     let foreground = rgb(palette.foreground);
     let secondary = rgb(palette.secondary_text);
-    let top_inset = if app.store.fullscreen || app.store.focus_mode {
-        0.0
-    } else {
-        TITLEBAR_HEIGHT
-    };
+    let muted = rgb(palette.muted_text);
+    let bars = Bars::around(&app.store, window.viewport_size());
     div()
         .absolute()
-        .top(px(top_inset))
+        .top(px(bars.top))
         .left_0()
         .right_0()
         .bottom_0()
         .flex()
         .items_center()
         .justify_center()
-        .p_4()
+        .p(px(space::L))
+        .pb(px(bars.bottom + space::L))
         .child(scrim("settings-scrim", cx))
         .child(
             div()
@@ -1660,7 +1692,8 @@ pub fn render(
                         .border_b_1()
                         .border_color(border)
                         .py_3()
-                        .px_5()
+                        .pl(px(layout.edge))
+                        .pr(px(space::L))
                         .child(
                             div()
                                 .text_size(px(24.0))
@@ -1681,32 +1714,37 @@ pub fn render(
                                 .id("settings-nav")
                                 .flex_shrink_0()
                                 .flex()
-                                .gap_1()
+                                // The glyphs, and the names where there are none, stand under
+                                // the name of the dialog.
+                                .px(px(layout.edge - space::M))
                                 .map(|nav| {
                                     if stacked {
                                         nav.w_full()
                                             .flex_wrap()
+                                            .gap(px(space::XS))
                                             .max_h(gpui::relative(0.38))
-                                            .p_2()
+                                            .py(px(space::S))
                                             .border_b_1()
                                     } else {
-                                        nav.w(px(NAV_WIDTH)).flex_col().p_3().border_r_1()
+                                        // The first entry is on the line of the first heading.
+                                        nav.w(px(NAV_WIDTH))
+                                            .flex_col()
+                                            .py(px(layout.edge + (HEADING_LINE - NAV_ROW) / 2.0))
+                                            .border_r_1()
                                     }
                                 })
                                 .border_color(border)
                                 .overflow_y_scroll()
                                 .children(nav.into_iter().enumerate().map(
-                                    |(index, (section, en, ja))| {
+                                    |(index, (section, glyph, en, ja))| {
                                         let selected = section == tab;
-                                        Button::new(("settings-tab", index))
+                                        let label = app.store.t(en, ja);
+                                        let button = Button::new(("settings-tab", index))
                                             .ghost()
                                             .small()
-                                            .relative()
-                                            .h(px(36.0))
+                                            .h(px(NAV_ROW))
                                             .px(px(space::M))
                                             .rounded(px(corners(&palette).control))
-                                            .justify_start()
-                                            .when(!stacked, |button| button.w_full())
                                             .selected(selected)
                                             .text_color(if selected {
                                                 foreground
@@ -1718,26 +1756,52 @@ pub fn render(
                                                     .bg(accent.alpha(0.14))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                             })
-                                            .label(app.store.t(en, ja))
-                                            .when(selected, |button| {
-                                                button.child(
-                                                    div()
-                                                        .absolute()
-                                                        .left_0()
-                                                        .top(px(7.0))
-                                                        .bottom(px(7.0))
-                                                        .w(px(3.0))
-                                                        .rounded_full()
-                                                        .bg(accent),
-                                                )
-                                            })
                                             .on_click(cx.listener(move |app, _, window, cx| {
                                                 app.dispatch(
                                                     ControlAction::SettingsTab(section),
                                                     window,
                                                     cx,
                                                 )
-                                            }))
+                                            }));
+                                        if stacked {
+                                            return div().flex_none().child(button.label(label));
+                                        }
+                                        // A button centres its label, so the glyph and the name
+                                        // go in as one child that fills it.
+                                        let inside = div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(space::M))
+                                            .child(
+                                                icon(glyph).size(px(16.0)).flex_none().text_color(
+                                                    if selected { accent } else { muted },
+                                                ),
+                                            )
+                                            .child(
+                                                div().flex_1().min_w_0().truncate().child(label),
+                                            );
+                                        div()
+                                            .relative()
+                                            .flex_none()
+                                            .child(
+                                                button
+                                                    .w_full()
+                                                    .accessibility_label(label)
+                                                    .child(inside),
+                                            )
+                                            .when(selected, |row| {
+                                                row.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left_0()
+                                                        .top(px(10.0))
+                                                        .bottom(px(10.0))
+                                                        .w(px(3.0))
+                                                        .rounded_full()
+                                                        .bg(accent),
+                                                )
+                                            })
                                     },
                                 )),
                         )
@@ -1748,7 +1812,7 @@ pub fn render(
                                 .min_w_0()
                                 .min_h_0()
                                 .overflow_y_scroll()
-                                .p(px(space::L))
+                                .p(px(layout.edge))
                                 .child(content),
                         ),
                 ),
@@ -1762,20 +1826,16 @@ mod tests {
     #[test]
     fn the_dialog_and_theme_grid_fit_every_window() {
         for width in 480..=2_600 {
-            for height in [600, 760, 820, 1000, 1400] {
-                let layout = SettingsLayout::new(width as f32, height as f32);
-                assert_eq!(layout.width, (width as f32 - 64.0).min(1040.0));
-                assert_eq!(layout.height, (height as f32 - 96.0).min(760.0));
-                let (columns, card) = layout.theme_grid();
-                let used = columns as f32 * (card + space::S) - space::S;
-                assert!(columns >= 1 && card > 0.0, "{width}px");
-                assert!(used <= layout.content_width + 0.01, "{width}px");
-                assert!(layout.content_width - used < columns as f32, "{width}px");
-            }
+            let layout = SettingsLayout::new(width as f32, 668.0);
+            assert_eq!(layout.width, (width as f32 - 64.0).min(1040.0));
+            assert_eq!(layout.height, 668.0);
+            let (columns, card) = layout.theme_grid();
+            let used = columns as f32 * (card + space::S) - space::S;
+            assert!(columns >= 1 && card > 0.0, "{width}px");
+            assert!(used <= layout.content_width + 0.01, "{width}px");
+            assert!(layout.content_width - used < columns as f32, "{width}px");
         }
-        assert_eq!(SettingsLayout::new(1280.0, 820.0).width, 1040.0);
-        assert_eq!(SettingsLayout::new(1280.0, 820.0).height, 724.0);
-        assert_eq!(SettingsLayout::new(1920.0, 1040.0).height, 760.0);
+        assert_eq!(SettingsLayout::new(1920.0, 888.0).height, 760.0);
     }
 
     #[test]

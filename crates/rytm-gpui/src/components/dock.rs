@@ -155,6 +155,19 @@ fn thumb_center_x(ratio: f32, canvas_w: f32, thumb_d: f32) -> Option<f32> {
     Some((clamped_ratio * canvas_w).clamp(half, canvas_w - half))
 }
 
+/// One row of controls, and two where the window is too narrow for one.
+const HEIGHT: f32 = 72.0;
+const STACKED_HEIGHT: f32 = 120.0;
+
+/// How high the dock stands in a window of this width.
+pub(crate) fn height(window_width: f32) -> f32 {
+    if DockLayout::for_width(window_width) == DockLayout::Stacked {
+        STACKED_HEIGHT
+    } else {
+        HEIGHT
+    }
+}
+
 const MAX_SCRUB_BARS: usize = 140;
 const CLIMAX_MAGNET_PX: f32 = 6.0;
 const DROP_APPROACH_WINDOW_MS: u64 = 15_000;
@@ -2206,7 +2219,8 @@ pub fn render(
         .border_color(root_edge)
         .flex();
     if stacked {
-        root.flex_col()
+        root.h(px(STACKED_HEIGHT))
+            .flex_col()
             .px(px(STACKED_EDGE))
             .py_1()
             .gap_1()
@@ -2222,7 +2236,7 @@ pub fn render(
     } else {
         // The tools' auto margin takes whatever a capped scrubber leaves, which keeps the
         // transport where `DockRow` put it.
-        root.h(px(72.0))
+        root.h(px(HEIGHT))
             .px(px(EDGE))
             .items_center()
             .gap(px(ZONE_GAP))

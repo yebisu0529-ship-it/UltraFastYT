@@ -1794,9 +1794,7 @@ fn video_card(
                 .flex()
                 .flex_col()
                 .gap(px(space::HAIR))
-                // The same room for a name of one line, so that the lines under the names of
-                // one row stand at one height.
-                .child(video_name(&video.title, face.live, palette).h(px(40.0)))
+                .child(video_name(&video.title, face.live, palette))
                 .child(quiet_line(face.line, palette)),
         )
 }

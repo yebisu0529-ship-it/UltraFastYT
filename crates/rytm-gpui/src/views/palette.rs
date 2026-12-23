@@ -20,7 +20,10 @@ use tokio::task::JoinSet;
 
 use crate::{
     app::{ControlAction, UltraFastApp},
-    components::{page::space, parts::SLIM_ROW},
+    components::{
+        page::{Bars, space},
+        parts::SLIM_ROW,
+    },
     glass::{Surface, cast, glass_bevel, glass_mode, glass_plate},
     i18n::Text,
     icons::{IconName, icon},
@@ -37,9 +40,6 @@ use links::{LinkQuery, Unsupported};
 pub(crate) use rows::PlaylistSearchKeys;
 use rows::{Action, Listing, ResultRow, Section, filter_for, find_track, video_results};
 
-const PANEL_TOP: f32 = crate::components::titlebar::TITLEBAR_HEIGHT + space::L;
-/// The panel ends above the dock instead of cutting through its buttons.
-const PANEL_BOTTOM: f32 = 72.0 + space::L;
 const SEARCH_HEADER: f32 = 64.0;
 const RESULTS_PADDING: f32 = 16.0;
 const SECTION_HEIGHT: f32 = 32.0;
@@ -1122,7 +1122,7 @@ fn search_view(
         &chips,
         awaited,
         status,
-        window.viewport_size().height.into(),
+        Bars::around(&app.store, window.viewport_size()).room(window.viewport_size().height.into()),
     );
     let has_more = desired > height + 0.01;
     let view = div()
@@ -1286,7 +1286,7 @@ fn panel_height(
     chips: &[filter::Chip],
     awaited: bool,
     status: bool,
-    viewport_h: f32,
+    available: f32,
 ) -> f32 {
     let fixed = SEARCH_HEADER
         + if chips.is_empty() {
@@ -1294,8 +1294,7 @@ fn panel_height(
         } else {
             filter::FILTER_HEIGHT
         };
-    let available = (viewport_h - PANEL_TOP - PANEL_BOTTOM).max(fixed + RESULTS_PADDING);
-    let room = available - fixed;
+    let room = available.max(fixed + RESULTS_PADDING) - fixed;
     fixed + results_height(rows, awaited, status, room)
 }
 
@@ -1337,15 +1336,16 @@ pub fn render(
         680.
     };
     let search = search_view(app, &input, false, window, cx);
+    let bars = Bars::around(&app.store, viewport);
     div()
         .absolute()
         .inset_0()
         .flex()
         .justify_center()
         .items_start()
-        .pt(px(PANEL_TOP))
-        .pb(px(PANEL_BOTTOM))
-        .px(px(space::L))
+        .p(px(space::L))
+        .pt(px(bars.top + space::L))
+        .pb(px(bars.bottom + space::L))
         .child(super::settings::scrim("command-scrim", cx))
         .child(
             div()
@@ -1430,28 +1430,27 @@ mod tests {
             count: Some(0),
             active: true,
         }];
-        assert_eq!(panel_height(&[], &chips, false, true, 820.), 176.);
+        assert_eq!(panel_height(&[], &chips, false, true, 668.), 176.);
         let rows = (0..6).map(song_row).collect::<Vec<_>>();
-        assert_eq!(panel_height(&rows[..2], &[], false, false, 1000.), 208.);
-        assert_eq!(panel_height(&rows, &[], false, false, 1000.), 400.);
-        // 400 less the title bar, the dock and the air around the panel holds two rows.
-        assert_eq!(panel_height(&rows, &[], false, false, 400.), 208.);
+        assert_eq!(panel_height(&rows[..2], &[], false, false, 848.), 208.);
+        assert_eq!(panel_height(&rows, &[], false, false, 848.), 400.);
+        assert_eq!(panel_height(&rows, &[], false, false, 248.), 208.);
         let mut top = song_row(0);
         top.section = Section::Top;
-        assert_eq!(panel_height(&[top], &[], false, false, 1000.), 200.);
+        assert_eq!(panel_height(&[top], &[], false, false, 848.), 200.);
 
         let (_rt, mut store) = test_store();
         store.config.youtube_axis_enabled = false;
         store.palette_query = "https://youtu.be/AbCd0123-_Z?t=23".into();
         let one = Listing::of(&store);
         assert_eq!(
-            panel_height(&one.rows, &one.chips, false, false, 820.),
+            panel_height(&one.rows, &one.chips, false, false, 668.),
             160.
         );
         store.config.youtube_axis_enabled = true;
         let two = Listing::of(&store);
         assert_eq!(
-            panel_height(&two.rows, &two.chips, false, false, 820.),
+            panel_height(&two.rows, &two.chips, false, false, 668.),
             208.
         );
     }

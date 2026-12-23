@@ -19,7 +19,10 @@ use rytm_core::{
 use super::settings::{audio::device_detail, close_button, group, panel_surface, property, scrim};
 use crate::{
     app::UltraFastApp,
-    components::loading,
+    components::{
+        loading,
+        page::{Bars, space},
+    },
     i18n::Locale,
     icons::{IconName, icon},
     theme::RytmThemePalette,
@@ -29,8 +32,6 @@ type AppCx<'a> = Context<'a, UltraFastApp>;
 type Pair = (&'static str, &'static str);
 
 const PANEL_WIDTH: f32 = 740.0;
-const TITLEBAR_INSET: f32 = crate::components::titlebar::TITLEBAR_HEIGHT;
-const SCREEN_MARGIN: f32 = 32.0;
 const HEADER_AND_FOOTER: f32 = 120.0;
 const MIN_BODY_HEIGHT: f32 = 160.0;
 const SPEC_LABEL_WIDTH: f32 = 104.0;
@@ -427,12 +428,9 @@ pub fn render(
     let loading = store.hardware_diagnosis_loading;
     let border = cx.theme().border;
     let surface = panel_surface(app, cx);
-    let top_inset = if store.fullscreen || store.focus_mode {
-        0.0
-    } else {
-        TITLEBAR_INSET
-    };
-    let available = (f32::from(window.viewport_size().height) - top_inset - SCREEN_MARGIN)
+    let bars = Bars::around(store, window.viewport_size());
+    let available = bars
+        .room(window.viewport_size().height.into())
         .max(MIN_BODY_HEIGHT + HEADER_AND_FOOTER);
 
     let mut body = div().flex().flex_col().gap_4().child(assurance(app));
@@ -529,14 +527,15 @@ pub fn render(
 
     div()
         .absolute()
-        .top(px(top_inset))
+        .top(px(bars.top))
         .left_0()
         .right_0()
         .bottom_0()
         .flex()
         .items_center()
         .justify_center()
-        .p_4()
+        .p(px(space::L))
+        .pb(px(bars.bottom + space::L))
         .child(scrim("hardware-setup-scrim", cx))
         .child(
             div()

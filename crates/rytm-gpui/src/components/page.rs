@@ -6,15 +6,16 @@
 //! nothing jumps when the listener goes from one to the next.
 
 use gpui::{
-    AnyElement, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, SharedString, Stateful, Styled, div, px, rgb,
+    AnyElement, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels,
+    RenderOnce, SharedString, Size, Stateful, Styled, div, px, rgb,
 };
 use rytm_core::GlassMode;
 
-use super::SHORTCUT_CONTEXT;
+use super::{SHORTCUT_CONTEXT, dock, titlebar::TITLEBAR_HEIGHT};
 use crate::{
     glass::{self, Surface},
     icons::{IconName, icon},
+    state::AppStore,
     theme::RytmThemePalette,
 };
 
@@ -29,6 +30,50 @@ pub(crate) mod space {
     pub const XL: f32 = 24.0;
     pub const XXL: f32 = 32.0;
     pub const XXXL: f32 = 40.0;
+}
+
+/// What the title bar and the dock take from the window. A dialog stands between the two and cuts
+/// through neither.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Bars {
+    pub top: f32,
+    pub bottom: f32,
+}
+
+impl Bars {
+    /// A window that leaves less than this between its bars gives the dialog the dock's place too.
+    const LOWEST_ROOM: f32 = 320.0;
+
+    pub(crate) fn around(store: &AppStore, window: Size<Pixels>) -> Self {
+        if store.fullscreen || store.focus_mode {
+            Self {
+                top: 0.0,
+                bottom: 0.0,
+            }
+        } else {
+            Self::in_window(window.width.into(), window.height.into())
+        }
+    }
+
+    fn in_window(width: f32, height: f32) -> Self {
+        let bars = Self {
+            top: TITLEBAR_HEIGHT,
+            bottom: dock::height(width),
+        };
+        if bars.room(height) < Self::LOWEST_ROOM {
+            Self {
+                bottom: 0.0,
+                ..bars
+            }
+        } else {
+            bars
+        }
+    }
+
+    /// How high a dialog can be with some air above and below it.
+    pub(crate) fn room(&self, window_height: f32) -> f32 {
+        (window_height - self.top - self.bottom - 2.0 * space::L).max(0.0)
+    }
 }
 
 /// How a page divides the width it is given. The sidebar is not part of that width.
@@ -261,6 +306,25 @@ pub(crate) fn page_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dialog_stays_off_the_dock_as_long_as_it_fits_above_it() {
+        for width in [480.0, 639.0, 640.0, 1280.0, 2560.0] {
+            for height in 400..=1_600 {
+                let height = height as f32;
+                let bars = Bars::in_window(width, height);
+                let room = bars.room(height);
+                let above_the_dock =
+                    height - TITLEBAR_HEIGHT - dock::height(width) - 2.0 * space::L;
+                if above_the_dock >= Bars::LOWEST_ROOM {
+                    assert_eq!(room, above_the_dock, "{width}x{height}");
+                } else {
+                    assert_eq!(bars.bottom, 0.0, "{width}x{height}");
+                }
+                assert!(bars.top + room + bars.bottom < height, "{width}x{height}");
+            }
+        }
+    }
 
     #[test]
     fn a_few_cards_share_the_row_without_growing_into_posters() {
