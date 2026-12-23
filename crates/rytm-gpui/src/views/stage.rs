@@ -1023,6 +1023,8 @@ fn word_progress(word: &LyricWord, line_end_ms: Option<u64>, clock_ms: u64) -> f
 pub(super) const LYRIC_READABLE_ALPHA: f32 = 0.84;
 pub(super) const LYRIC_UNSUNG_ALPHA: f32 = 0.94;
 const LYRIC_PANEL_ALPHA: f32 = 0.975;
+/// Corners of what the lyrics stand on when the panel itself is glass.
+const LYRIC_PAPER_CORNER: f32 = 8.0;
 const SUNG_ACCENT: f32 = 0.88;
 
 pub(super) fn blend_lyric_glow(
@@ -2925,7 +2927,7 @@ fn lyrics_panel(
                 .flex_1()
                 .min_h_0()
                 .when(glass.is_some() && !is_kinetic, |body| {
-                    body.rounded(px(8.0))
+                    body.rounded(px(LYRIC_PAPER_CORNER))
                         .bg(rgb(p.panel).alpha(LYRIC_PANEL_ALPHA))
                 })
                 .child(body)
@@ -4067,6 +4069,7 @@ fn render_lyrics(
 fn faded_lines(list: Stateful<Div>, p: &RytmThemePalette) -> AnyElement {
     let panel = Hsla::from(rgb(p.panel));
     let clear = panel.opacity(0.0);
+    let corner = px(LYRIC_PAPER_CORNER);
     div()
         .relative()
         .flex()
@@ -4080,6 +4083,7 @@ fn faded_lines(list: Stateful<Div>, p: &RytmThemePalette) -> AnyElement {
                 .top_0()
                 .w_full()
                 .h(px(space::XL))
+                .rounded_t(corner)
                 .bg(gradient(180.0, panel, clear)),
         )
         .child(
@@ -4088,6 +4092,7 @@ fn faded_lines(list: Stateful<Div>, p: &RytmThemePalette) -> AnyElement {
                 .bottom_0()
                 .w_full()
                 .h(px(space::XXXL))
+                .rounded_b(corner)
                 .bg(gradient(180.0, clear, panel)),
         )
         .into_any_element()

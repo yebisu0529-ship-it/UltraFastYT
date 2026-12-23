@@ -1138,7 +1138,12 @@ pub fn render(
     let dark = palette.dark;
     let card_hover_bg = rgb(mix_accent(palette.elevated, palette.hover, 0.5));
     let luminous = art_color(&app.store.playback.palette.accent_luminous, palette.accent);
-    let ambient_primary = art_color(&app.store.playback.palette.ambient_primary, palette.accent);
+    let mut ambient_primary =
+        art_color(&app.store.playback.palette.ambient_primary, palette.accent);
+    if !palette.dark {
+        // The colour of a dark cover would only grey a light page.
+        ambient_primary.l = ambient_primary.l.max(0.6);
+    }
 
     let locale = app.store.locale;
     let hidden_label = app.store.t("Hidden songs", "非表示にした曲");
