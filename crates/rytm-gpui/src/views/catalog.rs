@@ -29,17 +29,14 @@ use crate::{
     glass::{self, Surface, jacket_shadow},
     http_client::{portrait_url, sized_cover_url, track_cover_url},
     i18n::Locale,
-    icons::{IconName, icon},
+    icons::{IconName, heart, icon},
     navigation::{self, Failure, card_id},
     state::{AppStore, PlaybackCommand},
     theme::RytmThemePalette,
 };
 
-/// Library rows still share this width until that page moves to the shared frame.
-pub(super) const SONGS_WIDTH: f32 = 1120.0;
 /// About as wide as a card on Home.
 const CARD_WIDTH: f32 = 176.0;
-const ALBUM_COLUMN: f32 = 224.0;
 const ACTION_HEIGHT: f32 = parts::CONTROL;
 
 /// The theme and the room a page is drawn with.
@@ -90,17 +87,20 @@ impl Look {
         self.frame.cards(CARD_WIDTH)
     }
 
-    /// Popular songs use the extra width for another list, once there are enough songs for both.
-    pub(super) fn popular_columns(&self, songs: usize) -> usize {
-        if self.width >= 1200.0 && songs > 5 {
-            2
-        } else {
-            1
-        }
+    /// How many lists of songs stand next to each other. In one across a wide page the name of a
+    /// song would lose sight of its length.
+    fn song_columns(&self) -> usize {
+        if self.width >= 1200.0 { 2 } else { 1 }
     }
 
     pub(super) fn album_column(&self) -> bool {
         self.width >= 1000.0
+    }
+
+    fn album_width(&self) -> f32 {
+        let gaps = (self.song_columns() - 1) as f32 * self.frame.section;
+        let list = (self.frame.column - gaps) / self.song_columns() as f32;
+        (list * 0.28).clamp(144.0, 224.0).round()
     }
 
     fn title_size(&self) -> f32 {
@@ -387,8 +387,30 @@ pub(super) struct SongRow<'a> {
 }
 
 /// Songs under each other, filling the column of the page.
-pub(super) fn songs(rows: impl IntoIterator<Item = AnyElement>) -> Div {
-    parts::rows().children(rows)
+/// Songs under each other. In two lists the order runs down the first and goes on in the second;
+/// a handful stays together in the first.
+pub(super) fn songs(look: &Look, songs: Vec<AnyElement>) -> Div {
+    let columns = look.song_columns();
+    let each = songs_per_column(songs.len(), columns);
+    let mut songs = songs.into_iter();
+    div()
+        .flex()
+        .items_start()
+        .gap(px(look.frame.section))
+        .children((0..columns).map(|_| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(parts::rows().children(songs.by_ref().take(each)))
+        }))
+}
+
+fn songs_per_column(songs: usize, columns: usize) -> usize {
+    if songs < 4 {
+        songs
+    } else {
+        songs.div_ceil(columns)
+    }
 }
 
 /// A press on the loaded song continues or pauses it. Any other song runs `play`.
@@ -424,11 +446,7 @@ pub(super) fn song(
     let base = parts::row(("song", index), height, loaded, palette)
         .group("song")
         .border_1()
-        .border_color(if loaded {
-            accent.alpha(0.45)
-        } else {
-            gpui::rgba(0x00000000)
-        })
+        .border_color(gpui::transparent_black())
         .role(gpui::accesskit::Role::Button)
         .aria_label(format!("{} · {}", track.title, track.artist));
     let base = if playable {
@@ -470,51 +488,63 @@ pub(super) fn song(
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .flex_col()
+                .items_center()
+                .gap(px(space::M))
                 .child(
                     div()
-                        .truncate()
-                        .text_size(px(14.0))
-                        .line_height(px(20.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if loaded {
-                            accent
-                        } else {
-                            rgb(palette.foreground)
-                        })
-                        .child(track.title.clone()),
-                )
-                .children(line.map(|line| {
-                    div()
-                        .flex()
+                        .flex_1()
                         .min_w_0()
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .text_color(muted)
-                        .child(line)
-                })),
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(14.0))
+                                .line_height(px(20.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if loaded {
+                                    accent
+                                } else {
+                                    rgb(palette.foreground)
+                                })
+                                .child(track.title.clone()),
+                        )
+                        .children(line.map(|line| {
+                            div()
+                                .flex()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .line_height(px(16.0))
+                                .text_color(muted)
+                                .child(line)
+                        })),
+                )
+                .when(playing && look.width >= 460.0, |names| {
+                    let pill = resolve_active_track_pill(
+                        &track.id,
+                        track.duration_ms,
+                        app,
+                        cx.reduce_motion(),
+                    );
+                    names.child(render_active_waveform_pill(
+                        ("song-meter", index),
+                        "song-sparkline",
+                        "song-micro-bars",
+                        pill,
+                        palette,
+                    ))
+                }),
         )
         .when_some(album, |row, album| {
             row.child(
                 div()
-                    .w(px(ALBUM_COLUMN))
+                    .w(px(look.album_width()))
                     .flex_none()
                     .truncate()
                     .text_xs()
                     .text_color(muted)
                     .child(album),
             )
-        })
-        .when(playing && look.width >= 460.0, |row| {
-            let pill =
-                resolve_active_track_pill(&track.id, track.duration_ms, app, cx.reduce_motion());
-            row.child(render_active_waveform_pill(
-                ("song-meter", index),
-                "song-sparkline",
-                "song-micro-bars",
-                pill,
-                palette,
-            ))
         })
         .child(
             div()
@@ -590,7 +620,7 @@ fn like_button(
     Button::new(("song-like", index))
         .ghost()
         .xsmall()
-        .icon(icon(IconName::Heart).text_color(color))
+        .icon(heart(liked).text_color(color))
         .accessibility_label(label)
         .tooltip(label)
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -901,14 +931,15 @@ pub(super) fn awaited_line(
 /// Songs that have not arrived yet, at the size they will have.
 pub(super) fn awaited_songs(app: &UltraFastApp, look: &Look, count: usize, height: f32) -> Div {
     let phase = app.store.anim_phase;
-    songs((0..count).map(|_| {
+    let line = || {
         div()
             .h(px(height))
             .flex()
             .items_center()
             .child(bar(phase, look, None, height - 10.0, 6.0))
             .into_any_element()
-    }))
+    };
+    songs(look, (0..count).map(|_| line()).collect())
 }
 
 /// A shelf that has not arrived yet, one row of cards high.
@@ -991,14 +1022,28 @@ mod tests {
     }
 
     #[test]
-    fn popular_songs_and_album_names_get_more_columns_only_when_the_page_has_room() {
+    fn the_name_of_a_song_never_loses_sight_of_its_length() {
         for width in 280..=3_000 {
             let look = page_of(width as f32);
-            for songs in 0..=12 {
-                let expected = usize::from(width >= 1200 && songs > 5) + 1;
-                assert_eq!(look.popular_columns(songs), expected, "{width}px");
-            }
-            assert_eq!(look.album_column(), width >= 1000, "{width}px");
+            let columns = look.song_columns() as f32;
+            let list = (look.frame.column - (columns - 1.0) * look.frame.section) / columns;
+            let album = if look.album_column() {
+                look.album_width() + space::M
+            } else {
+                0.0
+            };
+            let picture = ROW_COVER + space::M;
+            let names = list - picture - album - LENGTH - space::M;
+            assert!(names <= 1_000.0, "{width}px: {names}");
+            assert!(width < 1200 || names <= 660.0, "{width}px: {names}");
         }
+    }
+
+    #[test]
+    fn songs_run_down_the_first_list_and_on_in_the_second() {
+        assert_eq!(songs_per_column(3, 2), 3);
+        assert_eq!(songs_per_column(5, 2), 3);
+        assert_eq!(songs_per_column(12, 2), 6);
+        assert_eq!(songs_per_column(12, 1), 12);
     }
 }

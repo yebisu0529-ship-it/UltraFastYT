@@ -22,7 +22,7 @@ use crate::{
     components::{
         names::{self, Credit},
         page::space,
-        parts::ROW,
+        parts::{OUTSET, ROW},
     },
     icons::IconName,
     navigation::{self, ArtistVisit, Load},
@@ -249,42 +249,29 @@ fn songs(
     app: &UltraFastApp,
     cx: &Context<UltraFastApp>,
 ) -> gpui::Div {
-    let shown = visit.shown_songs();
-    let columns = look.popular_columns(shown.len());
-    let per_column = shown.len().div_ceil(columns);
-    let rows =
-        div()
-            .flex()
-            .items_start()
-            .gap(gpui::px(look.frame.section))
-            .children(
-                shown
-                    .chunks(per_column)
-                    .enumerate()
-                    .map(|(column, tracks)| {
-                        div().flex_1().min_w_0().child(catalog::songs(
-                            tracks.iter().enumerate().map(|(line, track)| {
-                                let index = column * per_column + line;
-                                let song = track.clone();
-                                let (line, album) = song_lines(track, look.album_column(), cx);
-                                catalog::song(
-                                    SongRow {
-                                        index,
-                                        track,
-                                        lead: Lead::Cover,
-                                        line,
-                                        album,
-                                        playable: true,
-                                    },
-                                    look,
-                                    app,
-                                    cx,
-                                    move |app, cx| play_track(app, song.clone(), cx),
-                                )
-                            }),
-                        ))
-                    }),
-            );
+    let rows = visit
+        .shown_songs()
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            let song = track.clone();
+            let (line, album) = song_lines(track, look.album_column(), cx);
+            catalog::song(
+                SongRow {
+                    index,
+                    track,
+                    lead: Lead::Cover,
+                    line,
+                    album,
+                    playable: true,
+                },
+                look,
+                app,
+                cx,
+                move |app, cx| play_track(app, song.clone(), cx),
+            )
+        });
+    let rows = catalog::songs(look, rows.collect());
     let reading = matches!(visit.all_songs(), Some(Load::Loading));
     let store = &app.store;
     let more = (visit.has_more_songs() || reading).then(|| {
@@ -306,12 +293,14 @@ fn songs(
     });
     section(
         catalog::heading(popular(app), None, look),
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(rows)
-            .child(div().flex().gap_2().children(more).children(fewer)),
+        div().flex().flex_col().gap_2().child(rows).child(
+            div()
+                .ml(gpui::px(-OUTSET))
+                .flex()
+                .gap_2()
+                .children(more)
+                .children(fewer),
+        ),
     )
 }
 

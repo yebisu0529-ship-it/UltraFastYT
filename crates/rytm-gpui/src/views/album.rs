@@ -278,7 +278,7 @@ fn songs(
     cx: &Context<UltraFastApp>,
 ) -> gpui::Div {
     let album = Credit::from(&**page).doors();
-    catalog::songs(page.tracks.iter().enumerate().map(|(index, row)| {
+    let rows = page.tracks.iter().enumerate().map(|(index, row)| {
         let page = page.clone();
         // The album already names its artist. A guest is worth a line.
         let guests = Credit::from(&row.track).doors() != album;
@@ -298,7 +298,8 @@ fn songs(
             cx,
             move |app, cx| play(app, &page, index, None, cx),
         )
-    }))
+    });
+    catalog::songs(look, rows.collect())
 }
 
 #[cfg(test)]
