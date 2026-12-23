@@ -11,7 +11,7 @@
 </div>
 
 > [!WARNING]
-> **Early Alpha (`v0.1.0-alpha.3`)** is a pre-release under active development. Expect rough edges and breaking changes. Report bugs or share feedback on [GitHub Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues).
+> **Early Alpha (`v0.1.0-alpha.4`)** is a pre-release under active development. Expect rough edges and breaking changes. Report bugs or share feedback on [GitHub Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues).
 
 ## What is UltraFastYT?
 
@@ -189,7 +189,7 @@ Claude Desktop, Cursor, VS Code, and Codex CLI can connect without an AI provide
 **Install Early Alpha from GitHub**
 
 ```powershell
-& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -Version v0.1.0-alpha.3
+& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -Version v0.1.0-alpha.4
 ```
 
 Use `-MusicOnly` to install the Music-Only edition.
@@ -208,7 +208,7 @@ By default, `install.ps1` adds a `Run` registry entry for the current user so Ul
 
 ```powershell
 .\install.ps1 -Local
-.\install.ps1 -Archive .\UltraFastYT-v0.1.0-alpha.3-windows-x86_64.zip
+.\install.ps1 -Archive .\UltraFastYT-v0.1.0-alpha.4-windows-x86_64.zip
 .\UltraFastYT.exe install
 ```
 
@@ -231,14 +231,14 @@ By default, `install.ps1` adds a `Run` registry entry for the current user so Ul
 **Install Early Alpha from GitHub**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.sh | bash -s -- --version v0.1.0-alpha.3
+curl -fsSL https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.sh | bash -s -- --version v0.1.0-alpha.4
 ```
 
 **Install from a local build or downloaded archive**
 
 ```sh
 bash install.sh --local
-bash install.sh --archive ./UltraFastYT-v0.1.0-alpha.3-x86_64-unknown-linux-gnu.tar.gz
+bash install.sh --archive ./UltraFastYT-v0.1.0-alpha.4-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 - `--local` uses the repository's `target/release`. Use `--local DIR` for a different build or extracted package directory.

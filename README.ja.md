@@ -11,7 +11,7 @@
 </div>
 
 > [!WARNING]
-> **Early Alpha（`v0.1.0-alpha.3`）** は開発中のプレリリース版です。不具合や互換性を損なう変更が生じることがあります。不具合報告やご意見は [GitHub Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues) へお寄せください。
+> **Early Alpha（`v0.1.0-alpha.4`）** は開発中のプレリリース版です。不具合や互換性を損なう変更が生じることがあります。不具合報告やご意見は [GitHub Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues) へお寄せください。
 
 ## UltraFastYT とは
 
@@ -189,7 +189,7 @@ Claude Desktop、Cursor、VS Code、Codex CLI から接続できます。UltraFa
 **GitHub から Early Alpha をインストール**
 
 ```powershell
-& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -Version v0.1.0-alpha.3
+& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -Version v0.1.0-alpha.4
 ```
 
 Music 専用版をインストールする場合は `-MusicOnly` を指定します。
@@ -208,7 +208,7 @@ Music 専用版をインストールする場合は `-MusicOnly` を指定しま
 
 ```powershell
 .\install.ps1 -Local
-.\install.ps1 -Archive .\UltraFastYT-v0.1.0-alpha.3-windows-x86_64.zip
+.\install.ps1 -Archive .\UltraFastYT-v0.1.0-alpha.4-windows-x86_64.zip
 .\UltraFastYT.exe install
 ```
 
@@ -231,14 +231,14 @@ Music 専用版をインストールする場合は `-MusicOnly` を指定しま
 **GitHub から Early Alpha をインストール**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.sh | bash -s -- --version v0.1.0-alpha.3
+curl -fsSL https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.sh | bash -s -- --version v0.1.0-alpha.4
 ```
 
 **ローカルビルド・ダウンロード済みアーカイブからインストール**
 
 ```sh
 bash install.sh --local
-bash install.sh --archive ./UltraFastYT-v0.1.0-alpha.3-x86_64-unknown-linux-gnu.tar.gz
+bash install.sh --archive ./UltraFastYT-v0.1.0-alpha.4-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 - `--local` はリポジトリの `target/release` を使用。ビルド先や展開済みパッケージは `--local DIR` で指定できます。

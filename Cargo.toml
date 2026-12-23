@@ -15,7 +15,7 @@ members = [
 [workspace.package]
 edition = "2024"
 license = "MIT"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 
 [workspace.dependencies]
 rytm-core = { path = "crates/rytm-core" }
