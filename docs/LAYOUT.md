@@ -21,9 +21,13 @@ Views do not write their own distances. They take them from two modules in `crat
 | A heading inside a page | `parts::heading` |
 | One of a few views | `parts::segments` with `segment` |
 | Filters | `parts::chip` |
-| Songs under each other | `parts::rows` with `row`: 56 high with a cover of 40, or 48 with a cover of 32 |
+| Songs under each other | `parts::rows` with `row`: 56 high with a cover of 40, or 48 with a cover of 32. What can be pressed at the end of a row is `ROW_TOOL` large. |
+| A name that may need two lines | `parts::Title`. It never leaves a single letter on the second line. |
 | Covers with a caption | `parts::card`, `picture`, `play_disc`, `caption` |
 | Corners | `parts::corners` |
+| A part that the keyboard can press | `parts::pressable` |
+| The room for a dialog | `page::Bars`. A dialog stands between the title bar and the dock and cuts through neither. |
+| A setting | `setting` in `views/settings.rs`: its name and one line about it at the left, one control at the right. On and off is a `toggle`, one of a few values `choices`, an amount a `stepper`, something to do `act`. |
 
 Text is 12 for details, 14 for body text and names of songs, 16 for headings, 24 for the name of a page, and 32 or 40 for the name of an album or artist. Lyrics keep their own sizes. Controls are 32 high. Small buttons inside a row are 28 square.
 
