@@ -23,11 +23,17 @@ const TABS_IN_ONE_PIECE: f32 = 420.0;
 pub(super) struct Cards {
     pub columns: usize,
     pub width: f32,
-    /// Between two cards, beside and under each other.
+    /// Between two cards beside each other.
     pub gutter: f32,
 }
 
 impl Cards {
+    /// Between two rows. It is wider than anything inside a card, so the words under a picture do
+    /// not seem to belong to the picture that follows.
+    pub(super) fn row_gap(&self) -> f32 {
+        self.gutter + space::S
+    }
+
     fn of(frame: &PageFrame) -> Self {
         let (columns, width) = frame.cards(CARD);
         Self {
@@ -131,12 +137,14 @@ impl WatchPlan {
                 .floor()
         });
         let beside = pane.map_or(0.0, |pane| frame.gutter + pane);
-        let tallest = (height - frame.top - under).max(VIDEO_LOWEST);
+        // Without a pane beside it the video starts higher, and more is seen of what is under it.
+        let top = if pane.is_some() { frame.top } else { space::M };
+        let tallest = (height - top - under).max(VIDEO_LOWEST);
         let video = (widest - beside).min((tallest * 16.0 / 9.0).floor());
         let page = video + beside;
         Self {
             margin: ((content_width - page) / 2.0).floor().max(side),
-            top: frame.top,
+            top,
             gutter: frame.gutter,
             video,
             pane,

@@ -1391,7 +1391,7 @@ pub fn render(
                                 cx,
                             );
                         }))
-                        .child(icon(IconName::Shuffle).size(px(14.0)))
+                        .child(icon(IconName::Shuffle).size(px(16.0)))
                         .when(shuffle, |button| button.child(state_dot(accent))),
                 )
                 .child(
@@ -1542,7 +1542,7 @@ pub fn render(
                                 cx,
                             );
                         }))
-                        .child(icon(repeat_icon).size(px(14.0)))
+                        .child(icon(repeat_icon).size(px(16.0)))
                         .when(repeat != RepeatMode::Off, |button| {
                             button.child(state_dot(accent))
                         }),
@@ -1948,7 +1948,7 @@ pub fn render(
                     app.store.sleep_popover_open = next;
                     cx.notify();
                 }))
-                .child(icon(IconName::Timer).size(px(14.0)))
+                .child(icon(IconName::Timer).size(px(16.0)))
                 .when_some(sleep_badge.clone(), |btn, badge| btn.child(badge)),
         )
         .when(sleep_open, |wrap| {
@@ -2116,7 +2116,7 @@ pub fn render(
                     .on_click(cx.listener(|app, _, window, cx| {
                         app.dispatch(ControlAction::Music(MusicView::Stage), window, cx);
                     }))
-                    .child(icon(IconName::Disc3).size(px(14.0))),
+                    .child(icon(IconName::Disc3).size(px(16.0))),
             )
             .child(
                 div()
@@ -2140,7 +2140,7 @@ pub fn render(
                     .on_click(cx.listener(|app, _, window, cx| {
                         app.dispatch(ControlAction::Music(MusicView::Eq), window, cx);
                     }))
-                    .child(icon(IconName::SlidersHorizontal).size(px(14.0))),
+                    .child(icon(IconName::SlidersHorizontal).size(px(16.0))),
             )
         })
         .child(
@@ -2166,7 +2166,7 @@ pub fn render(
                     app.store.close_popovers();
                     app.dispatch(ControlAction::Toggle(Overlay::Queue), window, cx);
                 }))
-                .child(icon(IconName::ListMusic).size(px(14.0))),
+                .child(icon(IconName::ListMusic).size(px(16.0))),
         )
         .child(
             div()

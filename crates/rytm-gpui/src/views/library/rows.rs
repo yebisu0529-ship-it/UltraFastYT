@@ -26,7 +26,7 @@ use crate::{
     components::{
         names::{album_name, artist_names},
         page::{PageFrame, space},
-        parts::{CONTROL, LENGTH, OUTSET, ROW_COVER, corners},
+        parts::{CONTROL, LENGTH, OUTSET, ROW_COVER, ROW_TOOL, corners},
         track_menu::{TrackMenuExt as _, TrackPlace, track_menu_button},
     },
     http_client::track_cover_url,
@@ -45,7 +45,7 @@ use crate::{
 };
 
 const ROW_GROUP: &str = "library-row";
-const BUTTON: f32 = 28.0;
+const BUTTON: f32 = ROW_TOOL;
 const ROW_GAP: f32 = 4.0;
 /// Play next, add to the end, like, and the menu.
 const BUTTONS_WIDTH: f32 = 4.0 * BUTTON + 3.0 * ROW_GAP;
@@ -313,9 +313,7 @@ fn list_row(
             }))
     };
     let place = list.place(store, index);
-    let menu = track_menu_button(("library-more", index), track, place.clone(), app, cx)
-        .small()
-        .size(px(BUTTON));
+    let menu = track_menu_button(("library-more", index), track, place.clone(), app, cx);
 
     let name = format!(
         "{} {} · {}",

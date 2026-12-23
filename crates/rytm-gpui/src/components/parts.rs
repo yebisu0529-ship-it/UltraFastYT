@@ -6,8 +6,9 @@
 //! surface reaches [`OUTSET`] beyond them.
 
 use gpui::{
-    Div, ElementId, FontWeight, InteractiveElement, ObjectFit, ParentElement, Rgba, SharedString,
-    Stateful, Styled, StyledImage as _, div, img, prelude::FluentBuilder as _, px, rgb,
+    App, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    RenderOnce, Rgba, SharedString, Stateful, Styled, StyledImage as _, Window, div, img,
+    prelude::FluentBuilder as _, px, rgb,
 };
 use rytm_core::GlassMode;
 
@@ -28,6 +29,8 @@ pub(crate) const SLIM_ROW: f32 = 48.0;
 pub(crate) const SLIM_COVER: f32 = 32.0;
 /// How far the surface under a row or a card reaches beyond what stands on it.
 pub(crate) const OUTSET: f32 = space::S;
+/// What can be pressed at the end of a row is this large, so a hand finds it without aiming.
+pub(crate) const ROW_TOOL: f32 = 28.0;
 /// Room for a length such as 12:34, so that all of them end on one line.
 pub(crate) const LENGTH: f32 = 48.0;
 
@@ -436,10 +439,100 @@ pub(crate) fn pressable(
         .on_any_mouse_down(|_, window, _| window.prevent_default())
 }
 
+/// A title on one line or on two. Where the second would hold only the last letters, the two share
+/// the words evenly. It takes the font of what it stands in.
+#[derive(IntoElement)]
+pub(crate) struct Title {
+    text: SharedString,
+    /// The width it can have.
+    room: f32,
+}
+
+impl Title {
+    pub(crate) fn new(text: impl Into<SharedString>, room: f32) -> Self {
+        Self {
+            text: text.into(),
+            room,
+        }
+    }
+}
+
+impl RenderOnce for Title {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let style = window.text_style();
+        let size = style.font_size.to_pixels(window.rem_size());
+        let run = style.to_run(self.text.len());
+        let system = window.text_system();
+        let whole = system
+            .shape_line(self.text.clone(), size, std::slice::from_ref(&run), None)
+            .width;
+        let width = even_width(whole.into(), self.room, |width| {
+            system
+                .shape_text(
+                    self.text.clone(),
+                    size,
+                    std::slice::from_ref(&run),
+                    Some(px(width)),
+                    None,
+                )
+                .map_or(0, |lines| {
+                    lines
+                        .iter()
+                        .map(|line| line.wrap_boundaries().len() + 1)
+                        .sum()
+                })
+        });
+        div()
+            .max_w(px(width))
+            .overflow_hidden()
+            .text_ellipsis()
+            .line_clamp(2)
+            .child(self.text)
+    }
+}
+
+/// How wide a text of the length `whole` should be in `room`. `lines` says how many lines it needs
+/// at a width.
+fn even_width(whole: f32, room: f32, lines: impl Fn(f32) -> usize) -> f32 {
+    const SHORT: f32 = 0.4;
+    let tail = whole - room;
+    if tail <= 0.0 || tail >= room * SHORT || lines(room) != 2 {
+        return room;
+    }
+    let (mut narrow, mut wide) = (whole / 2.0, room);
+    while wide - narrow > 4.0 {
+        let middle = (narrow + wide) / 2.0;
+        if lines(middle) == 2 {
+            wide = middle;
+        } else {
+            narrow = middle;
+        }
+    }
+    wide
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{components::page::PageFrame, theme::THEME_REGISTRY};
+
+    /// Letters of one width that can break anywhere, as in Japanese.
+    fn even(letters: usize, room: f32) -> f32 {
+        even_width(letters as f32 * 14.0, room, |width| {
+            letters.div_ceil((width / 14.0).floor().max(1.0) as usize)
+        })
+    }
+
+    #[test]
+    fn two_lines_share_a_title_that_would_leave_a_letter_behind() {
+        // 17 letters fit into the room, and the 18th would stand alone.
+        let width = even(18, 240.0);
+        assert!((126.0..=140.0).contains(&width), "{width}");
+        // One line, and two lines that are both well filled, stay as they are.
+        for letters in [1, 17, 26, 34, 60] {
+            assert_eq!(even(letters, 240.0), 240.0, "{letters} letters");
+        }
+    }
 
     #[test]
     fn what_lies_inside_has_smaller_corners_in_every_theme() {

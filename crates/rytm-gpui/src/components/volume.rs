@@ -40,9 +40,6 @@ const KNOB_REST: f32 = 8.0;
 const KNOB_HOT: f32 = 11.0;
 /// Half the larger knob, so the knob centre can sit under the pointer at 0% and at 100%.
 const KNOB_PAD: f32 = KNOB_HOT / 2.0;
-const LABEL_GAP: f32 = 6.0;
-const LABEL_W: f32 = 32.0;
-const CANVAS_WIDTH: f32 = RAIL_W + LABEL_GAP + LABEL_W;
 const LABEL_SIZE: f32 = 12.0;
 const LABEL_LINE: f32 = 14.0;
 
@@ -296,8 +293,8 @@ impl RailSize {
     /// Width a row needs for the rail and its level.
     pub(crate) fn width(self) -> f32 {
         match self {
-            Self::Compact | Self::Dock => self.rail(),
-            Self::Regular | Self::Big => CANVAS_WIDTH * self.scale(),
+            Self::Compact | Self::Dock | Self::Regular => self.rail(),
+            Self::Big => self.rail() * self.scale(),
         }
     }
 
@@ -670,9 +667,10 @@ fn paint_label(
             rail.center().x - line.width * 0.5,
             rail.top() - scaled(LABEL_LINE),
         ),
+        // The rail of the video's position is right above.
         RailSize::Regular | RailSize::Big => point(
-            rail.left() + scaled(RAIL_W + LABEL_GAP),
-            rail.center().y - scaled(LABEL_LINE) * 0.5,
+            rail.center().x - line.width * 0.5,
+            rail.center().y - scaled(KNOB_PAD + LABEL_LINE),
         ),
     };
     let _ = line.paint(

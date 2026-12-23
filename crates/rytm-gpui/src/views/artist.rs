@@ -271,7 +271,7 @@ fn songs(
                 move |app, cx| play_track(app, song.clone(), cx),
             )
         });
-    let rows = catalog::songs(look, rows.collect());
+    let mut rows: Vec<_> = rows.collect();
     let reading = matches!(visit.all_songs(), Some(Load::Loading));
     let store = &app.store;
     let more = (visit.has_more_songs() || reading).then(|| {
@@ -291,16 +291,22 @@ fn songs(
             .label(store.t("Show less", "表示を減らす"))
             .on_click(cx.listener(|app, _, _, cx| navigation::show_few_songs(app, cx)))
     });
+    let tools = (more.is_some() || fewer.is_some())
+        .then(|| div().flex().gap_2().children(more).children(fewer));
+    let heading = catalog::heading(popular(app), None, look);
+    // An odd song leaves a place free in the second list.
+    if look.song_columns() > 1 && rows.len() % 2 == 1 {
+        rows.extend(tools.map(|tools| tools.h(gpui::px(ROW)).items_center().into_any_element()));
+        return section(heading, catalog::songs(look, rows));
+    }
     section(
-        catalog::heading(popular(app), None, look),
-        div().flex().flex_col().gap_2().child(rows).child(
-            div()
-                .ml(gpui::px(-OUTSET))
-                .flex()
-                .gap_2()
-                .children(more)
-                .children(fewer),
-        ),
+        heading,
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(catalog::songs(look, rows))
+            .children(tools.map(|tools| tools.ml(gpui::px(-OUTSET)))),
     )
 }
 

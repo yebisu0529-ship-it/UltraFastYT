@@ -22,7 +22,10 @@ use rytm_server::{BackendError, BackendResult, RytmBackend};
 
 use crate::{
     app::UltraFastApp,
-    components::names::{self, Credit},
+    components::{
+        names::{self, Credit},
+        parts::ROW_TOOL,
+    },
     i18n::Locale,
     icons::{IconName, icon},
     navigation,
@@ -108,7 +111,8 @@ pub(crate) fn track_menu_button(
     let track = track.clone();
     Button::new(id)
         .ghost()
-        .xsmall()
+        .small()
+        .size(px(ROW_TOOL))
         .icon(icon(IconName::Ellipsis))
         .accessibility_label(name)
         .tooltip(label)
@@ -987,7 +991,9 @@ mod tests {
             let made = backend.create_playlist("Mix".into(), None, songs);
             let shown = made.await.unwrap();
             let place = third(&shown);
-            let (list, removed) = take_out(&*backend, shown.id, place, "a".into()).await.unwrap();
+            let (list, removed) = take_out(&*backend, shown.id, place, "a".into())
+                .await
+                .unwrap();
             assert!(removed);
             assert_eq!(ids(&list.tracks), ["a", "b"]);
         });
@@ -1007,7 +1013,9 @@ mod tests {
             }
             // The third song is an "a" again, but another one than on screen.
             let place = third(&shown);
-            let (list, removed) = take_out(&*backend, shown.id, place, "a".into()).await.unwrap();
+            let (list, removed) = take_out(&*backend, shown.id, place, "a".into())
+                .await
+                .unwrap();
             assert!(!removed);
             assert_eq!(ids(&list.tracks), ["a", "c", "a"]);
         });

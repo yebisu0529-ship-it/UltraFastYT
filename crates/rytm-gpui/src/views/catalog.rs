@@ -23,7 +23,7 @@ use crate::{
         cover_flow::missing_cover,
         loading, names,
         page::{PageFrame, space},
-        parts::{self, LENGTH, ROW, ROW_COVER, SLIM_COVER, SLIM_ROW},
+        parts::{self, LENGTH, ROW, ROW_COVER, ROW_TOOL, SLIM_COVER, SLIM_ROW},
         track_menu::{self, TrackPlace, track_menu_button, with_track_menu},
     },
     glass::{self, Surface, jacket_shadow},
@@ -48,6 +48,7 @@ pub(super) struct Look {
     scale: f32,
     /// Width of the page, without the sidebar.
     width: f32,
+    height: f32,
 }
 
 impl Look {
@@ -59,12 +60,13 @@ impl Look {
             glass: glass::glass_mode(app),
             scale: window.scale_factor(),
             width,
+            height: window.viewport_size().height.into(),
         }
     }
 
     /// Side of the large picture at the top.
     pub(super) fn picture(&self) -> f32 {
-        if self.width >= 1500.0 {
+        let widest: f32 = if self.width >= 1500.0 {
             272.0
         } else if self.width >= 900.0 {
             216.0
@@ -74,7 +76,10 @@ impl Look {
             144.0
         } else {
             112.0
-        }
+        };
+        // In a low window it leaves room for what is under it.
+        let lowest = ((self.height - 640.0) / space::S).floor() * space::S;
+        widest.min(lowest.max(112.0))
     }
 
     /// Whether four actions with their words fit next to the picture, on two rows if need be.
@@ -89,7 +94,7 @@ impl Look {
 
     /// How many lists of songs stand next to each other. In one across a wide page the name of a
     /// song would lose sight of its length.
-    fn song_columns(&self) -> usize {
+    pub(super) fn song_columns(&self) -> usize {
         if self.width >= 1000.0 { 2 } else { 1 }
     }
 
@@ -624,7 +629,8 @@ fn like_button(
     let track = track.clone();
     Button::new(("song-like", index))
         .ghost()
-        .xsmall()
+        .small()
+        .size(px(ROW_TOOL))
         .icon(heart(liked).text_color(color))
         .accessibility_label(label)
         .tooltip(label)
@@ -999,7 +1005,31 @@ mod tests {
             glass: None,
             scale: 1.0,
             width,
+            height: 1_040.0,
         }
+    }
+
+    #[test]
+    fn the_large_picture_gets_smaller_in_a_low_window_and_never_vanishes() {
+        for width in [400.0, 560.0, 700.0, 1_056.0, 1_696.0] {
+            let mut before = 0.0;
+            for height in (300..=1_600).step_by(20) {
+                let look = Look {
+                    height: height as f32,
+                    ..page_of(width)
+                };
+                let side = look.picture();
+                assert!((112.0..=272.0).contains(&side), "{width}x{height}: {side}");
+                assert!(side >= before, "{width}x{height}: {side} after {before}");
+                before = side;
+            }
+            assert_eq!(before, page_of(width).picture(), "{width}");
+        }
+        let first_start = Look {
+            height: 820.0,
+            ..page_of(1_056.0)
+        };
+        assert_eq!(first_start.picture(), 176.0);
     }
 
     #[test]

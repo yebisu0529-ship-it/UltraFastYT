@@ -506,7 +506,6 @@ fn song_meta(
     track: &Track,
     status: Option<&'static str>,
     with_length: bool,
-    strong: Rgba,
     quiet: Rgba,
     cx: &Context<UltraFastApp>,
 ) -> Div {
@@ -529,12 +528,7 @@ fn song_meta(
                         .max_w_full()
                         .child(artist_names(id.clone(), track, cx))
                 }
-                Fact::Status(status) => div()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(strong)
-                    .child(status),
+                Fact::Status(status) => div().min_w_0().truncate().child(status),
                 Fact::Length(length) => div().flex_none().child(length),
             };
             separator.into_iter().chain([fact])
@@ -595,7 +589,6 @@ fn render_quick_pick_row(
     let accent = rgb(palette.accent);
     let bg_well = rgb(palette.well);
     let fg = rgb(palette.foreground);
-    let fg_sec = rgb(palette.secondary_text);
     let fg_muted = rgb(palette.muted_text);
 
     let art = sized_cover_url(&track.thumbnail_url, ROW_COVER, scale);
@@ -605,7 +598,6 @@ fn render_quick_pick_row(
         &track,
         state.standing.mark(locale),
         true,
-        fg_sec,
         fg_muted,
         cx,
     );
@@ -726,7 +718,6 @@ fn render_track_card(
     let on_accent = rgb(palette.on_accent);
     let bg_well = rgb(palette.well);
     let fg = rgb(palette.foreground);
-    let fg_sec = rgb(palette.secondary_text);
     let fg_muted = rgb(palette.muted_text);
     let r_thumb = corners(palette).control;
 
@@ -742,7 +733,6 @@ fn render_track_card(
         &track,
         state.standing.mark(locale),
         false,
-        fg_sec,
         fg_muted,
         cx,
     );

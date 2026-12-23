@@ -203,7 +203,7 @@ pub(super) fn scrim(id: &'static str, cx: &AppCx<'_>) -> Stateful<Div> {
         .absolute()
         .inset_0()
         .occlude()
-        .bg(gpui::rgba(0x00000066))
+        .bg(gpui::black().opacity(if cx.theme().mode.is_dark() { 0.6 } else { 0.4 }))
         .on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(|app, _, window, cx| {
@@ -213,11 +213,14 @@ pub(super) fn scrim(id: &'static str, cx: &AppCx<'_>) -> Stateful<Div> {
 }
 
 pub(super) fn close_button(id: &'static str, app: &UltraFastApp, cx: &AppCx<'_>) -> Button {
+    let close = app.store.t("Close", "閉じる");
     Button::new(id)
         .ghost()
-        .small()
-        .icon(icon(IconName::X))
-        .tooltip(app.store.t("Close", "閉じる"))
+        .size(px(CONTROL))
+        .px_0()
+        .child(icon(IconName::X).size(px(18.0)))
+        .accessibility_label(close)
+        .tooltip(close)
         .on_click(
             cx.listener(|app, _, window, cx| app.dispatch(ControlAction::CloseOverlay, window, cx)),
         )
@@ -596,7 +599,7 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
                 div()
                     .id(("theme-swatch", index))
                     .w(px(theme_width))
-                    .min_h(px(68.0))
+                    .min_h(px(56.0))
                     .px(px(space::S))
                     .py(px(space::S))
                     .rounded_md()
@@ -619,10 +622,25 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .line_height(px(space::L))
-                            .line_clamp(2)
-                            .child(name),
+                            .flex()
+                            .gap(px(space::XS))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .line_height(px(space::L))
+                                    .line_clamp(2)
+                                    .child(name),
+                            )
+                            .when(selected, |line| {
+                                line.child(
+                                    icon(IconName::Check)
+                                        .size(px(space::L))
+                                        .flex_none()
+                                        .text_color(rgb(theme.accent)),
+                                )
+                            }),
                     )
                     .on_click(cx.listener(move |app, _, _, cx| {
                         change_config(app, cx, move |config| config.theme = id.into())

@@ -493,29 +493,16 @@ fn glass_chip(
 /// popover and Settings. One click switches the mode and saves it.
 pub(crate) fn glass_section(picker: &GlassPicker, cx: &Context<UltraFastApp>) -> Div {
     let palette = picker.palette;
-    let (current_en, current_ja) = glass_labels(picker.current);
     div()
         .flex()
         .flex_col()
         .gap_1p5()
         .child(
             div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.foreground))
-                        .child(tr_pair(picker.locale, GLASS_CAPTION.0, GLASS_CAPTION.1)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(palette.muted_text))
-                        .child(tr_pair(picker.locale, current_en, current_ja)),
-                ),
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.foreground))
+                .child(tr_pair(picker.locale, GLASS_CAPTION.0, GLASS_CAPTION.1)),
         )
         .child(
             div().flex().gap_1p5().w_full().children(

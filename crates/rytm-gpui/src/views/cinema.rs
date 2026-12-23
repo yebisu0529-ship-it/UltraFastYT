@@ -1281,6 +1281,9 @@ fn home(
         hide_shorts,
         &palette,
     )
+    .when(app.store.cinema_hide_shorts, |chip| {
+        chip.child(icon(IconName::Check).size(px(12.0)))
+    })
     .on_click(cx.listener(move |app, _, _, cx| {
         app.store.cinema_hide_shorts = !app.store.cinema_hide_shorts;
         app.store.yt_home = None;
@@ -1571,7 +1574,8 @@ fn continue_shelf(
         div()
             .flex()
             .flex_wrap()
-            .gap(px(list.cards.gutter))
+            .gap_x(px(list.cards.gutter))
+            .gap_y(px(list.cards.row_gap()))
             .children(cards),
     ))
 }
@@ -1752,7 +1756,7 @@ fn video_picture(face: &mut Face, palette: &RytmThemePalette, glass: Option<Glas
 }
 
 /// The name of a video in a list, on two lines at most.
-fn video_name(title: &str, live: bool, palette: &RytmThemePalette) -> Div {
+fn video_name(title: &str, live: bool, room: f32, palette: &RytmThemePalette) -> Div {
     div()
         .text_size(px(14.0))
         .line_height(px(20.0))
@@ -1762,10 +1766,7 @@ fn video_name(title: &str, live: bool, palette: &RytmThemePalette) -> Div {
         } else {
             palette.foreground
         }))
-        .overflow_hidden()
-        .text_ellipsis()
-        .line_clamp(2)
-        .child(title.to_owned())
+        .child(parts::Title::new(title.to_owned(), room))
 }
 
 fn quiet_line(line: impl Into<SharedString>, palette: &RytmThemePalette) -> Div {
@@ -1787,14 +1788,17 @@ fn video_card(
     palette: &RytmThemePalette,
     glass: Option<GlassMode>,
 ) -> gpui::Stateful<Div> {
+    let room = width - 2.0 * parts::card_padding(glass);
     parts::card(id, group, width, face.live, palette, glass)
         .child(video_picture(&mut face, palette, glass))
         .child(
+            // The cards of a row are equally high, and so the lines under their names are too.
             div()
+                .flex_grow(1.0)
                 .flex()
                 .flex_col()
                 .gap(px(space::HAIR))
-                .child(video_name(&video.title, face.live, palette))
+                .child(video_name(&video.title, face.live, room, palette).flex_grow(1.0))
                 .child(quiet_line(face.line, palette)),
         )
 }
@@ -1817,55 +1821,60 @@ fn grid<'a>(
     let state = ui.read(cx);
     let live = live_entry(app);
     let remove = app.store.t("Remove", "削除");
-    div().flex().flex_wrap().gap(px(cards.gutter)).children(
-        videos
-            .filter(|video| !app.store.cinema_hide_shorts || !video.is_short)
-            .enumerate()
-            .map(|(index, video)| {
-                let item = video.clone();
-                let live = live.filter(|live| live.video.id == video.id);
-                let progress = live
-                    .map(|live| (live.position_ms, live.duration_ms))
-                    .or_else(|| state.progress.get(&video.id).copied());
-                let face = Face {
-                    picture: state.thumbs.get(&video.thumbnail_url),
-                    badge: badge(app, live.map(|live| live.kind), video.duration_ms),
-                    live: live.is_some(),
-                    progress,
-                    line: made_by(video, app.store.locale),
-                    corner: removable.then(|| {
-                        let id = video.id.clone();
-                        pressable(
-                            corner_button(("remove-saved-video", index), remove),
-                            remove,
-                            &palette,
-                        )
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            toggle_watch_later(app, id.clone(), None, cx)
-                        }))
-                        .into_any_element()
-                    }),
-                };
-                video_card(
-                    ElementId::Name(format!("youtube-card-{section}-{index}").into()),
-                    CARD_GROUP,
-                    video,
-                    face,
-                    cards.width,
-                    &palette,
-                    glass,
-                )
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    play_video(
-                        app,
-                        item.clone(),
-                        progress.map(|(position, _)| position),
-                        window,
-                        cx,
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_x(px(cards.gutter))
+        .gap_y(px(cards.row_gap()))
+        .children(
+            videos
+                .filter(|video| !app.store.cinema_hide_shorts || !video.is_short)
+                .enumerate()
+                .map(|(index, video)| {
+                    let item = video.clone();
+                    let live = live.filter(|live| live.video.id == video.id);
+                    let progress = live
+                        .map(|live| (live.position_ms, live.duration_ms))
+                        .or_else(|| state.progress.get(&video.id).copied());
+                    let face = Face {
+                        picture: state.thumbs.get(&video.thumbnail_url),
+                        badge: badge(app, live.map(|live| live.kind), video.duration_ms),
+                        live: live.is_some(),
+                        progress,
+                        line: made_by(video, app.store.locale),
+                        corner: removable.then(|| {
+                            let id = video.id.clone();
+                            pressable(
+                                corner_button(("remove-saved-video", index), remove),
+                                remove,
+                                &palette,
+                            )
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                toggle_watch_later(app, id.clone(), None, cx)
+                            }))
+                            .into_any_element()
+                        }),
+                    };
+                    video_card(
+                        ElementId::Name(format!("youtube-card-{section}-{index}").into()),
+                        CARD_GROUP,
+                        video,
+                        face,
+                        cards.width,
+                        &palette,
+                        glass,
                     )
-                }))
-            }),
-    )
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        play_video(
+                            app,
+                            item.clone(),
+                            progress.map(|(position, _)| position),
+                            window,
+                            cx,
+                        )
+                    }))
+                }),
+        )
 }
 
 /// The places of videos that are on their way: the cards of the list, still empty, under a line
@@ -5178,7 +5187,7 @@ fn controls(
         .child(
             div()
                 .flex_shrink_0()
-                .mr_1()
+                .mr(px(space::M))
                 .child(volume::render_volume_canvas(
                     app,
                     &palette,
@@ -6347,6 +6356,7 @@ fn scrub_bar(
     };
     let palette = current_palette(app);
     let accent = palette.accent;
+    let foreground = rgb(palette.foreground);
     let bar = div()
         .id("cinema-scrub-bar")
         .group("cinema-scrub-bar")
@@ -6439,7 +6449,7 @@ fn scrub_bar(
                 .group_hover("cinema-scrub-bar", |style| style.h(px(rail_hot)))
                 .when(dragging, |bar| bar.h(px(rail_hot)))
                 .w_full()
-                .bg(cx.theme().muted)
+                .bg(foreground.alpha(0.24))
                 .rounded_full()
                 .children(hover.filter(|_| !dragging).map(|hover| {
                     div()
@@ -6448,7 +6458,7 @@ fn scrub_bar(
                         .top_0()
                         .bottom_0()
                         .w(relative(hover))
-                        .bg(cx.theme().muted_foreground.opacity(0.3))
+                        .bg(foreground.alpha(0.28))
                         .rounded_full()
                 }))
                 .child(
@@ -6852,8 +6862,11 @@ fn related_rows(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
     details: Option<&VideoDetails>,
+    width: f32,
     cx: &Context<UltraFastApp>,
 ) -> Div {
+    // What the picture and the space beside it leave for the words.
+    let room = width - PANE_PICTURE - space::M;
     let palette = current_palette(app);
     let glass = glass_mode(app);
     let Some(details) = details else {
@@ -6922,7 +6935,7 @@ fn related_rows(
                     .flex()
                     .flex_col()
                     .gap(px(space::HAIR))
-                    .child(video_name(&video.title, face.live, &palette))
+                    .child(video_name(&video.title, face.live, room, &palette))
                     .child(quiet_line(video.channel.clone(), &palette))
                     .when(!face.line.is_empty(), |words| {
                         words.child(
@@ -6978,7 +6991,7 @@ fn side_pane(
     let list = if comments {
         comment_list(app, &palette)
     } else {
-        related_rows(app, ui, details, cx)
+        related_rows(app, ui, details, width, cx)
     };
     let pane = div()
         .flex_none()

@@ -207,7 +207,9 @@ pub(super) fn bar(
                         rgb(palette.accent),
                         &palette,
                     )
-                    .when(count == Some(0) && !active, |chip| chip.opacity(0.6))
+                    .when(count == Some(0) && !active, |chip| {
+                        chip.opacity(0.55).border_color(gpui::transparent_black())
+                    })
                     .aria_toggled(if active {
                         gpui::accesskit::Toggled::True
                     } else {

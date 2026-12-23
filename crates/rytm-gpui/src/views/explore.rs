@@ -15,8 +15,8 @@ use crate::{
         loading, names,
         page::{PageFrame, PageHeader, page_button, space},
         parts::{
-            LENGTH, ROW, ROW_COVER, caption, card, chip, corners, heading, main_button, picture,
-            play_disc, row, rows, segment, segments,
+            LENGTH, ROW, ROW_COVER, ROW_TOOL, caption, card, chip, corners, heading, main_button,
+            picture, play_disc, row, rows, segment, segments,
         },
         track_menu::{TrackPlace, queue_track, track_menu_button, with_track_menu},
     },
@@ -500,7 +500,7 @@ pub fn render(
                 let track = track.clone();
                 div()
                     .id(id)
-                    .size(px(28.0))
+                    .size(px(ROW_TOOL))
                     .rounded(px(corners(&palette).thumb))
                     .flex()
                     .items_center()

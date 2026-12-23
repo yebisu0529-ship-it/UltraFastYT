@@ -19,7 +19,7 @@ use crate::{
         cover_flow::missing_cover,
         names,
         page::space,
-        parts::{LENGTH, SLIM_COVER, SLIM_ROW},
+        parts::{LENGTH, ROW_TOOL, SLIM_COVER, SLIM_ROW},
         track_menu::{TrackPlace, queue_track, track_menu_button, with_track_menu},
     },
     http_client::{sized_cover_url, track_cover_url},
@@ -261,7 +261,8 @@ fn song_actions(
         let track = track.clone();
         Button::new(id)
             .ghost()
-            .xsmall()
+            .small()
+            .size(px(ROW_TOOL))
             .icon(icon(action.glyph()))
             .accessibility_label(action.label(locale))
             .tooltip(action.label(locale))
