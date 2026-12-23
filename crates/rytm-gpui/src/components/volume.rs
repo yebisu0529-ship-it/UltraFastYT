@@ -33,7 +33,7 @@ const PIXELS_PER_NOTCH: f32 = 48.0;
 
 const RAIL_W: f32 = 76.0;
 const COMPACT_RAIL_W: f32 = 60.0;
-const DOCK_RAIL_W: f32 = 88.0;
+pub(crate) const DOCK_RAIL_W: f32 = 88.0;
 const RAIL_H: f32 = 22.0;
 const TRACK_H: f32 = 4.0;
 const KNOB_REST: f32 = 8.0;
@@ -42,7 +42,7 @@ const KNOB_HOT: f32 = 11.0;
 const KNOB_PAD: f32 = KNOB_HOT / 2.0;
 const LABEL_GAP: f32 = 6.0;
 const LABEL_W: f32 = 32.0;
-pub(crate) const CANVAS_WIDTH: f32 = RAIL_W + LABEL_GAP + LABEL_W;
+const CANVAS_WIDTH: f32 = RAIL_W + LABEL_GAP + LABEL_W;
 const LABEL_SIZE: f32 = 12.0;
 const LABEL_LINE: f32 = 14.0;
 
@@ -268,7 +268,8 @@ impl WheelStep {
 pub(crate) enum RailSize {
     /// For a row without room to spare. The level shows above the rail instead of beside it.
     Compact,
-    /// For the dock, longer. The level shows above it too, so the row ends where the rail ends.
+    /// For the dock and the mini player, longer. The level shows above it too, so the row ends
+    /// where the rail ends.
     Dock,
     Regular,
     /// One and a half times, beside the large controls of a fullscreen video.

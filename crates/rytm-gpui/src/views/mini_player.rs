@@ -4,8 +4,8 @@ use gpui::{
     App, Background, Bounds, Context, Corners, DispatchPhase, FontWeight, HitboxBehavior, Hsla,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit, PaintQuad,
     ParentElement, Pixels, Rgba, StatefulInteractiveElement, Styled, StyledImage, Subscription,
-    Window, WindowControlArea, canvas, div, fill, img, linear_color_stop, linear_gradient, point,
-    prelude::FluentBuilder as _, px, rgb, size,
+    Window, WindowControlArea, canvas, div, fill, img, point, prelude::FluentBuilder as _, px, rgb,
+    size,
 };
 use gpui_component::tooltip::Tooltip;
 use rytm_core::{AppAxis, GlassMode, PlaybackStatus, WaveformFxMode, WaveformSectionKind};
@@ -787,9 +787,7 @@ pub fn render(
     let palette = current_palette(app);
     let glass_mode = app.store.config.glass_mode;
     let accent = rgb(palette.accent);
-    let accent2 = rgb(palette.secondary_accent);
     let on_accent = rgb(palette.on_accent);
-    let orb_end = rgb(mix_accent(palette.accent, palette.secondary_accent, 0.35));
     let bg_elevated = rgb(palette.elevated);
     let (_, bg_well, bg_hover) = control_fills(&palette, glass_mode);
     let border = rgb(palette.border);
@@ -964,17 +962,10 @@ pub fn render(
                 .w(px(layout::RETURN_CHIP))
                 .h(px(layout::RETURN_CHIP))
                 .flex_none()
-                .rounded(px(4.0))
-                .bg(linear_gradient(
-                    135.0,
-                    linear_color_stop(accent, 0.0),
-                    linear_color_stop(accent2, 1.0),
-                ))
-                .text_color(on_accent)
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(IconName::Maximize2).size(px(10.0))),
+                .child(icon(IconName::Maximize2).size(px(14.0))),
         )
         .when_some(plan.return_label_w, |button, label_w| {
             button.child(
@@ -1306,11 +1297,7 @@ pub fn render(
                                         .h(px(layout::PLAY_BTN))
                                         .flex_none()
                                         .rounded_full()
-                                        .bg(linear_gradient(
-                                            135.0,
-                                            linear_color_stop(accent, 0.0),
-                                            linear_color_stop(orb_end, 1.0),
-                                        ))
+                                        .bg(accent)
                                         .text_color(on_accent)
                                         .when(glass_mode != GlassMode::Off, |orb| {
                                             orb.shadow(glow(accent, 0.55, 12.0))
@@ -1385,7 +1372,7 @@ pub fn render(
                                         app,
                                         &palette,
                                         volume::WheelStep::Fine,
-                                        volume::RailSize::Regular,
+                                        volume::RailSize::Dock,
                                         cx,
                                     ))
                                 }),

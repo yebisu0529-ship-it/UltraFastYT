@@ -49,7 +49,7 @@ const RAIL_ROW_W: f32 = 2.0 * SIDE_BTN
     + CLUSTER_GAP
     + MUTE_BTN
     + VOLUME_GAP
-    + crate::components::volume::CANVAS_WIDTH;
+    + crate::components::volume::DOCK_RAIL_W;
 
 const STRIP_H: f32 = 12.0;
 const SHORT_STRIP_H: f32 = 6.0;
@@ -195,19 +195,19 @@ mod tests {
     #[test]
     fn a_narrower_window_gives_up_the_next_cover_before_the_volume_rail() {
         let (w, h) = smallest();
-        let squeezed = MiniLayout::plan(w - 10.0, h, true);
+        let squeezed = MiniLayout::plan(w - 36.0, h, true);
         assert_eq!(
             (squeezed.cover, squeezed.volume_rail),
             (CoverBlock::Plain, true)
         );
 
-        let no_rail = MiniLayout::plan(w - 30.0, h, true);
+        let no_rail = MiniLayout::plan(w - 56.0, h, true);
         assert_eq!(
             (no_rail.cover, no_rail.volume_rail),
             (CoverBlock::Peek, false)
         );
         assert_eq!(
-            MiniLayout::plan(w - 30.0, h, false).cover,
+            MiniLayout::plan(w - 56.0, h, false).cover,
             CoverBlock::Plain
         );
 
