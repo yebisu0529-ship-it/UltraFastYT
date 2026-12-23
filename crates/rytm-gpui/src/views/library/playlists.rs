@@ -23,7 +23,11 @@ use super::{
 };
 use crate::{
     app::UltraFastApp,
-    components::cover_flow::missing_cover,
+    components::{
+        cover_flow::missing_cover,
+        page::{PageFrame, space},
+        parts::{OUTSET, corners},
+    },
     http_client::{sized_cover_url, track_cover_url},
     i18n::Text,
     icons::IconName,
@@ -34,8 +38,8 @@ use crate::{
 pub(super) const PLAYLIST_SPLIT_WIDTH: f32 = 740.0;
 const PICKER_GROUP: &str = "library-playlist";
 const PICTURE: f32 = 132.0;
-const SMALL_PICTURE: f32 = 84.0;
-const PICKER_PICTURE: f32 = 44.0;
+const SMALL_PICTURE: f32 = 88.0;
+const PICKER_PICTURE: f32 = 48.0;
 /// Two lines of a name, one of detail, and the padding.
 const PICKER_ROW: f32 = 68.0;
 
@@ -141,14 +145,12 @@ fn picker_row(
         .h(px(PICKER_ROW))
         .flex()
         .items_center()
-        .gap_2p5()
-        .px_1p5()
-        .rounded(px(8.0))
+        .gap(px(space::M))
+        .px(px(OUTSET))
+        .rounded(px(corners(&app.active_palette()).control))
         .border_1()
         .border_color(gpui::transparent_black())
-        .when(open, |row| {
-            row.bg(accent.alpha(0.12)).border_color(accent.alpha(0.4))
-        });
+        .when(open, |row| row.bg(accent.alpha(0.12)));
     pressable(row, id, PICKER_GROUP, name.clone(), app, cx)
         .child(picture)
         .child(
@@ -158,7 +160,7 @@ fn picker_row(
                 .child(
                     // Two lines, so a long name stays whole.
                     div()
-                        .text_size(px(13.0))
+                        .text_sm()
                         .line_height(px(18.0))
                         .font_weight(FontWeight::MEDIUM)
                         .when(open, |name| name.text_color(accent))
@@ -201,7 +203,7 @@ fn picker(
     div()
         .map(|list| {
             if content >= PLAYLIST_SPLIT_WIDTH {
-                list.w(px(picker_width(content))).pr_3().border_r_1()
+                list.w(px(picker_width(content)))
             } else {
                 list.w_full()
             }
@@ -209,11 +211,11 @@ fn picker(
         .flex_shrink_0()
         .h_full()
         .min_h_0()
-        .border_color(cx.theme().border)
         .flex()
         .flex_col()
         .children(top)
-        .child(rows.flex_1().min_h_0())
+        // The rows reach beyond their column by what they keep free inside.
+        .child(rows.flex_1().min_h_0().mx(px(-OUTSET)))
 }
 
 fn action(id: &'static str, label: &'static str, symbol: IconName) -> Button {
@@ -288,7 +290,7 @@ fn head(
         .flex_none()
         .flex()
         .items_center()
-        .gap_4()
+        .gap(px(space::L))
         .child(picture(&playlist.id, covers, side, cx))
         .child(
             div()
@@ -299,8 +301,8 @@ fn head(
                 .gap_1()
                 .child(
                     div()
-                        .text_size(px(if roomy { 24.0 } else { 18.0 }))
-                        .line_height(px(if roomy { 30.0 } else { 24.0 }))
+                        .text_size(px(if roomy { 24.0 } else { 16.0 }))
+                        .line_height(px(if roomy { 32.0 } else { 24.0 }))
                         .font_weight(FontWeight::BOLD)
                         .overflow_hidden()
                         .text_ellipsis()
@@ -401,10 +403,12 @@ fn back_button(id: &'static str, app: &UltraFastApp) -> Button {
 }
 
 /// The playlists beside the open one, or one of the two where they do not fit together.
-fn page(split: bool, picker: impl IntoElement, open: Option<Div>, hint: Div) -> Div {
-    let detail = |body: Div| body.flex_1().min_w_0().min_h_0().flex().flex_col().gap_3();
-    let page = div().flex().flex_1().min_h_0().gap_4();
-    match (split, open) {
+fn page(content: f32, picker: impl IntoElement, open: Option<Div>, hint: Div) -> Div {
+    let gap = px(space::M);
+    let detail = |body: Div| body.flex_1().min_w_0().min_h_0().flex().flex_col().gap(gap);
+    let gutter = PageFrame::new(content).gutter;
+    let page = div().flex().flex_1().min_h_0().gap(px(gutter));
+    match (content >= PLAYLIST_SPLIT_WIDTH, open) {
         (true, open) => page.child(picker).child(detail(open.unwrap_or(hint))),
         (false, Some(open)) => page.child(detail(open)),
         (false, None) => page.child(picker),
@@ -440,8 +444,8 @@ pub(super) fn local(
         .flex_none()
         .flex()
         .items_center()
-        .gap_1()
-        .pb_2()
+        .gap(px(space::S))
+        .pb(px(space::M))
         .child(
             div()
                 .flex_1()
@@ -496,18 +500,14 @@ pub(super) fn local(
         let summary = ui.update(cx, |state, _| state.summaries.of(playlist));
         div()
             .when(!split, |detail| {
-                detail.child(
-                    div()
-                        .flex()
-                        .child(back_button("playlist-back", app).on_click(cx.listener(
-                            |app, _, _, cx| {
-                                app.store.selected_playlist = None;
-                                app.store.selected_playlist_id = None;
-                                app.store.confirm_delete_playlist_id = None;
-                                cx.notify();
-                            },
-                        ))),
-                )
+                detail.child(div().flex().ml(px(-space::S)).child(
+                    back_button("playlist-back", app).on_click(cx.listener(|app, _, _, cx| {
+                        app.store.selected_playlist = None;
+                        app.store.selected_playlist_id = None;
+                        app.store.confirm_delete_playlist_id = None;
+                        cx.notify();
+                    })),
+                ))
             })
             .child(head(
                 TrackList::Playlist,
@@ -522,6 +522,7 @@ pub(super) fn local(
                 format!("library-playlist-tracks-{}", playlist.id),
                 app,
                 ui,
+                window,
                 cx,
             ))
     });
@@ -532,7 +533,7 @@ pub(super) fn local(
         ),
         cx,
     );
-    page(split, picker, open, hint)
+    page(content, picker, open, hint)
 }
 
 pub(super) fn cloud(
@@ -581,16 +582,12 @@ pub(super) fn cloud(
     );
     let open = chosen.map(|_| {
         let detail = div().when(!split, |detail| {
-            detail.child(
-                div().flex().child(
-                    back_button("cloud-playlist-back", app).on_click(cx.listener(
-                        |app, _, _, cx| {
-                            crate::navigation::clear_cloud_playlist(&mut app.store);
-                            cx.notify();
-                        },
-                    )),
-                ),
-            )
+            detail.child(div().flex().ml(px(-space::S)).child(
+                back_button("cloud-playlist-back", app).on_click(cx.listener(|app, _, _, cx| {
+                    crate::navigation::clear_cloud_playlist(&mut app.store);
+                    cx.notify();
+                })),
+            ))
         });
         match store.cloud_playlist() {
             Some(playlist) => {
@@ -603,6 +600,7 @@ pub(super) fn cloud(
                         format!("library-cloud-playlist-{}", playlist.id),
                         app,
                         ui,
+                        window,
                         cx,
                     ))
             }
@@ -613,7 +611,7 @@ pub(super) fn cloud(
         store.t("Select a playlist", "プレイリストを選択してください"),
         cx,
     );
-    page(split, picker, open, hint)
+    page(content, picker, open, hint)
 }
 
 pub(crate) fn update_playlist(app: &mut UltraFastApp, playlist: Playlist) {

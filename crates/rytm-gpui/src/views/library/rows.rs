@@ -6,7 +6,7 @@
 use gpui::{
     AnyElement, App, Div, ElementId, Entity, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    div, img, prelude::FluentBuilder as _, px, rgb, uniform_list,
+    Window, div, img, prelude::FluentBuilder as _, px, relative, rgb, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
@@ -17,14 +17,16 @@ use rytm_core::{PlaylistPlace, Track};
 
 use super::{
     AppCx, LibraryUi, Start, like_pending,
-    listing::{self, Listing, Order},
+    listing::{self, Listing, Order, Orders},
     playlists::{PLAYLIST_SPLIT_WIDTH, picker_width},
     render_active_waveform_pill, resolve_active_track_pill, set_liked,
 };
 use crate::{
     app::{ControlAction, UltraFastApp},
     components::{
-        names::artist_names,
+        names::{album_name, artist_names},
+        page::{PageFrame, space},
+        parts::{CONTROL, LENGTH, OUTSET, ROW_COVER, corners},
         track_menu::{TrackMenuExt as _, TrackPlace, track_menu_button},
     },
     http_client::track_cover_url,
@@ -32,7 +34,6 @@ use crate::{
     icons::{IconName, icon},
     state::{AppStore, MusicView},
     views::{
-        catalog::SONGS_WIDTH,
         home::{
             queue_track,
             queueing::QueueAction,
@@ -46,7 +47,8 @@ use crate::{
 const ROW_GROUP: &str = "library-row";
 const BUTTON: f32 = 28.0;
 const ROW_GAP: f32 = 4.0;
-const COVER: f32 = 40.0;
+/// Play next, add to the end, like, and the menu.
+const BUTTONS_WIDTH: f32 = 4.0 * BUTTON + 3.0 * ROW_GAP;
 
 /// A track list of the library. Each page shows at most one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -96,27 +98,42 @@ impl TrackList {
     }
 }
 
-/// What a row has room for.
-#[derive(Clone, Copy)]
+/// What a row has room for, and where its columns stand. The headings above the list read the same
+/// values, so each stands over what it orders.
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct RowLayout {
     scale: f32,
     show_duration: bool,
     show_waveform: bool,
+    show_album: bool,
+    /// The artist has a column of its own instead of the line under the title.
+    show_artist: bool,
 }
+
+/// The share of a row that the artist and the album take when they have columns.
+const ARTIST_SHARE: f32 = 0.22;
+const ALBUM_SHARE: f32 = 0.24;
 
 impl RowLayout {
     fn new(list: TrackList, content: f32, scale: f32) -> Self {
-        let picker = if list.is_playlist() && content >= PLAYLIST_SPLIT_WIDTH {
-            picker_width(content) + 16.0
+        let frame = PageFrame::new(content);
+        let width = if list.is_playlist() && content >= PLAYLIST_SPLIT_WIDTH {
+            frame.column - picker_width(content) - frame.gutter
         } else {
-            0.0
+            frame.column
         };
-        let width = content - 32.0 - picker;
         Self {
             scale,
             show_duration: width >= 400.0,
             show_waveform: width >= 480.0,
+            show_album: width >= 720.0,
+            show_artist: width >= 1_040.0,
         }
+    }
+
+    /// The headings stand over columns once there are any beside the title.
+    fn has_columns(&self) -> bool {
+        self.show_album
     }
 }
 
@@ -308,71 +325,217 @@ fn list_row(
     );
     let press = listing.clone();
     let row = div()
-        .h(px(46.) + row_padding(app) * 2.0)
+        .h(px(ROW_COVER) + row_padding(app) * 2.0)
         .w_full()
-        .max_w(px(SONGS_WIDTH))
-        .px_2()
-        .rounded(px(6.0))
+        .px(px(OUTSET))
+        .rounded(px(corners(&palette).control))
         .border_1()
         .border_color(gpui::transparent_black())
         .flex()
         .items_center()
         .gap(px(ROW_GAP))
-        .when(loaded, |row| {
-            row.border_color(accent.alpha(0.32)).bg(accent.alpha(0.08))
-        });
+        .when(loaded, |row| row.bg(accent.alpha(0.12)));
+    let secondary = rgb(palette.secondary_text);
+    let artist = (!track.artist.is_empty()).then(|| {
+        let names = artist_names(("lib-artist", index), track, cx);
+        if layout.show_artist {
+            names.text_sm().text_color(secondary)
+        } else {
+            names.text_xs().text_color(muted)
+        }
+    });
+    let (own_column, under_title) = if layout.show_artist {
+        (artist, None)
+    } else {
+        (None, artist)
+    };
     pressable(row, ("library-row", index), ROW_GROUP, name, app, cx)
         .on_click(cx.listener(move |app, _, _, cx| press_row(app, list, &press, index, cx)))
         .child(pressable_cover(
             ROW_GROUP,
             track,
-            COVER,
+            ROW_COVER,
             layout.scale,
             app,
             cx,
         ))
         .child(
+            // What moves with the music stands behind the title, so no column does.
             div()
                 .flex_1()
                 .min_w_0()
-                .pl_2()
+                .px(px(space::S))
+                .flex()
+                .items_center()
+                .gap(px(space::S))
                 .child(
                     div()
-                        .truncate()
-                        .when(loaded, |title| title.text_color(accent))
-                        .child(track.title.clone()),
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .when(loaded, |title| title.text_color(accent))
+                                .child(track.title.clone()),
+                        )
+                        .children(under_title),
                 )
-                .when(!track.artist.is_empty(), |text| {
-                    text.child(
-                        artist_names(("lib-artist", index), track, cx)
-                            .text_xs()
-                            .text_color(muted),
-                    )
+                .when(loaded && layout.show_waveform, |title| {
+                    let pill = resolve_active_track_pill(
+                        &track.id,
+                        track.duration_ms,
+                        app,
+                        cx.reduce_motion(),
+                    );
+                    title.child(render_active_waveform_pill(
+                        ("lib-wf-pill", index),
+                        "lib-wf-sparkline",
+                        "lib-wf-micro-bars",
+                        pill,
+                        &palette,
+                    ))
                 }),
         )
-        .when(loaded && layout.show_waveform, |row| {
-            let pill =
-                resolve_active_track_pill(&track.id, track.duration_ms, app, cx.reduce_motion());
-            row.child(render_active_waveform_pill(
-                ("lib-wf-pill", index),
-                "lib-wf-sparkline",
-                "lib-wf-micro-bars",
-                pill,
-                &palette,
-            ))
+        .when(layout.show_artist, |row| {
+            row.child(column(ARTIST_SHARE).children(own_column))
         })
-        .when(layout.show_duration && track.duration_ms > 0, |row| {
-            row.child(div().px_2().text_xs().text_color(muted).child(format!(
-                "{}:{:02}",
-                track.duration_ms / 60_000,
-                track.duration_ms / 1_000 % 60,
-            )))
+        .when(layout.show_album, |row| {
+            row.child(
+                column(ALBUM_SHARE)
+                    .text_sm()
+                    .text_color(secondary)
+                    .children(album_name(("lib-album", index), track, cx)),
+            )
+        })
+        .when(layout.show_duration, |row| {
+            row.child(
+                length_cell()
+                    .text_color(muted)
+                    .when(track.duration_ms > 0, |cell| {
+                        cell.child(format!(
+                            "{}:{:02}",
+                            track.duration_ms / 60_000,
+                            track.duration_ms / 1_000 % 60,
+                        ))
+                    }),
+            )
         })
         .child(queue_button("library-next", QueueAction::PlayNext))
         .child(queue_button("library-queue", QueueAction::AddToEnd))
         .child(like)
         .child(menu)
         .track_menu(track, place, app, cx)
+}
+
+/// A column beside the title. Its text starts where its heading starts.
+fn column(share: f32) -> Div {
+    div()
+        .w(relative(share))
+        .flex_none()
+        .min_w_0()
+        .pr(px(space::S))
+}
+
+/// The length of a song. It keeps some distance from the buttons behind it.
+fn length_cell() -> Div {
+    div()
+        .w(px(LENGTH))
+        .mr(px(space::S))
+        .flex_none()
+        .text_xs()
+        .text_right()
+}
+
+/// The buttons that order the list, each over the column it orders. Where a list has only one
+/// column, they stand together at its end.
+fn headings(orders: Orders, layout: RowLayout, app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+    let line = div()
+        .flex_none()
+        .h(px(CONTROL))
+        .px(px(OUTSET))
+        .flex()
+        .items_center()
+        .gap(px(ROW_GAP));
+    if !layout.has_columns() {
+        return line
+            .justify_end()
+            .child(orders.source)
+            .child(orders.title)
+            .child(orders.artist)
+            .child(orders.duration);
+    }
+    // A button keeps room around its words. Moved out by that room, the words stand on the line.
+    let words_on_the_line = |button: Button| div().flex().ml(px(-space::S)).child(button);
+    let (own_column, beside_title) = if layout.show_artist {
+        (Some(orders.artist), None)
+    } else {
+        (None, Some(orders.artist))
+    };
+    line.child(div().w(px(ROW_COVER)).flex_none())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(px(space::S))
+                .flex()
+                .child(words_on_the_line(orders.title))
+                .children(beside_title),
+        )
+        .children(own_column.map(|artist| column(ARTIST_SHARE).child(words_on_the_line(artist))))
+        .child(
+            column(ALBUM_SHARE)
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(app.store.t("Album", "アルバム")),
+        )
+        .child(
+            // As wide as its column. Its words end where the lengths end.
+            length_cell()
+                .flex()
+                .justify_end()
+                .child(div().flex_none().mr(px(-space::S)).child(orders.duration)),
+        )
+        .child(
+            div()
+                .w(px(BUTTONS_WIDTH))
+                .flex_none()
+                .flex()
+                .justify_end()
+                .child(orders.source),
+        )
+}
+
+/// What there is to say about a whole list: how many songs, and how long they last. Nothing for
+/// an empty one.
+pub(super) fn summary(
+    list: TrackList,
+    app: &UltraFastApp,
+    ui: &Entity<LibraryUi>,
+    cx: &mut AppCx<'_>,
+) -> Option<String> {
+    let (listing, _) = listed(list, app, ui, cx);
+    (listing.total() > 0).then(|| listing.summary(app.store.locale))
+}
+
+/// The songs of `list` in the order and under the filter the listener chose.
+fn listed(
+    list: TrackList,
+    app: &UltraFastApp,
+    ui: &Entity<LibraryUi>,
+    cx: &mut AppCx<'_>,
+) -> (Listing, Order) {
+    ui.update(cx, |state, cx| {
+        let query = if list.is_liked() {
+            state.filter.read(cx).value()
+        } else {
+            SharedString::default()
+        };
+        let order = state.orders.get(&list).copied().unwrap_or_default();
+        let listing = state.listing.sync(list.tracks(&app.store), &query, order);
+        (listing, order)
+    })
 }
 
 /// The track list `list`: the buttons that order it and its rows in the chosen order. The rows
@@ -382,18 +545,11 @@ pub(super) fn track_list(
     list_id: impl Into<SharedString>,
     app: &UltraFastApp,
     ui: &Entity<LibraryUi>,
+    window: &Window,
     cx: &mut AppCx<'_>,
 ) -> Div {
-    let (listing, order, scroll) = ui.update(cx, |state, cx| {
-        let query = if list.is_liked() {
-            state.filter.read(cx).value()
-        } else {
-            SharedString::default()
-        };
-        let order = state.orders.get(&list).copied().unwrap_or_default();
-        let listing = state.listing.sync(list.tracks(&app.store), &query, order);
-        (listing, order, state.scroll(list).clone())
-    });
+    let (listing, order) = listed(list, app, ui, cx);
+    let scroll = ui.read(cx).scroll(list).clone();
     if listing.is_empty() {
         return empty_list(list, listing.total() > 0, app, ui, cx);
     }
@@ -409,17 +565,18 @@ pub(super) fn track_list(
             });
         }
     };
-    // A playlist says its count and length under its name.
-    let header = listing::header(app, &listing, !list.is_playlist(), order, pick, cx);
+    let layout = RowLayout::new(list, app.content_width(window), window.scale_factor());
+    let headings = headings(listing::orders(app, order, pick, cx), layout, app, cx);
     let count = listing.len();
     div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .w_full()
-        .gap_2()
-        .child(header.w_full().max_w(px(SONGS_WIDTH)))
+        // The rows reach beyond the page by what they keep free inside.
+        .mx(px(-OUTSET))
+        .gap(px(space::XS))
+        .child(headings)
         .child(
             div()
                 .relative()
@@ -561,7 +718,10 @@ mod tests {
     use super::*;
     use crate::{
         state::tests::test_store,
-        views::library::listing::{Column, Direction, ListingCache},
+        views::library::{
+            WAVEFORM_PILL_WIDTH,
+            listing::{Column, Direction, ListingCache},
+        },
     };
 
     #[test]
@@ -603,13 +763,49 @@ mod tests {
     fn narrow_rows_leave_room_for_the_title_and_every_button() {
         for content in [300.0, 320.0, 340.0] {
             let row = RowLayout::new(TrackList::Liked, content, 1.0);
-            assert!(!row.show_duration && !row.show_waveform);
-            let padding = 32.0 + 16.0 + 2.0 + 8.0;
-            let title = content - padding - COVER - 4.0 * BUTTON - 5.0 * ROW_GAP;
+            assert!(!row.show_duration && !row.show_waveform && !row.has_columns());
+            // The row's padding lies outside of the page; its edge and the title's room do not.
+            let page = PageFrame::new(content).column - 2.0 - space::S;
+            let title = page - space::S - ROW_COVER - BUTTONS_WIDTH - 2.0 * ROW_GAP;
             assert!(title >= 68.0, "{content}px leaves the title {title}px");
         }
         let split = RowLayout::new(TrackList::Playlist, PLAYLIST_SPLIT_WIDTH, 1.0);
         assert!(split.show_duration && !split.show_waveform);
         assert!(RowLayout::new(TrackList::Playlist, 1_000.0, 1.0).show_waveform);
+    }
+
+    #[test]
+    fn a_wider_list_only_gains_columns_and_every_title_keeps_its_room() {
+        for list in [TrackList::Liked, TrackList::Playlist] {
+            let mut before = RowLayout::new(list, 300.0, 1.0);
+            for content in 301..=3_000 {
+                let content = content as f32;
+                let row = RowLayout::new(list, content, 1.0);
+                // Beside the open playlist stands the list of playlists, which takes room at once.
+                if !(list.is_playlist() && content == PLAYLIST_SPLIT_WIDTH) {
+                    assert!(row.show_album >= before.show_album, "{content}px");
+                    assert!(row.show_artist >= before.show_artist, "{content}px");
+                }
+                if row.has_columns() {
+                    let frame = PageFrame::new(content);
+                    let picker = if list.is_playlist() {
+                        picker_width(content) + frame.gutter
+                    } else {
+                        0.0
+                    };
+                    let width = frame.column - picker;
+                    let shares = ALBUM_SHARE + if row.show_artist { ARTIST_SHARE } else { 0.0 };
+                    let title = width * (1.0 - shares)
+                        - ROW_COVER
+                        - BUTTONS_WIDTH
+                        - LENGTH
+                        - WAVEFORM_PILL_WIDTH
+                        - 4.0 * space::S
+                        - 5.0 * ROW_GAP;
+                    assert!(title >= 200.0, "{content}px leaves the title {title}px");
+                }
+                before = row;
+            }
+        }
     }
 }

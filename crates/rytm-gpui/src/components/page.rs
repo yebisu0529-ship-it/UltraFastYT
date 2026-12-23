@@ -98,7 +98,7 @@ impl PageFrame {
         )
     }
 
-    const LARGEST_CARD: f32 = 288.0;
+    const LARGEST_CARD: f32 = 320.0;
 
     /// Like [`Self::cards`], for the only cards of a page. When there are fewer than would fit, they
     /// share the row, but none becomes larger than a cover should be.

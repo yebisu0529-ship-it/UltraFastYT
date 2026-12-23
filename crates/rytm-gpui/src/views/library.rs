@@ -13,7 +13,7 @@ use gpui::{
     Window, div, px, rgb,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Selectable, Sizable, StyledExt,
+    ActiveTheme, Disableable, Selectable, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
 };
@@ -22,7 +22,12 @@ use rytm_server::{BackendError, EnqueueRequest};
 
 use crate::{
     app::{ControlAction, UltraFastApp},
-    components::{loading, waveform},
+    components::{
+        loading,
+        page::{PageFrame, PageHeader, space},
+        parts::segments,
+        waveform,
+    },
     i18n::Text,
     icons::IconName,
     state::{IndexedWaveform, LibrarySource, LibraryTab, WaveformFrameSample},
@@ -437,7 +442,13 @@ fn filter_label(app: &UltraFastApp) -> &'static str {
     app.store.t("Filter liked songs", "高評価した曲を絞り込む")
 }
 
-fn liked(list: TrackList, app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &mut AppCx<'_>) -> Div {
+fn liked(
+    list: TrackList,
+    app: &UltraFastApp,
+    ui: &Entity<LibraryUi>,
+    window: &Window,
+    cx: &mut AppCx<'_>,
+) -> Div {
     let filter = Input::new(&ui.read(cx).filter)
         .cleanable(true)
         .aria_label(filter_label(app));
@@ -458,9 +469,9 @@ fn liked(list: TrackList, app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &mut A
         .flex_col()
         .flex_1()
         .min_h_0()
-        .gap_3()
+        .gap(px(space::M))
         .child(head)
-        .child(track_list(list, id, app, ui, cx))
+        .child(track_list(list, id, app, ui, window, cx))
 }
 
 fn sign_in_card(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
@@ -496,47 +507,37 @@ fn source_switch(
     cx: &AppCx<'_>,
 ) -> Div {
     let palette = app.active_palette();
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap_0p5()
-        .p_0p5()
-        .rounded_md()
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(rgb(palette.well).alpha(0.78))
-        .children(
-            [
-                (
-                    LibrarySource::Device,
-                    app.store.t("Local", "端末"),
-                    app.store
-                        .t("Library on this device", "この端末のライブラリ"),
-                ),
-                (
-                    LibrarySource::YouTubeMusic,
-                    "YT Music",
-                    app.store
-                        .t("Your YouTube Music library", "YouTube Music のライブラリ"),
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(index, (side, label, hint))| {
-                let selected = side == source;
-                action(("library-source", index), label)
-                    .selected(selected)
-                    .toggled(selected)
-                    .when(selected, |side| side.text_color(rgb(palette.accent)))
-                    .tooltip(hint)
-                    .accessibility_label(hint)
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        app.store.confirm_delete_playlist_id = None;
-                        app.dispatch(ControlAction::LibraryTab(tab.from_source(side)), window, cx);
-                    }))
-            }),
-        )
+    segments(&palette).children(
+        [
+            (
+                LibrarySource::Device,
+                app.store.t("Local", "端末"),
+                app.store
+                    .t("Library on this device", "この端末のライブラリ"),
+            ),
+            (
+                LibrarySource::YouTubeMusic,
+                "YT Music",
+                app.store
+                    .t("Your YouTube Music library", "YouTube Music のライブラリ"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (side, label, hint))| {
+            let selected = side == source;
+            action(("library-source", index), label)
+                .selected(selected)
+                .toggled(selected)
+                .when(selected, |side| side.text_color(rgb(palette.accent)))
+                .tooltip(hint)
+                .accessibility_label(hint)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.store.confirm_delete_playlist_id = None;
+                    app.dispatch(ControlAction::LibraryTab(tab.from_source(side)), window, cx);
+                }))
+        }),
+    )
 }
 
 #[derive(Default)]
@@ -715,7 +716,9 @@ pub fn render(
     // The page may be from before a change of language.
     let filter = ui.read(cx).filter.clone();
     if filter.read(cx).presentation().placeholder() != filter_label {
-        filter.update(cx, |filter, cx| filter.set_placeholder(filter_label, window, cx));
+        filter.update(cx, |filter, cx| {
+            filter.set_placeholder(filter_label, window, cx)
+        });
     }
     refresh(app, &ui, cx);
     crate::navigation::refresh_cloud_playlist(app, cx);
@@ -728,12 +731,22 @@ pub fn render(
         LibraryTab::Cache => app.store.t("Audio cache", "音声キャッシュ"),
     };
     let refresh_label = app.store.t("Refresh", "更新");
-    let border = cx.theme().border;
+    let frame = PageFrame::new(app.content_width(window));
     let loading = ui.read(cx).loading;
     let palette = app.active_palette();
     let signed_out =
         tab.source() == Some(LibrarySource::YouTubeMusic) && !app.store.account.signed_in;
     let is_virtualized = !loading && !signed_out && tab.source().is_some();
+    // How many songs there are, and how long they last, is what there is to say about a list.
+    let listed = match tab {
+        _ if loading || signed_out => None,
+        LibraryTab::Liked => Some(TrackList::Liked),
+        LibraryTab::CloudLiked => Some(TrackList::CloudLiked),
+        LibraryTab::History => Some(TrackList::History),
+        LibraryTab::CloudHistory => Some(TrackList::CloudHistory),
+        _ => None,
+    }
+    .and_then(|list| rows::summary(list, app, &ui, cx));
     let is_ja = app.store.t("", "1") == "1";
     let body = if loading {
         let sub = loading::rotating_message(
@@ -746,7 +759,6 @@ pub fn render(
         );
         div()
             .flex_1()
-            .p_6()
             .flex()
             .flex_col()
             .gap_4()
@@ -770,18 +782,24 @@ pub fn render(
     } else {
         match tab {
             _ if signed_out => sign_in_card(app, cx),
-            LibraryTab::Liked => liked(TrackList::Liked, app, &ui, cx),
-            LibraryTab::CloudLiked => liked(TrackList::CloudLiked, app, &ui, cx),
+            LibraryTab::Liked => liked(TrackList::Liked, app, &ui, window, cx),
+            LibraryTab::CloudLiked => liked(TrackList::CloudLiked, app, &ui, window, cx),
             LibraryTab::Playlists => playlists::local(app, &ui, window, cx),
             LibraryTab::CloudPlaylists => playlists::cloud(app, &ui, window, cx),
-            LibraryTab::History => {
-                track_list(TrackList::History, "library-history-list", app, &ui, cx)
-            }
+            LibraryTab::History => track_list(
+                TrackList::History,
+                "library-history-list",
+                app,
+                &ui,
+                window,
+                cx,
+            ),
             LibraryTab::CloudHistory => track_list(
                 TrackList::CloudHistory,
                 "library-cloud-history",
                 app,
                 &ui,
+                window,
                 cx,
             ),
             LibraryTab::Stats => stats::page(app, window, cx),
@@ -796,41 +814,30 @@ pub fn render(
         .flex_col()
         .child(
             div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_1()
-                .px_4()
-                .py_3()
-                .border_b_1()
-                .border_color(border)
+                .flex_none()
+                .px(px(frame.margin))
+                .pt(px(frame.top))
+                .pb(px(frame.lead))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_lg()
-                        .font_semibold()
-                        .text_color(rgb(palette.foreground))
-                        .child(title),
-                )
-                .when_some(tab.source(), |row, source| {
-                    row.child(source_switch(app, tab, source, cx))
-                })
-                .child(
-                    Button::new("library-refresh")
-                        .small()
-                        .ghost()
-                        .icon(IconName::RefreshCw)
-                        .tooltip(refresh_label)
-                        .accessibility_label(refresh_label)
-                        .disabled(loading)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            ui.update(cx, |state, cx| {
-                                state.loaded = None;
-                                cx.notify();
-                            })
-                        })),
+                    PageHeader::new(title, &palette)
+                        .line(listed)
+                        .when_some(tab.source(), |header, source| {
+                            header.action(source_switch(app, tab, source, cx))
+                        })
+                        .action(
+                            Button::new("library-refresh")
+                                .ghost()
+                                .icon(IconName::RefreshCw)
+                                .tooltip(refresh_label)
+                                .accessibility_label(refresh_label)
+                                .disabled(loading)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    ui.update(cx, |state, cx| {
+                                        state.loaded = None;
+                                        cx.notify();
+                                    })
+                                })),
+                        ),
                 ),
         )
         .child(
@@ -840,7 +847,8 @@ pub fn render(
                 .min_h_0()
                 .when(!is_virtualized, |view| view.overflow_y_scroll())
                 .when(is_virtualized, |view| view.flex().flex_col())
-                .p_4()
+                .px(px(frame.margin))
+                .pb(px(space::L))
                 .child(body),
         )
         .when_some(

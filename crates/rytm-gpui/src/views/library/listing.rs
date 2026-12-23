@@ -14,9 +14,9 @@ use std::{
     rc::Rc,
 };
 
-use gpui::{App, Div, ParentElement, Styled, div};
+use gpui::App;
 use gpui_component::{
-    ActiveTheme, Selectable, Sizable,
+    Selectable, Sizable,
     button::{Button, ButtonVariants},
 };
 use rytm_core::Track;
@@ -346,16 +346,21 @@ impl ListingCache {
     }
 }
 
-/// The line above a track list: its count and total length unless the page already says them, and
-/// the buttons that order it. `pick` receives the order a pressed button asks for.
-pub(super) fn header(
+/// The buttons that order a track list: its own order first, then its columns. `pick` receives the
+/// order a pressed button asks for.
+pub(super) struct Orders {
+    pub source: Button,
+    pub title: Button,
+    pub artist: Button,
+    pub duration: Button,
+}
+
+pub(super) fn orders(
     app: &UltraFastApp,
-    listing: &Listing,
-    summary: bool,
     order: Order,
     pick: impl Fn(Order, &mut App) + Clone + 'static,
     cx: &AppCx<'_>,
-) -> Div {
+) -> Orders {
     let locale = app.store.locale;
     let choice = |index: usize, label: String, hint: String, selected: bool, next: Order| {
         let pick = pick.clone();
@@ -380,40 +385,22 @@ pub(super) fn header(
         order == Order::Source,
         Order::Source,
     );
-    let columns = Column::ALL.into_iter().enumerate().map(|(index, column)| {
+    let [title, artist, duration] = Column::ALL.map(|column| {
         let direction = order.direction(column);
         choice(
-            index + 1,
+            column as usize + 1,
             column.label(direction, locale),
             column.hint(direction, locale),
             direction.is_some(),
             order.pressed(column),
         )
     });
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_x_3()
-        .gap_y_1()
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .children(summary.then(|| listing.summary(locale))),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_1()
-                .child(source)
-                .children(columns),
-        )
+    Orders {
+        source,
+        title,
+        artist,
+        duration,
+    }
 }
 
 #[cfg(test)]
