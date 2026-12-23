@@ -895,7 +895,11 @@ mod tests {
         let bench = open_bench();
         bench
             .backend
-            .enqueue(list(&["one", "two", "three", "four"]))
+            .enqueue(EnqueueRequest {
+                // The last song of a queue may end in the burst, and then silence is right.
+                repeat: Some(rytm_core::RepeatMode::All),
+                ..list(&["one", "two", "three", "four"])
+            })
             .await
             .unwrap();
         for round in 0..12 {
