@@ -496,10 +496,9 @@ fn render_lines(
         .on_scroll(move |_, _, _| on_scroll_manual_at.set(Some(Instant::now())))
         .child(div().flex_none().h(px(top_spacer_h)))
         .children(lines.iter().map(|line| render_line(line, &style, cx)))
-        .child(div().flex_none().h(px(bottom_spacer_h)))
-        .into_any_element();
+        .child(div().flex_none().h(px(bottom_spacer_h)));
     let resume = browsing.then(|| resume_sync_pill(&p, store, manual_at.clone(), cx));
-    (list, resume)
+    (super::faded_lines(list, &p), resume)
 }
 
 fn line_opacity(line: &ChordChartLineView, pos_ms: u32, browsing: bool) -> f32 {

@@ -29,6 +29,8 @@ use crate::{
     app::{ControlAction, UltraFastApp},
     components::{
         loading, motion, names,
+        page::space,
+        parts::{CONTROL, corners},
         track_menu::{TrackPlace, track_menu_button},
         waveform,
     },
@@ -65,7 +67,8 @@ pub(super) fn tabular_nums() -> FontFeatures {
 }
 
 fn queue_fits_beside_player(viewport_width: f32, immersive: bool) -> bool {
-    !immersive && viewport_width >= crate::components::sidebar::SIDEBAR_WIDTH + 1080.0
+    !immersive
+        && viewport_width >= crate::components::sidebar::SIDEBAR_WIDTH + layout::QUEUE_MIN_WIDTH
 }
 
 pub(crate) fn can_dock_queue(store: &AppStore, window: &Window) -> bool {
@@ -179,13 +182,13 @@ pub fn render(
     }
     let kinetic_hud =
         full_kinetic_focus.then(|| render_kinetic_focus_hud(app, window, cx, track.as_ref()));
-    let queue_panel = inline_queue.then(|| {
+    let queue_panel = (plan.queue_w > 0.0).then(|| {
         div()
             .flex()
             .flex_col()
             .min_h_0()
-            .gap_3()
-            .p_3()
+            .gap(px(space::M))
+            .p(px(space::L))
             .border_1()
             .map(|panel| match glass {
                 Some(mode) => {
@@ -195,13 +198,13 @@ pub fn render(
                     .bg(rgb(p.panel).alpha(0.88))
                     .border_color(rgb(p.border)),
             })
-            .rounded(px(f32::from(p.radius_large)))
-            .w(px(280.0))
+            .rounded(px(corners(&p).panel))
+            .w(px(plan.queue_w))
             .flex_none()
             .child(queue_heading(app, cx))
             .child(render_queue_drawer(app, window, cx))
     });
-    let main_inner = div()
+    let main = div()
         .relative()
         .flex()
         .gap(px(plan.gap()))
@@ -214,27 +217,16 @@ pub fn render(
         })
         .when(full_kinetic_focus, |view| view.w_full().h_full())
         .when(!stacked && !full_kinetic_focus, |view| {
-            view.w(px(container_w)).max_w_full().h_full()
+            view.w(px(container_w)).flex_none().h_full()
         })
         .children(track_panel)
         .child(lyrics)
         .children(kinetic_hud);
-    let main = if stacked {
-        main_inner
-    } else {
-        div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .justify_center()
-            .child(main_inner)
-    };
     let art_alpha = if p.dark { 0.12 } else { 0.06 };
     let (art_alpha, ambient) = match glass {
         Some(GlassMode::Clear) => (art_alpha * 0.5, 0.15),
         Some(GlassMode::Dark) => (art_alpha * 0.5, 0.4),
-        _ => (art_alpha, 1.0),
+        _ => (art_alpha, if p.dark { 1.0 } else { 0.22 }),
     };
     div()
         .relative()
@@ -270,9 +262,10 @@ pub fn render(
                 .id("lyrics-stage")
                 .relative()
                 .size_full()
-                .p(px(stage_pad))
+                .px(px(plan.margin))
+                .py(px(stage_pad))
                 .flex()
-                .gap(px(if inline_queue { 16.0 } else { 0.0 }))
+                .gap(px(plan.gap()))
                 .when(stacked, |view| view.flex_col().overflow_y_scroll())
                 .child(main)
                 .children(queue_panel),
@@ -451,13 +444,15 @@ fn load_chord_chart(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
         return;
     };
     let in_focus = app.store.focus_mode || app.store.fullscreen;
-    let picked_chart = app
-        .store
-        .manual_lyrics_mode_override
-        .as_ref()
-        .is_some_and(|(id, override_focus, mode)| {
-            *id == track_id && *override_focus == in_focus && *mode == LyricsDisplayMode::ChordChart
-        });
+    let picked_chart =
+        app.store
+            .manual_lyrics_mode_override
+            .as_ref()
+            .is_some_and(|(id, override_focus, mode)| {
+                *id == track_id
+                    && *override_focus == in_focus
+                    && *mode == LyricsDisplayMode::ChordChart
+            });
     let transcribe = (lacks_lyrics || picked_chart) && app.store.config.sheetsage.enabled;
     if app.store.chord_chart_request_needed(&track_id, transcribe) {
         app.sync_chord_chart_for_current_track(cx, transcribe);
@@ -608,7 +603,7 @@ fn inline_transport(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl Into
         )
         .child(
             div()
-                .text_size(px(11.0))
+                .text_xs()
                 .font_features(tabular_nums())
                 .text_color(rgb(p.secondary_text))
                 .child(format!("{} / {}", timestamp(pos_ms), timestamp(dur_ms))),
@@ -708,7 +703,7 @@ fn render_track(
         .flex_none()
         .w_full()
         .max_w(px(hero_col_w))
-        .gap(px(14.0))
+        .gap(px(space::M))
         .child(
             div()
                 .flex()
@@ -723,8 +718,8 @@ fn render_track(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(20.0))
-                                .line_height(px(26.0))
+                                .text_size(px(24.0))
+                                .line_height(px(32.0))
                                 .font_semibold()
                                 .truncate()
                                 .child(title),
@@ -763,7 +758,7 @@ fn render_track(
                     view.child(
                         div()
                             .flex()
-                            .text_size(px(13.0))
+                            .text_size(px(14.0))
                             .line_height(px(18.0))
                             .text_color(rgb(p.secondary_text))
                             .child(artists),
@@ -782,8 +777,8 @@ fn render_track(
                                 None => pill.bg(rgb(p.panel)),
                             })
                             .text_color(rgb(p.secondary_text))
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
+                            .text_xs()
+                            .line_height(px(space::L))
                             .px_2()
                             .py(px(2.0))
                             .child(album),
@@ -799,20 +794,13 @@ fn render_track(
                     .relative()
                     .w_full()
                     .h(px(72.0))
-                    .rounded(px(12.0))
+                    .rounded(px(corners(&p).control))
                     .overflow_hidden()
                     .bg(rgb(p.well).alpha(if glass.is_some() { 0.55 } else { 0.75 }))
                     .child(visualizer.analyzer()),
             )
         })
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .justify_center()
-                .gap_1()
-                .children(modes),
-        );
+        .child(div().flex().flex_wrap().gap_1().children(modes));
 
     let hero_stack = div()
         .w(px(hero_col_w))
@@ -820,7 +808,7 @@ fn render_track(
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(14.0))
+        .gap(px(space::M))
         .child(cover_flow)
         .child(meta_and_visualizer);
 
@@ -840,7 +828,7 @@ fn render_track(
         div()
             .id("stage-track")
             .flex_1()
-            .min_w(px(340.0))
+            .min_w_0()
             .h_full()
             .min_h_0()
             .overflow_y_scroll()
@@ -852,8 +840,6 @@ fn render_track(
                     .flex()
                     .flex_col()
                     .items_center()
-                    .justify_center()
-                    .py(px(8.0))
                     .child(hero_stack),
             )
             .into_any_element()
@@ -878,7 +864,7 @@ fn loop_controls(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoEle
                 .flex_none()
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_xs()
                         .text_color(rgb(p.secondary_text))
                         .mr(px(2.0))
                         .child(store.t("A-B", "A-B")),
@@ -950,7 +936,7 @@ fn loop_controls(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoEle
         .when_some(store.ab_a_ms, |view, a| {
             view.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_xs()
                     .font_features(tabular_nums())
                     .text_color(rgb(p.accent))
                     .truncate()
@@ -2771,10 +2757,9 @@ impl<'a> LyricsContent<'a> {
 
 /// Below this lyric-column width the font-size control joins the Adjust row, so the toolbar's
 /// buttons leave room for the source pill.
-const LYRICS_TOOLBAR_ROOMY_W: f32 = 460.0;
-const LYRICS_TOOLBAR_TITLE_W: f32 = 560.0;
+const LYRICS_TOOLBAR_ROOMY_W: f32 = 380.0;
 /// Below this width the mode switch takes a row of its own, under the pill and buttons.
-const LYRICS_TOOLBAR_ONE_ROW_W: f32 = 390.0;
+const LYRICS_TOOLBAR_ONE_ROW_W: f32 = 600.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LyricsToolbarPlan {
@@ -2842,7 +2827,7 @@ fn lyrics_action(
         .border_1()
         .border_color(accent.alpha(if selected { 0.45 } else { 0.0 }))
         .bg(accent.alpha(if selected { 0.22 } else { 0.12 }))
-        .text_size(px(11.0))
+        .text_xs()
         .font_semibold()
         .whitespace_nowrap()
         .text_color(accent)
@@ -2913,14 +2898,14 @@ fn lyrics_panel(
         .flex_col()
         .min_w_0()
         .min_h_0()
-        .p(px(if is_kinetic { 8.0 } else { 14.0 }))
+        .p(px(if is_kinetic { space::S } else { space::L }))
         .map(|view| match fit {
             LyricsFit::Column => view.w(px(lyrics_col_w)).min_w(px(280.0)).flex_none(),
             LyricsFit::Stage => view.flex_1().w_full(),
             LyricsFit::Below { height } => view.flex_none().w_full().h(px(height)),
             LyricsFit::Rest { min_h } => view.flex_1().w_full().min_h(px(min_h)),
         })
-        .rounded(px(f32::from(p.radius_large).max(10.0)))
+        .rounded(px(corners(p).panel))
         .border_1()
         .map(|panel| match glass {
             Some(mode) => {
@@ -3015,7 +3000,7 @@ fn render_lyrics(
         .flatten();
     let source_pill = source_bundle.map(|bundle| {
         let spec = source_pill_spec(store, &p, bundle, timed.is_some());
-        let short_source = lyrics_col_w < 390.0;
+        let short_source = lyrics_col_w < 420.0 || (lyrics_col_w < 640.0 && !plan.mode_row);
         let tooltip = match spec.tooltip {
             Some(hint) if short_source => {
                 Some(SharedString::from(format!("{} · {hint}", spec.label)))
@@ -3054,7 +3039,7 @@ fn render_lyrics(
             .child(
                 div()
                     .min_w_0()
-                    .text_size(px(11.0))
+                    .text_xs()
                     .font_medium()
                     .text_color(rgb(spec.text_color))
                     .truncate()
@@ -3082,7 +3067,7 @@ fn render_lyrics(
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(11.0))
+            .text_xs()
             .font_features(tabular_nums())
             .text_color(rgb(if disabled { p.muted_text } else { p.foreground }))
             .when(!disabled, |el| {
@@ -3167,7 +3152,7 @@ fn render_lyrics(
         .bg(rgb(p.accent).alpha(if full_bleed { 0.12 } else { 0.16 }))
         .border_1()
         .border_color(rgb(p.accent).alpha(if full_bleed { 0.30 } else { 0.45 }))
-        .text_size(px(11.0))
+        .text_xs()
         .font_semibold()
         .text_color(rgb(p.accent))
         .whitespace_nowrap()
@@ -3246,7 +3231,7 @@ fn render_lyrics(
                 })
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_xs()
                         .font_semibold()
                         .font_features(tabular_nums())
                         .text_color(rgb(if offset_ms == 0 {
@@ -3264,7 +3249,7 @@ fn render_lyrics(
         .flex()
         .flex_none()
         .items_center()
-        .h(px(24.0))
+        .h(px(if full_bleed { space::XL } else { CONTROL }))
         .rounded_full()
         .when(!full_bleed, |el| {
             el.bg(rgb(p.well).alpha(0.7))
@@ -3286,12 +3271,12 @@ fn render_lyrics(
                     .into();
                     div()
                         .id(("stage-font", ix))
-                        .w(px(22.0))
+                        .w(px(if full_bleed { 22.0 } else { 28.0 }))
                         .h_full()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(11.0))
+                        .text_xs()
                         .font_medium()
                         .text_color(rgb(p.secondary_text))
                         .cursor_pointer()
@@ -3313,7 +3298,7 @@ fn render_lyrics(
         .flex()
         .flex_none()
         .items_center()
-        .h(px(24.0))
+        .h(px(if full_bleed { space::XL } else { CONTROL }))
         .rounded_full()
         .when(!full_bleed, |el| {
             el.bg(rgb(p.well).alpha(0.7))
@@ -3368,7 +3353,7 @@ fn render_lyrics(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(11.0))
+                    .text_xs()
                     .font_weight(if selected {
                         FontWeight::SEMIBOLD
                     } else {
@@ -3409,7 +3394,7 @@ fn render_lyrics(
         .ghost()
         .small()
         .compact()
-        .size(px(24.0))
+        .size(px(28.0))
         .rounded_full()
         .when(store.focus_mode && !full_bleed, Button::primary)
         .icon(
@@ -3418,7 +3403,7 @@ fn render_lyrics(
             } else {
                 IconName::Maximize2
             })
-            .size(px(13.0)),
+            .size(px(14.0)),
         )
         .accessibility_label(focus_label)
         .tooltip(focus_label)
@@ -3438,10 +3423,17 @@ fn render_lyrics(
         .ghost()
         .small()
         .compact()
-        .size(px(24.0))
+        .h(px(28.0))
+        .map(|button| {
+            if !full_bleed && !can_dock_queue(store, window) && lyrics_col_w >= 420.0 {
+                button.label(store.t("Queue", "再生キュー"))
+            } else {
+                button.w(px(28.0))
+            }
+        })
         .rounded_full()
         .when(queue_visible(store, window), Button::primary)
-        .icon(icon(IconName::ListMusic).size(px(13.0)))
+        .icon(icon(IconName::ListMusic).size(px(14.0)))
         .accessibility_label(queue_label)
         .tooltip(queue_label)
         .on_click(cx.listener(|app, _, window, cx| {
@@ -3552,12 +3544,12 @@ fn render_lyrics(
                 .map(|el| match badge {
                     Some(label) => el.child(
                         div()
-                            .text_size(px(11.0))
+                            .text_xs()
                             .font_semibold()
                             .font_features(tabular_nums())
                             .child(label),
                     ),
-                    None => el.child(icon(IconName::SlidersHorizontal).size(px(13.0))),
+                    None => el.child(icon(IconName::SlidersHorizontal).size(px(14.0))),
                 })
         });
         let (font_in_bar, font_in_adjust) = if plan.font_in_bar() {
@@ -3602,15 +3594,15 @@ fn render_lyrics(
             .flex()
             .flex_col()
             .flex_none()
-            .gap(px(6.0))
-            .mb(px(8.0))
+            .gap(px(space::S))
+            .mb(px(space::L))
             .child(
                 div()
                     .id("stage-lyrics-toolbar")
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .h(px(30.0))
+                    .gap(px(space::S))
+                    .h(px(CONTROL))
                     .child(
                         div()
                             .flex()
@@ -3619,11 +3611,11 @@ fn render_lyrics(
                             .items_center()
                             .gap(px(6.0))
                             .overflow_hidden()
-                            .when(lyrics_col_w >= LYRICS_TOOLBAR_TITLE_W, |left| {
+                            .when(!plan.compact, |left| {
                                 left.child(
                                     div()
                                         .flex_none()
-                                        .text_size(px(13.0))
+                                        .text_size(px(16.0))
                                         .font_semibold()
                                         .child(title),
                                 )
@@ -3916,7 +3908,7 @@ fn render_lyrics(
                                     .group_hover("lyric-row", |s| s.opacity(1.0))
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_xs()
                                             .font_features(tabular_nums())
                                             .text_color(rgb(p.muted_text))
                                             .child(timestamp(time)),
@@ -3969,7 +3961,8 @@ fn render_lyrics(
             div()
                 .flex_none()
                 .px(px(10.0))
-                .py(px(6.0))
+                .pt(px(space::XL))
+                .pb(px(space::XXXL))
                 .whitespace_normal()
                 .text_size(px(17.0 * scale))
                 .line_height(px(27.0 * scale))
@@ -4076,9 +4069,42 @@ fn render_lyrics(
         false,
         glass_mode(app),
         toolbar,
-        lines.into_any_element(),
+        if matches!(content, LyricsContent::Timed(_) | LyricsContent::Plain(_)) {
+            faded_lines(lines, &p)
+        } else {
+            lines.into_any_element()
+        },
         resume_sync,
     )
+}
+
+fn faded_lines(list: Stateful<Div>, p: &RytmThemePalette) -> AnyElement {
+    let panel = Hsla::from(rgb(p.panel));
+    let clear = panel.opacity(0.0);
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .child(list)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .w_full()
+                .h(px(space::XL))
+                .bg(gradient(180.0, panel, clear)),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom_0()
+                .w_full()
+                .h(px(space::XXXL))
+                .bg(gradient(180.0, clear, panel)),
+        )
+        .into_any_element()
 }
 
 fn resume_sync_pill(
@@ -4101,7 +4127,7 @@ fn resume_sync_pill(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.0))
+        .text_xs()
         .font_semibold()
         .text_color(rgb(p.accent))
         .cursor_pointer()
@@ -4284,10 +4310,10 @@ mod tests {
 
     #[test]
     fn queue_uses_a_drawer_in_narrow_and_immersive_players() {
-        let threshold = crate::components::sidebar::SIDEBAR_WIDTH + 1080.0;
+        let threshold = crate::components::sidebar::SIDEBAR_WIDTH + layout::QUEUE_MIN_WIDTH;
         assert!(!queue_fits_beside_player(threshold - 1.0, false));
         assert!(queue_fits_beside_player(threshold, false));
-        assert!(queue_fits_beside_player(1370.0, false));
+        assert!(queue_fits_beside_player(1536.0, false));
         assert!(!queue_fits_beside_player(2560.0, true));
     }
 
@@ -4517,17 +4543,23 @@ mod tests {
         let plan_at = |width| {
             LyricsToolbarPlan::new(LyricsContent::Timed(&timed), LyricsDisplayMode::Calm, width)
         };
-        for width in [300.0, 377.0, 459.0] {
+        for width in [300.0, 377.0, 379.0] {
             let plan = plan_at(width);
             assert!(plan.adjust() && plan.font_in_adjust(), "{width}");
             assert!(!plan.font_in_bar(), "{width}");
         }
-        for width in [460.0, 720.0, 1_680.0] {
+        for width in [380.0, 460.0, 720.0, 1_680.0] {
             let plan = plan_at(width);
             assert!(plan.adjust() && plan.font_in_bar(), "{width}");
             assert!(!plan.font_in_adjust(), "{width}");
         }
-        for (width, own_row) in [(300.0, true), (389.0, true), (390.0, false), (720.0, false)] {
+        for (width, own_row) in [
+            (300.0, true),
+            (389.0, true),
+            (599.0, true),
+            (600.0, false),
+            (720.0, false),
+        ] {
             assert_eq!(plan_at(width).mode_row, own_row, "{width}");
         }
 

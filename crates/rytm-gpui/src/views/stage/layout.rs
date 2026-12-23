@@ -20,7 +20,10 @@ use rytm_core::Track;
 use super::active_palette;
 use crate::{
     app::UltraFastApp,
-    components::names::{self, Credit},
+    components::{
+        names::{self, Credit},
+        page::{PageFrame, space},
+    },
     i18n::Text,
     icons::{IconName, icon},
 };
@@ -29,7 +32,7 @@ use crate::{
 const STACKED_BELOW_W: f32 = 740.0;
 /// Title bar and dock, which focus mode and fullscreen hide.
 const CHROME_H: f32 = 118.0;
-const STACK_GAP: f32 = 24.0;
+pub(super) const QUEUE_MIN_WIDTH: f32 = 1200.0;
 /// Cover flow with its reflection, title block, A-B loop, song arc, analyzer and mode pills.
 const FULL_HERO_H: f32 = 640.0;
 /// Toolbar and about six lyric rows: what the full panel must leave free to stay the default.
@@ -41,8 +44,8 @@ const COMPACT_ART_SHARE: f32 = 0.13;
 const COMPACT_ART_MIN: f32 = 64.0;
 const COMPACT_ART_MAX: f32 = 96.0;
 const COMPACT_TRANSPORT_H: f32 = 38.0;
-const COMPACT_ROW_GAP: f32 = 10.0;
-const COMPACT_GAP: f32 = 12.0;
+const COMPACT_ROW_GAP: f32 = space::S;
+
 /// Toolbar and about three lyric rows. A stage shorter than this scrolls instead of squeezing.
 const COMPACT_LYRICS_MIN_H: f32 = 220.0;
 /// Narrower headers keep the switch as an icon so the title has room.
@@ -90,6 +93,9 @@ pub(super) struct StagePlan {
     pub stacked: bool,
     pub full_kinetic_focus: bool,
     pub stage_pad: f32,
+    pub margin: f32,
+    pub queue_w: f32,
+    gutter: f32,
     pub container_w: f32,
     pub hero_col_w: f32,
     pub pane_h: f32,
@@ -110,41 +116,48 @@ impl StagePlan {
         let width = space.content_w.max(280.0);
         let stage_h = space.viewport_h.max(360.0);
         let stacked = width < STACKED_BELOW_W;
-        let pad = if width < 360.0 {
-            8.0
-        } else if width < 1080.0 {
-            16.0
-        } else {
-            20.0
-        };
-        let queue_w = if space.inline_queue { 296.0 } else { 0.0 };
+        let frame = PageFrame::new(width);
         let full_kinetic_focus = !stacked && space.chrome_hidden && space.kinetic_timed;
-        let stage_pad = if full_kinetic_focus { 0.0 } else { pad };
-        let inner = (width - 2.0 * stage_pad - queue_w).max(280.0);
-        let container_w = if full_kinetic_focus {
-            inner
+        let (stage_pad, margin, gutter) = if full_kinetic_focus {
+            (0.0, 0.0, 0.0)
         } else {
-            inner.min(1680.0)
+            (frame.margin.min(space::XXL), frame.margin, frame.gutter)
         };
-        let lyrics_col_w = if stacked || full_kinetic_focus {
-            container_w
+        let queue_w = if space.inline_queue && width >= QUEUE_MIN_WIDTH && !space.chrome_hidden {
+            (frame.column * 0.25).clamp(320.0, 384.0).round()
         } else {
-            ((container_w - STACK_GAP) * 0.48).clamp(300.0, 720.0)
+            0.0
+        };
+        let container_w = if full_kinetic_focus {
+            width
+        } else if queue_w > 0.0 {
+            frame.column - queue_w - gutter
+        } else {
+            frame.column
         };
         let hero_col_w = if stacked {
             container_w
+        } else if full_kinetic_focus {
+            0.0
+        } else if queue_w > 0.0 {
+            (frame.column * 0.25 + 136.0).round()
         } else {
-            (container_w - STACK_GAP - lyrics_col_w).clamp(340.0, 534.0)
+            ((container_w - gutter) * 0.5).round().min(680.0)
+        };
+        let lyrics_col_w = if stacked {
+            container_w
+        } else {
+            container_w - hero_col_w - gutter
         };
         let chrome_h = if space.chrome_hidden { 0.0 } else { CHROME_H };
         // The pane is only painted side by side, so a stacked stage would read a stale height.
         let pane_h = if !stacked && space.measured_pane_h > 64.0 {
             space.measured_pane_h
         } else {
-            (stage_h - chrome_h - 2.0 * pad).max(320.0)
+            (stage_h - chrome_h - 2.0 * stage_pad).max(320.0)
         };
 
-        let cramped = stacked && pane_h < FULL_HERO_H + STACK_GAP + LYRICS_COMFORT_H;
+        let cramped = stacked && pane_h < FULL_HERO_H + gutter + LYRICS_COMFORT_H;
         let compact_art = (pane_h * COMPACT_ART_SHARE)
             .clamp(COMPACT_ART_MIN, COMPACT_ART_MAX)
             .round();
@@ -171,7 +184,7 @@ impl StagePlan {
                 STACKED_LYRICS_H - LYRICS_TOOLBAR_H,
             )
         } else {
-            let rest = (pane_h - compact_header_h - COMPACT_GAP).max(COMPACT_LYRICS_MIN_H);
+            let rest = (pane_h - compact_header_h - gutter).max(COMPACT_LYRICS_MIN_H);
             (
                 LyricsFit::Rest {
                     min_h: COMPACT_LYRICS_MIN_H,
@@ -184,6 +197,9 @@ impl StagePlan {
             stacked,
             full_kinetic_focus,
             stage_pad,
+            margin,
+            queue_w,
+            gutter,
             container_w,
             hero_col_w,
             pane_h,
@@ -198,18 +214,12 @@ impl StagePlan {
 
     /// Space between the track panel and the lyrics.
     pub(super) fn gap(&self) -> f32 {
-        if self.full_kinetic_focus {
-            0.0
-        } else if self.hero == HeroDensity::Full {
-            STACK_GAP
-        } else {
-            COMPACT_GAP
-        }
+        self.gutter
     }
 
     /// Height the compact stage needs. A shorter window scrolls instead of squeezing the lyrics.
     pub(super) fn compact_min_h(&self) -> f32 {
-        self.compact_header_h + COMPACT_GAP + COMPACT_LYRICS_MIN_H
+        self.compact_header_h + self.gutter + COMPACT_LYRICS_MIN_H
     }
 }
 
@@ -395,7 +405,7 @@ pub(super) fn render_compact_track(
                         .when_some(byline, |text, byline| {
                             text.child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(14.0))
                                     .line_height(px(18.0))
                                     .text_color(rgb(p.secondary_text))
                                     .child(byline),
@@ -453,8 +463,8 @@ mod tests {
         assert!(plan.stacked && plan.cramped);
         assert!(compact_art(&plan).is_some(), "{:?}", plan.hero);
         assert!(matches!(plan.lyrics_fit, LyricsFit::Rest { .. }));
-        // 700 less the title bar, dock and padding leaves 550 for the stage.
-        assert_eq!(plan.pane_h, 550.0);
+        // 700 less the title bar, dock and padding leaves 534 for the stage.
+        assert_eq!(plan.pane_h, 534.0);
         assert!(
             lyrics_on_screen(&plan) >= 440.0,
             "{}",
@@ -526,14 +536,43 @@ mod tests {
     }
 
     #[test]
+    fn panes_fill_the_frame_at_every_width() {
+        for width in 480..=4000 {
+            for open in [false, true] {
+                let mut space = window(width as f32, 820.0);
+                space.inline_queue = open && space.content_w >= QUEUE_MIN_WIDTH;
+                let frame = PageFrame::new(space.content_w);
+                let plan = StagePlan::new(space);
+                assert_eq!(plan.gap(), frame.gutter);
+                assert_eq!(plan.margin, frame.margin);
+                assert_eq!(plan.stage_pad, frame.margin.min(space::XXL));
+                assert_eq!(plan.queue_w > 0.0, space.inline_queue);
+                let queue = if space.inline_queue {
+                    plan.queue_w + frame.gutter
+                } else {
+                    0.0
+                };
+                assert_eq!(plan.container_w + queue, frame.column);
+                if !plan.stacked {
+                    assert!(plan.hero_col_w >= 338.0 && plan.lyrics_col_w >= 338.0);
+                    assert_eq!(
+                        plan.hero_col_w + plan.lyrics_col_w + frame.gutter,
+                        plan.container_w
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn side_by_side_columns_keep_their_widths() {
-        // 1280 less the 224 sidebar and 16 padding each side leaves 1024.
+        // 1280 less the 224 sidebar and 24 padding each side leaves 1008.
         let plan = StagePlan::new(window(1_280.0, 820.0));
-        assert_eq!(plan.stage_pad, 16.0);
-        assert_eq!(plan.container_w, 1_024.0);
-        assert_eq!(plan.lyrics_col_w, 480.0);
-        assert_eq!(plan.hero_col_w, 520.0);
-        assert_eq!(plan.pane_h, 820.0 - 118.0 - 32.0);
+        assert_eq!(plan.stage_pad, 24.0);
+        assert_eq!(plan.container_w, 1_008.0);
+        assert_eq!(plan.lyrics_col_w, 496.0);
+        assert_eq!(plan.hero_col_w, 496.0);
+        assert_eq!(plan.pane_h, 820.0 - 118.0 - 48.0);
         assert_eq!(plan.lyrics_col_h, plan.pane_h);
 
         let measured = StagePlan::new(StageSpace {
@@ -543,9 +582,9 @@ mod tests {
         assert_eq!(measured.pane_h, 640.0);
 
         let ultrawide = StagePlan::new(window(2_560.0, 1_200.0));
-        assert_eq!(ultrawide.container_w, 1_680.0);
-        assert_eq!(ultrawide.lyrics_col_w, 720.0);
-        assert_eq!(ultrawide.hero_col_w, 534.0);
+        assert_eq!(ultrawide.container_w, PageFrame::WIDEST);
+        assert_eq!(ultrawide.lyrics_col_w, 928.0);
+        assert_eq!(ultrawide.hero_col_w, 680.0);
     }
 
     #[test]
@@ -554,7 +593,7 @@ mod tests {
             measured_pane_h: 1_200.0,
             ..window(900.0, 700.0)
         });
-        assert_eq!(plan.pane_h, 550.0);
+        assert_eq!(plan.pane_h, 534.0);
         assert!(compact_art(&plan).is_some());
     }
 

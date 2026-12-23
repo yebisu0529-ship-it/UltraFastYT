@@ -1,7 +1,8 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Bounds, Context, Div, Entity, IntoElement, ParentElement, Styled, canvas, div,
-    fill, linear_color_stop, linear_gradient, point, px, rgb, size,
+    AnyElement, Bounds, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, canvas, div, fill, linear_color_stop, linear_gradient,
+    point, px, rgb, size,
 };
 use gpui_component::{
     Sizable, StyledExt,
@@ -10,18 +11,23 @@ use gpui_component::{
 use rytm_core::{EqSettings, SignalPath, SignalStage};
 
 use super::{
-    EqEditor, Meters, Skin, badge, choose_side, edit_eq, eq_switch,
-    monitor::{ClipGuard, Hearing, Layout, Peak, Side, ToneChange, Weight, Wording},
+    EqEditor, Meters, Skin, active_palette, badge, choose_side, edit_eq, eq_switch,
+    monitor::{ClipGuard, Hearing, Peak, Side, ToneChange, Weight, Wording},
     stepper,
 };
 use crate::{
     app::UltraFastApp,
+    components::parts::{segment, segments},
     icons::{IconName, icon},
     theme::RytmThemePalette,
 };
 
 fn heading(text: &'static str) -> Div {
-    div().font_semibold().child(text)
+    div()
+        .text_size(px(16.0))
+        .line_height(px(24.0))
+        .font_semibold()
+        .child(text)
 }
 
 fn hint(text: &'static str, skin: Skin) -> Div {
@@ -57,14 +63,7 @@ fn lamp(hearing: Hearing, p: RytmThemePalette) -> AnyElement {
     }
 }
 
-pub(super) fn monitor(
-    eq: &EqSettings,
-    hearing: Hearing,
-    layout: Layout,
-    app: &UltraFastApp,
-    editor: &Entity<EqEditor>,
-    cx: &Context<UltraFastApp>,
-) -> Div {
+pub(super) fn monitor(eq: &EqSettings, hearing: Hearing, app: &UltraFastApp) -> Div {
     let skin = Skin::of(app);
     let p = skin.p;
     let store = &app.store;
@@ -73,9 +72,8 @@ pub(super) fn monitor(
         .curve_applied()
         .then(|| ClipGuard::of(eq).level_note(ToneChange::of(eq)))
         .flatten();
-    let heard = Side::heard(hearing);
-    let status = div()
-        .flex_1()
+
+    div()
         .min_w_0()
         .flex()
         .flex_col()
@@ -89,7 +87,7 @@ pub(super) fn monitor(
                     div()
                         .flex_none()
                         .w(px(16.0))
-                        .h(px(28.0))
+                        .h(px(24.0))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -98,7 +96,7 @@ pub(super) fn monitor(
                 .child(
                     div()
                         .min_w_0()
-                        .text_lg()
+                        .text_size(px(16.0))
                         .font_semibold()
                         .child(say(hearing.headline())),
                 ),
@@ -126,29 +124,29 @@ pub(super) fn monitor(
                     })
                     .child(div().min_w_0().child(say(wording))),
             )
-        });
-    let compare = div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap_1()
-        .children(Side::BOTH.map(|side| {
-            let editor = editor.clone();
-            Button::new(side.id())
-                .label(say(side.label()))
-                .tooltip(say(side.hint()))
-                .when(heard == Some(side), Button::primary)
-                .on_click(cx.listener(move |app, _, _, cx| choose_side(app, side, &editor, cx)))
-        }));
-    let row = div().flex().gap_4();
-    skin.card().child(if layout.stack_monitor() {
-        row.flex_col().child(compare).child(status)
-    } else {
-        row.items_start()
-            .justify_between()
-            .child(status)
-            .child(compare)
-    })
+        })
+}
+
+pub(super) fn compare(
+    hearing: Hearing,
+    app: &UltraFastApp,
+    editor: &Entity<EqEditor>,
+    cx: &Context<UltraFastApp>,
+) -> Div {
+    let heard = Side::heard(hearing);
+    let p = active_palette(app);
+    let say = |wording: Wording| app.store.t(wording.0, wording.1);
+    segments(&p).children(Side::BOTH.map(|side| {
+        let editor = editor.clone();
+        let hint = say(side.hint());
+        segment(side.id(), say(side.label()), heard == Some(side), &p)
+            .tab_index(0)
+            .focus_visible(move |s| s.bg(rgb(p.accent).alpha(0.25)))
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(hint).build(window, cx)
+            })
+            .on_click(cx.listener(move |app, _, _, cx| choose_side(app, side, &editor, cx)))
+    }))
 }
 
 fn meter(

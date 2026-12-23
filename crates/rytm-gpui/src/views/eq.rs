@@ -21,7 +21,11 @@ use self::monitor::{Curve, CurveMemory, Hearing, Layout, Recall, Side, ZONES, zo
 use super::stage::active_palette;
 use crate::{
     app::UltraFastApp,
-    components::waveform,
+    components::{
+        page::{PageHeader, space},
+        parts::{chip, corners},
+        waveform,
+    },
     glass::{self, Surface},
     i18n::{Locale, Text, tr_pair},
     icons::{IconName, icon},
@@ -30,7 +34,6 @@ use crate::{
 };
 
 const LIMIT: f32 = 12.0;
-const GRAPH_HEIGHT: f32 = 270.0;
 const PLOT_TOP: f32 = 30.0;
 const PLOT_BOTTOM: f32 = 46.0;
 const MARKS: [f32; 5] = [12.0, 6.0, 0.0, -6.0, -12.0];
@@ -160,8 +163,12 @@ pub fn render(
         curve,
         dragging,
     );
-    let layout = Layout::for_width(app.content_width(window));
     let skin = Skin::of(app);
+    let layout = Layout::new(
+        app.content_width(window),
+        window.viewport_size().height.into(),
+        skin.glass.is_some(),
+    );
     let p = skin.p;
     let store = &app.store;
     let recall = editor.read(cx).memory.offer(&Curve::of(&eq));
@@ -174,160 +181,164 @@ pub fn render(
     };
     let caption = hearing.curve_caption();
 
-    div()
-        .id("eq-studio")
-        .size_full()
-        .overflow_y_scroll()
-        .when_some(skin.page_fill(), |page, color| page.bg(color))
-        .text_color(rgb(p.foreground))
+    let frame = layout.frame;
+    let header = PageHeader::new(store.tr(Text::Eq), &p)
+        .beside(Some(panels::compare(hearing, app, &editor, cx)))
+        .line(Some(store.t(
+            "Changes apply right away and are saved automatically.",
+            "変更はすぐ音に反映され、自動で保存されます。",
+        )));
+    let controls = skin
+        .card()
+        .w(px(layout.curve))
+        .flex_none()
+        .gap(px(space::M))
+        .child(panels::monitor(&eq, hearing, app))
+        .child(presets(preset_name, recall, app, &editor, cx))
         .child(
             div()
-                .w_full()
-                .max_w(px(Layout::MAX_WIDTH))
-                .mx_auto()
-                .p(px(Layout::PAGE_PAD))
-                .pb_12()
                 .flex()
                 .flex_col()
-                .gap_4()
+                .gap_1()
+                .child(
+                    div()
+                        .h(px(28.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().font_semibold().child(if layout.compact() {
+                            store.t("Gain (dB)", "ゲイン (dB)")
+                        } else {
+                            store.t("Gain curve", "ゲインカーブ")
+                        }))
+                        .when_some(curve.selected, |view, band| {
+                            view.child(
+                                badge(
+                                    format!(
+                                        "{}  {:+.1} dB",
+                                        frequency_label(EQ_FREQUENCIES_HZ[band]),
+                                        gains[band]
+                                    ),
+                                    p.accent,
+                                    p,
+                                )
+                                .min_w(px(124.0))
+                                .justify_center(),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.muted_text))
+                        .child(store.t(caption.0, caption.1)),
+                ),
+        )
+        .child(graph(curve, layout, skin, store.locale, &editor, cx))
+        .child(band_controls(gains, layout, app, &editor, cx).mt(px(-space::S)));
+    let extras = div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(space::XL))
+        .min_w_0()
+        .when_some(layout.side, |view, width| view.w(px(width)).flex_none())
+        .child(
+            skin.card()
+                .gap(px(space::L))
+                .child(energy_synergy_strip(energy, layout, app))
+                .child(stepper(
+                    "eq-sub-bass",
+                    store.t(
+                        "Sub-bass boost (below about 80 Hz)",
+                        "サブベースブースト（約 80 Hz 以下）",
+                    ),
+                    "dB",
+                    eq.bass_boost,
+                    |eq| &mut eq.bass_boost,
+                    app,
+                    &editor,
+                    cx,
+                )),
+        )
+        .child(
+            skin.card()
+                .gap_2()
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_2xl().font_semibold().child(store.tr(Text::Eq)))
-                        .child(div().text_sm().text_color(rgb(p.muted_text)).child(store.t(
-                            "Changes apply right away and are saved automatically.",
-                            "変更はすぐ音に反映され、自動で保存されます。",
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(icon(IconName::Sparkles).small().text_color(rgb(p.accent)))
+                        .child(
+                            div()
+                                .font_semibold()
+                                .child(store.t("Match this track", "この曲に合わせる")),
+                        )
+                        .child(div().text_xs().text_color(rgb(p.muted_text)).child(store.t(
+                            "Analyze on this device and preview before applying.",
+                            "端末で原音を解析。試聴してから適用できます。",
                         ))),
                 )
-                .child(panels::monitor(&eq, hearing, layout, app, &editor, cx))
                 .child(
-                    skin.card()
-                        .gap_3()
-                        .child(presets(preset_name, recall, app, &editor, cx))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .h(px(28.0))
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(div().font_semibold().child(if layout.compact() {
-                                            store.t("Gain (dB)", "ゲイン (dB)")
-                                        } else {
-                                            store.t("Gain curve", "ゲインカーブ")
-                                        }))
-                                        .when_some(curve.selected, |view, band| {
-                                            view.child(
-                                                badge(
-                                                    format!(
-                                                        "{}  {:+.1} dB",
-                                                        frequency_label(EQ_FREQUENCIES_HZ[band]),
-                                                        gains[band]
-                                                    ),
-                                                    p.accent,
-                                                    p,
-                                                )
-                                                .min_w(px(124.0))
-                                                .justify_center(),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(p.muted_text))
-                                        .child(store.t(caption.0, caption.1)),
-                                ),
-                        )
-                        .child(graph(curve, layout, skin, store.locale, &editor, cx))
-                        .child(energy_synergy_strip(energy, layout, app))
-                        .child(band_controls(gains, layout, app, &editor, cx))
-                        .child(stepper(
-                            "eq-sub-bass",
-                            store.t(
-                                "Sub-bass boost (below about 80 Hz)",
-                                "サブベースブースト（約 80 Hz 以下）",
-                            ),
-                            "dB",
-                            eq.bass_boost,
-                            |eq| &mut eq.bass_boost,
-                            app,
-                            &editor,
-                            cx,
-                        )),
-                )
-                .child(
-                    skin.card()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(icon(IconName::Sparkles).small().text_color(rgb(p.accent)))
-                                .child(
-                                    div()
-                                        .font_semibold()
-                                        .child(store.t("Match this track", "この曲に合わせる")),
-                                )
-                                .child(div().text_xs().text_color(rgb(p.muted_text)).child(
-                                    store.t(
-                                        "Analyze on this device and preview before applying.",
-                                        "端末で原音を解析。試聴してから適用できます。",
-                                    ),
-                                )),
-                        )
-                        .child(
-                            div().flex().items_center().flex_wrap().gap_2().children(
-                                super::copilot::TRACK_MATCHES.into_iter().filter_map(
-                                    |(id, en, ja)| {
-                                        let item =
-                                            rytm_core::copilot::sample(id)?.localized(store.locale);
-                                        Some(
-                                            Button::new(id)
-                                                .small()
-                                                .rounded_full()
-                                                .label(store.t(en, ja))
-                                                .tooltip(item.detail)
-                                                .disabled(
-                                                    editor.read(cx).saving
-                                                        || store.ai_local_busy
-                                                        || store.ai_eq_busy
-                                                        || store.ai_busy,
-                                                )
-                                                .on_click(cx.listener(
-                                                    move |app, _, window, cx| {
-                                                        super::copilot::suggest_eq(
-                                                            app, id, window, cx,
-                                                        )
-                                                    },
-                                                )),
+                    div().flex().items_center().flex_wrap().gap_2().children(
+                        super::copilot::TRACK_MATCHES
+                            .into_iter()
+                            .filter_map(|(id, en, ja)| {
+                                let item = rytm_core::copilot::sample(id)?.localized(store.locale);
+                                Some(
+                                    Button::new(id)
+                                        .small()
+                                        .rounded_full()
+                                        .label(store.t(en, ja))
+                                        .tooltip(item.detail)
+                                        .disabled(
+                                            editor.read(cx).saving
+                                                || store.ai_local_busy
+                                                || store.ai_eq_busy
+                                                || store.ai_busy,
                                         )
-                                    },
-                                ),
-                            ),
-                        ),
-                )
-                .child(pair(
-                    layout,
-                    panels::clip_guard(&eq, hearing, meters, app, &editor, cx),
-                    panels::loudness(&eq, meters, app, &editor, cx),
-                ))
-                .child(pair(
-                    layout,
-                    panels::signal_path(app),
-                    panels::more(&eq, app, &editor, cx),
-                )),
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            super::copilot::suggest_eq(app, id, window, cx)
+                                        })),
+                                )
+                            }),
+                    ),
+                ),
+        );
+    let protection = panels::clip_guard(&eq, hearing, meters, app, &editor, cx);
+    let loudness = panels::loudness(&eq, meters, app, &editor, cx);
+    let signal = panels::signal_path(app);
+    let more = panels::more(&eq, app, &editor, cx);
+    let page = frame.begin(
+        div()
+            .id("eq-studio")
+            .size_full()
+            .overflow_y_scroll()
+            .when_some(skin.page_fill(), |page, color| page.bg(color))
+            .text_color(rgb(p.foreground)),
+        header,
+    );
+    if layout.side.is_some() {
+        page.child(
+            div()
+                .flex_none()
+                .flex()
+                .items_start()
+                .gap(px(frame.gutter))
+                .child(controls)
+                .child(extras.child(protection)),
         )
+        .child(panel_row(layout, [loudness, signal, more]))
+    } else {
+        page.child(controls)
+            .child(extras)
+            .child(panel_row(layout, [protection, loudness]))
+            .child(panel_row(layout, [signal, more]))
+    }
 }
 
 /// The palette together with the glass mode in effect, so every surface follows one rule.
@@ -355,41 +366,43 @@ impl Skin {
     }
 
     fn card(self) -> Div {
-        let p = self.p;
-        glass::plate(
-            div()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .p(px(Layout::CARD_PAD))
-                .rounded(px(f32::from(p.radius_large)))
-                .border_1(),
-            self.glass,
-            &p,
-            Surface::Card,
-            rgb(p.panel),
-            rgb(p.border),
-        )
+        let card = div().flex().flex_col().min_w_0().flex_none();
+        match self.glass {
+            None => card,
+            Some(mode) => glass::glass_plate(
+                card.p(px(Layout::CARD_PAD))
+                    .rounded(px(corners(&self.p).panel))
+                    .border_1(),
+                mode,
+                &self.p,
+                Surface::Card,
+            ),
+        }
     }
 
-    /// Recessed fill behind the plot and the meter tracks.
-    fn well(self) -> Rgba {
-        veil(self.p.well, self.mode(), 0.5)
-    }
-
-    /// Raised fill for the small tiles inside a card.
     fn tile(self) -> Rgba {
         veil(self.p.elevated, self.mode(), 0.55)
     }
+
+    fn well(self) -> Rgba {
+        veil(self.p.well, self.mode(), 0.5)
+    }
 }
 
-fn pair(layout: Layout, first: Div, second: Div) -> Div {
+fn panel_row<const N: usize>(layout: Layout, panels: [Div; N]) -> Div {
     div()
         .flex()
-        .gap_4()
+        .flex_none()
+        .items_start()
+        .gap(px(layout.frame.gutter))
         .when(layout.stack_panels(), |row| row.flex_col())
-        .child(first.flex_1())
-        .child(second.flex_1())
+        .children(panels.map(|panel| {
+            if layout.stack_panels() {
+                panel.w_full()
+            } else {
+                panel.flex_1()
+            }
+        }))
 }
 
 /// Tint and outline carry the colour. The label stays in the foreground colour, which keeps its
@@ -437,21 +450,30 @@ fn presets(
         .flex()
         .flex_wrap()
         .items_center()
-        .gap_2()
+        .gap_x(px(space::S))
+        .gap_y(px(space::M))
         .children(
             PRESETS
                 .into_iter()
                 .enumerate()
                 .map(|(i, (name, ja, bands))| {
-                    preset_button(
+                    let editor = editor.clone();
+                    let accent = rgb(p.accent);
+                    chip(
                         ("eq-preset", i),
                         store.t(name, ja),
                         preset_name == name,
-                        name,
-                        bands,
-                        editor,
-                        cx,
+                        accent,
+                        &p,
                     )
+                    .tab_index(0)
+                    .focus_visible(move |s| s.border_color(accent).bg(accent.alpha(0.25)))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        edit_eq(app, &editor, cx, |eq| {
+                            eq.preset = name.to_owned();
+                            eq.bands_db = bands;
+                        });
+                    }))
                 }),
         )
         .when_some(own_curve_name(preset_name, store.locale), |row, name| {
@@ -485,29 +507,6 @@ fn own_curve_name(preset_name: &str, locale: Locale) -> Option<String> {
     } else {
         Some(preset_name.to_owned())
     }
-}
-
-fn preset_button(
-    id: impl Into<gpui::ElementId>,
-    label: &'static str,
-    selected: bool,
-    name: &'static str,
-    bands: [f32; 10],
-    editor: &Entity<EqEditor>,
-    cx: &Context<UltraFastApp>,
-) -> Button {
-    let editor = editor.clone();
-    Button::new(id)
-        .label(label)
-        .small()
-        .rounded_full()
-        .when(selected, Button::primary)
-        .on_click(cx.listener(move |app, _, _, cx| {
-            edit_eq(app, &editor, cx, |eq| {
-                eq.preset = name.to_owned();
-                eq.bands_db = bands;
-            });
-        }))
 }
 
 fn eq_switch(
@@ -805,10 +804,9 @@ fn graph(
         .id("eq-graph")
         .relative()
         .w_full()
-        .h(px(GRAPH_HEIGHT))
-        .rounded(px(8.0))
+        .h(px(layout.graph_height))
+        .flex_none()
         .overflow_hidden()
-        .bg(skin.well())
         .when(curve.selected.is_some(), |view| {
             view.cursor(CursorStyle::ResizeUpDown)
         })
@@ -847,7 +845,7 @@ fn graph(
                         .left(relative(start))
                         .w(relative(end - start))
                         .text_center()
-                        .text_size(px(10.0))
+                        .text_xs()
                         .line_height(px(14.0))
                         .text_color(rgb(p.muted_text))
                         .child(tr_pair(locale, name.0, name.1))
@@ -857,9 +855,9 @@ fn graph(
             div()
                 .absolute()
                 .left_2()
-                .top(px(
-                    PLOT_TOP - 8.0 + i as f32 * (GRAPH_HEIGHT - PLOT_TOP - PLOT_BOTTOM) / 4.0
-                ))
+                .top(px(PLOT_TOP - 8.0
+                    + i as f32 * (layout.graph_height - PLOT_TOP - PLOT_BOTTOM)
+                        / 4.0))
                 .text_xs()
                 .text_color(rgb(p.muted_text))
                 .child(if gain == 0.0 {
@@ -873,7 +871,7 @@ fn graph(
                 div()
                     .absolute()
                     .left_2()
-                    .bottom_3()
+                    .top(px(space::XS))
                     .text_xs()
                     .text_color(rgb(p.muted_text))
                     .child("dB"),
@@ -1193,7 +1191,7 @@ fn energy_synergy_strip(
     let stacked = layout.stack_energy();
 
     let meter_column = div()
-        .flex_1()
+        .when(!stacked, |view| view.flex_1())
         .min_w(px(200.0))
         .flex()
         .flex_col()
@@ -1202,6 +1200,7 @@ fn energy_synergy_strip(
             div()
                 .flex()
                 .items_center()
+                .flex_wrap()
                 .justify_between()
                 .gap_2()
                 .child(
@@ -1223,7 +1222,7 @@ fn energy_synergy_strip(
                                     .rounded_full()
                                     .px_2()
                                     .py(px(1.0))
-                                    .text_size(px(10.0))
+                                    .text_xs()
                                     .line_height(px(14.0))
                                     .font_semibold()
                                     .bg(rgb(p.warning).alpha(0.14))
@@ -1234,17 +1233,12 @@ fn energy_synergy_strip(
                             )
                         }),
                 )
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(rgb(p.muted_text))
-                        .child(format!(
-                            "{low_short} {:.0}% · {mid_short} {:.0}% · {high_short} {:.0}%",
-                            energy.low * 100.0,
-                            energy.mid * 100.0,
-                            energy.high * 100.0,
-                        )),
-                ),
+                .child(div().text_xs().text_color(rgb(p.muted_text)).child(format!(
+                    "{low_short} {:.0}% · {mid_short} {:.0}% · {high_short} {:.0}%",
+                    energy.low * 100.0,
+                    energy.mid * 100.0,
+                    energy.high * 100.0,
+                ))),
         )
         .child(
             div()
@@ -1259,8 +1253,8 @@ fn energy_synergy_strip(
                         .flex()
                         .flex_col()
                         .justify_between()
-                        .text_size(px(10.0))
-                        .line_height(px(10.0))
+                        .text_xs()
+                        .line_height(px(12.0))
                         .text_color(rgb(p.muted_text))
                         .child(low)
                         .child(mid)
@@ -1288,12 +1282,6 @@ fn energy_synergy_strip(
     div()
         .id("eq-energy-strip")
         .w_full()
-        .px_3()
-        .py_2()
-        .rounded(px(8.0))
-        .bg(skin.tile())
-        .border_1()
-        .border_color(rgb(p.border))
         .flex()
         .gap_3()
         .when(stacked, |row| row.flex_col())
@@ -1334,72 +1322,83 @@ fn band_controls(
     app: &UltraFastApp,
     editor: &Entity<EqEditor>,
     cx: &Context<UltraFastApp>,
-) -> impl IntoElement + use<> {
+) -> Div {
     let skin = Skin::of(app);
     let p = skin.p;
-    div()
-        .flex()
-        .flex_wrap()
-        .gap_1()
-        .children(EQ_FREQUENCIES_HZ.into_iter().enumerate().map(|(band, hz)| {
-            let frequency = frequency_label(hz);
-            let gain = gains[band];
-            let buttons = [-0.5, 0.5].into_iter().enumerate().map(|(index, step)| {
-                let editor = editor.clone();
-                let label = if index == 0 {
-                    app.store.t("Decrease", "下げる")
-                } else {
-                    app.store.t("Increase", "上げる")
-                };
-                Button::new((
-                    if index == 0 {
-                        "eq-band-minus"
-                    } else {
-                        "eq-band-plus"
-                    },
-                    band,
-                ))
-                .xsmall()
-                .compact()
-                .ghost()
-                .label(if index == 0 { "−" } else { "+" })
-                .accessibility_label(format!("{frequency} · {label}"))
-                .disabled(if index == 0 {
-                    gain <= -LIMIT
-                } else {
-                    gain >= LIMIT
-                })
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    edit_eq(app, &editor, cx, |eq| {
-                        let gain = eq.bands_db[band] + step;
-                        set_band(eq, band, gain);
-                    })
-                }))
-            });
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(layout.band_min_width()))
-                .items_center()
-                .gap_1()
-                .p_1()
-                .rounded(px(6.0))
-                .bg(skin.tile())
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(p.secondary_text))
-                        .child(frequency.clone()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .child(format!("{gain:+.1} dB")),
-                )
-                .child(div().flex().gap_1().children(buttons))
-        }))
+    div().flex().flex_col().gap(px(space::S)).children(
+        EQ_FREQUENCIES_HZ
+            .chunks(layout.bands_per_row)
+            .enumerate()
+            .map(|(row, bands)| {
+                div()
+                    .flex()
+                    .w_full()
+                    .children(bands.iter().copied().enumerate().map(|(i, hz)| {
+                        let band = row * layout.bands_per_row + i;
+                        let frequency = frequency_label(hz);
+                        let gain = gains[band];
+                        let buttons = [-0.5, 0.5].into_iter().enumerate().map(|(index, step)| {
+                            let editor = editor.clone();
+                            let label = if index == 0 {
+                                app.store.t("Decrease", "下げる")
+                            } else {
+                                app.store.t("Increase", "上げる")
+                            };
+                            Button::new((
+                                if index == 0 {
+                                    "eq-band-minus"
+                                } else {
+                                    "eq-band-plus"
+                                },
+                                band,
+                            ))
+                            .small()
+                            .size(px(28.0))
+                            .compact()
+                            .ghost()
+                            .label(if index == 0 { "−" } else { "+" })
+                            .accessibility_label(format!("{frequency} · {label}"))
+                            .disabled(if index == 0 {
+                                gain <= -LIMIT
+                            } else {
+                                gain >= LIMIT
+                            })
+                            .on_click(cx.listener(
+                                move |app, _, _, cx| {
+                                    edit_eq(app, &editor, cx, |eq| {
+                                        let gain = eq.bands_db[band] + step;
+                                        set_band(eq, band, gain);
+                                    })
+                                },
+                            ))
+                        });
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .rounded(px(corners(&p).control))
+                            .hover(move |view| view.bg(skin.tile()))
+                            .items_center()
+                            .gap_1()
+                            .when(layout.bands_per_row == 5, |view| {
+                                view.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(p.secondary_text))
+                                        .child(frequency.clone()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .child(format!("{gain:+.1} dB")),
+                            )
+                            .child(div().flex().children(buttons))
+                    }))
+            }),
+    )
 }
 
 /// Live loudness readings and their eased values, one per slot.
@@ -1501,6 +1500,7 @@ fn stepper(
         .flex()
         .flex_wrap()
         .items_center()
+        .max_w(px(600.0))
         .justify_between()
         .gap_2()
         .child(div().text_sm().font_semibold().child(label))
