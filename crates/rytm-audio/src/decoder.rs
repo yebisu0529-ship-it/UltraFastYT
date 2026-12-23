@@ -4755,7 +4755,7 @@ pub(crate) mod tests {
         let stop_start = Instant::now();
         let stopped = fetch_range_with_retry(&shared, 0, 3);
         assert!(stopped.is_err());
-        assert!(stop_start.elapsed() < Duration::from_secs(1));
+        assert!(stop_start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

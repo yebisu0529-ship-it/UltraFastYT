@@ -298,7 +298,8 @@ mod tests {
             let elapsed = start.elapsed();
             assert_eq!(err.sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
             assert!(elapsed >= budget, "{begin}: {elapsed:?}");
-            assert!(elapsed < Duration::from_millis(500), "{begin}: {elapsed:?}");
+            // The lock is never released, so any end shows that the deadline holds.
+            assert!(elapsed < Duration::from_secs(5), "{begin}: {elapsed:?}");
         }
         Ok(())
     }

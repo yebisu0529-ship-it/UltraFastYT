@@ -56,7 +56,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - run: cargo test --workspace
+      - run: cargo test --workspace --no-fail-fast
 
       - name: Package and check Windows ZIPs
         if: runner.os == 'Windows'

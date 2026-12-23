@@ -33,7 +33,7 @@ jobs:
         with:
           node-version: '24'
 
-      - run: cargo test --workspace
+      - run: cargo test --workspace --no-fail-fast
 
       - name: Test Copilot without the desktop feature
         if: runner.os == 'Linux'
