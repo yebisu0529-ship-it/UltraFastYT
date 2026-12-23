@@ -16,7 +16,10 @@ use super::{
 };
 use crate::{
     app::UltraFastApp,
-    components::{page::space, parts::chip},
+    components::{
+        page::space,
+        parts::{chip, pressable},
+    },
     i18n::Locale,
     state::AppStore,
 };
@@ -200,32 +203,33 @@ pub(super) fn bar(
                         count,
                         active,
                     } = *entry;
-                    chip(
+                    let shown = chip(
                         filter.id(),
                         filter.label(store),
                         active,
                         rgb(palette.accent),
                         &palette,
-                    )
-                    .when(count == Some(0) && !active, |chip| {
-                        chip.opacity(0.55).border_color(gpui::transparent_black())
-                    })
-                    .aria_toggled(if active {
-                        gpui::accesskit::Toggled::True
-                    } else {
-                        gpui::accesskit::Toggled::False
-                    })
-                    .children(
-                        count.map(|count| div().text_xs().opacity(0.7).child(count.to_string())),
-                    )
-                    .aria_label(entry.name(store))
-                    .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        choose_filter(app, filter, cx);
-                        if let Some(input) = &app.store.palette_input {
-                            input.read(cx).focus_handle(cx).focus(window, cx);
-                        }
-                    }))
+                    );
+                    pressable(shown, entry.name(store), &palette)
+                        .when(count == Some(0) && !active, |chip| {
+                            chip.opacity(0.55).border_color(gpui::transparent_black())
+                        })
+                        .aria_toggled(if active {
+                            gpui::accesskit::Toggled::True
+                        } else {
+                            gpui::accesskit::Toggled::False
+                        })
+                        .children(
+                            count
+                                .map(|count| div().text_xs().opacity(0.7).child(count.to_string())),
+                        )
+                        .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            choose_filter(app, filter, cx);
+                            if let Some(input) = &app.store.palette_input {
+                                input.read(cx).focus_handle(cx).focus(window, cx);
+                            }
+                        }))
                 })),
         )
 }
