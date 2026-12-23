@@ -17,7 +17,7 @@ use gpui_component::{
 use rytm_core::{RepeatMode, Track};
 
 use super::{
-    CROSSHAIR, active_palette, queue_filter,
+    CROSSHAIR, active_palette, gradient, queue_filter,
     queue_rows::{Line, QueuePlace, QueueRows},
     queue_undo,
 };
@@ -26,6 +26,8 @@ use crate::{
     components::{
         cover_flow::missing_cover,
         names,
+        page::space,
+        parts::{CONTROL, SLIM_COVER, SLIM_ROW, corners},
         track_menu::{TrackPlace, track_menu_button, with_track_menu},
     },
     glass::{self, Surface},
@@ -37,7 +39,6 @@ use crate::{
 
 const TRASH2: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M19 6v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6m3 0V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m-6 4v7m4-7v7"/></svg>"#;
 
-const ROW_HEIGHT: f32 = 50.0;
 const HOVER: &str = "queue-row";
 
 pub(crate) fn queue_heading(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> AnyElement {
@@ -47,6 +48,7 @@ pub(crate) fn queue_heading(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> A
     let locate = app.store.t("Show current track", "現在の曲を表示");
     div()
         .flex()
+        .min_h(px(CONTROL))
         .when(app.store.queue_open, |el| el.flex_1().mr_2())
         .when(!app.store.queue_open, |el| el.w_full().flex_none())
         .items_center()
@@ -56,7 +58,7 @@ pub(crate) fn queue_heading(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> A
             div()
                 .min_w_0()
                 .truncate()
-                .text_sm()
+                .text_size(px(16.0))
                 .font_semibold()
                 .child(app.store.t("Queue", "再生キュー")),
         )
@@ -140,7 +142,7 @@ fn autoplay_switch(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> Div {
                 .child(div().text_sm().child(label))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_xs()
                         .line_height(px(15.0))
                         .text_color(rgb(p.muted_text))
                         .child(autoplay_note(store)),
@@ -270,6 +272,17 @@ pub(crate) fn render_queue_drawer(
                 .border_t_1()
                 .border_color(rgb(p.border))
                 .child(list)
+                .when(scroll_handle.is_scrolled_to_end() == Some(false), |view| {
+                    let panel = gpui::Hsla::from(rgb(p.panel));
+                    view.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .w_full()
+                            .h(px(space::XXXL))
+                            .bg(gradient(180.0, panel.opacity(0.0), panel)),
+                    )
+                })
                 .child(Scrollbar::vertical(&scroll_handle).viewport_from_layout()),
         )
         .into_any_element()
@@ -280,7 +293,7 @@ fn note(app: &UltraFastApp, text: &'static str) -> AnyElement {
     let p = active_palette(app);
     let rule = || div().flex_1().h(px(1.0)).bg(rgb(p.border));
     div()
-        .h(px(ROW_HEIGHT))
+        .h(px(SLIM_ROW))
         .w_full()
         .pr(px(7.0))
         .flex()
@@ -360,9 +373,8 @@ fn song_row(
         ));
     Some(
         div()
-            .h(px(ROW_HEIGHT))
+            .h(px(SLIM_ROW))
             .pr(px(7.0))
-            .pb_1()
             .child(with_track_menu(row, track, TrackPlace::Queue(place), cx))
             .into_any_element(),
     )
@@ -398,7 +410,8 @@ fn play_button(
         index + 1,
         track.title
     );
-    let sleeve = match crate::http_client::sized_cover_url(&track.thumbnail_url, 30.0, scale) {
+    let sleeve = match crate::http_client::sized_cover_url(&track.thumbnail_url, SLIM_COVER, scale)
+    {
         Some(url) => img(url)
             .size_full()
             .object_fit(ObjectFit::Cover)
@@ -427,16 +440,16 @@ fn play_button(
                         .flex_none()
                         .w(px(look.index_width))
                         .text_right()
-                        .text_size(px(10.0))
+                        .text_xs()
                         .text_color(accent_when(current, p.muted_text))
                         .child((index + 1).to_string()),
                 )
                 .child(
                     div()
-                        .size(px(30.0))
+                        .size(px(SLIM_COVER))
                         .flex_none()
                         .overflow_hidden()
-                        .rounded(px(4.0))
+                        .rounded(px(corners(&p).thumb))
                         .bg(rgb(p.well))
                         .child(sleeve),
                 )
@@ -449,7 +462,8 @@ fn play_button(
                         .child(
                             div()
                                 .truncate()
-                                .text_sm()
+                                .text_size(px(14.0))
+                                .font_medium()
                                 .text_color(accent_when(current, p.foreground))
                                 .child(track.title.clone()),
                         )

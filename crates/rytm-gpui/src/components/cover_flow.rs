@@ -703,10 +703,20 @@ fn cover_edge(column: f32, pane_height: f32, stacked: bool, inline_transport: bo
     let controls = 332.0 + if inline_transport { 56.0 } else { 0.0 };
     let padding_and_gaps = 16.0 + 14.0 + 22.0;
     let height_limit = (pane_height - controls - padding_and_gaps) / 1.2;
-    (0.53 * column)
-        .clamp(180.0, 284.0)
+    (0.78 * column)
+        .clamp(180.0, 420.0)
         .min(height_limit.max(150.0))
         .floor()
+}
+
+fn slot_geometry(u: f32, edge: f32, column: f32) -> CoverSlotGeometry {
+    let mut slot = motion::cover_flow_slot_geometry(u, edge);
+    let outer = motion::cover_flow_slot_geometry(2.0, edge);
+    let span = outer.center_x + (outer.width - edge) * 0.5;
+    let available = ((column - edge) * 0.5 - 8.0).max(0.0);
+    let excess = (slot.center_x.abs() + (slot.width - edge) * 0.5).max(0.0);
+    slot.center_x -= u.signum() * excess * (1.0 - (available / span).min(1.0));
+    slot
 }
 
 pub fn render(
@@ -980,7 +990,7 @@ pub(crate) fn render_with_visualizer(
     for src in render_sources {
         let offset = src.offset();
         let u = offset as f32 + pos_val;
-        let g = motion::cover_flow_slot_geometry(u, s);
+        let g = slot_geometry(u, s, hero_col_w);
         let opacity = slot_display_opacity(g.opacity, u, show_outer);
         if opacity <= 0.01 {
             continue;
@@ -1844,7 +1854,8 @@ mod tests {
             let occupied = edge + (0.2 * edge).round() + 384. + if transport { 56. } else { 0. };
             assert!(occupied <= height);
         }
-        assert_eq!(cover_edge(534., 1000., false, false), 283.);
+        assert_eq!(cover_edge(534., 1000., false, false), 416.);
+        assert_eq!(cover_edge(544., 1200., false, false), 420.);
         assert_eq!(cover_edge(534., 390., false, false), 150.);
     }
 
@@ -2034,17 +2045,19 @@ mod tests {
 
     #[test]
     fn hit_rects_are_pairwise_disjoint_across_hero_widths() {
-        for hero_col_w in [340.0_f32, 460.0, 534.0] {
-            let s = (0.53 * hero_col_w).clamp(180.0, 284.0).round();
+        for hero_col_w in [338.0_f32, 448.0, 534.0, 544.0, 680.0] {
+            let s = cover_edge(hero_col_w, 1300.0, false, false);
             let cx_mid = hero_col_w * 0.5;
             let raw: Vec<(isize, f32, f32)> = [-2isize, -1, 0, 1, 2]
                 .into_iter()
                 .map(|off| {
-                    let g = motion::cover_flow_slot_geometry(off as f32, s);
+                    let g = slot_geometry(off as f32, s, hero_col_w);
+                    assert!(g.center_x.abs() + g.width * 0.5 <= cx_mid);
                     (off, cx_mid + g.center_x - g.width * 0.5, g.width)
                 })
                 .collect();
             let rects = compute_slot_hit_rects(&raw, cx_mid, s * 0.5);
+            assert_eq!(rects.len(), 5);
             for i in 0..rects.len() {
                 let (off_a, x_a, w_a) = rects[i];
                 if off_a != 0 {

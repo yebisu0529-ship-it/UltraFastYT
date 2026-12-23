@@ -1,7 +1,10 @@
 use rytm_core::{EQ_FREQUENCIES_HZ, EqSettings, copilot::EqStatus};
 
 use super::{clamp_gain, frequency_label};
-use crate::i18n::Locale;
+use crate::{
+    components::page::{PageFrame, space},
+    i18n::Locale,
+};
 
 /// English and Japanese wording for one label, in that order.
 pub(super) type Wording = (&'static str, &'static str);
@@ -478,47 +481,58 @@ impl CurveMemory {
 /// Width-dependent choices in one place, so a narrow window stays consistent across sections.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Layout {
-    width: f32,
+    pub frame: PageFrame,
+    pub curve: f32,
+    pub side: Option<f32>,
+    pub graph_height: f32,
+    pub bands_per_row: usize,
+    inner: f32,
 }
 
 impl Layout {
-    pub(super) const PAGE_PAD: f32 = 16.0;
-    pub(super) const CARD_PAD: f32 = 16.0;
-    pub(super) const MAX_WIDTH: f32 = 1380.0;
+    pub(super) const CARD_PAD: f32 = space::M;
 
-    pub(super) fn for_width(width: f32) -> Self {
+    pub(super) fn new(width: f32, height: f32, glass: bool) -> Self {
+        let width = if width.is_finite() { width } else { 0.0 };
+        let frame = PageFrame::new(width);
+        let single_row = width >= 960.0 - crate::components::sidebar::SIDEBAR_WIDTH;
+        let side = (width >= 1200.0).then(|| ((frame.column - frame.gutter) / 3.0).round());
+        let curve = side.map_or(frame.column, |w| frame.column - frame.gutter - w);
+        let inner = curve
+            - if glass {
+                2.0 * (Self::CARD_PAD + 1.0)
+            } else {
+                0.0
+            };
         Self {
-            width: if width.is_finite() { width } else { 0.0 },
+            frame,
+            curve,
+            side,
+            inner,
+            graph_height: (height - if single_row { 610.0 } else { 660.0 }).clamp(164.0, 320.0),
+            bands_per_row: if single_row { 10 } else { 5 },
         }
     }
 
     pub(super) fn compact(self) -> bool {
-        self.width < 600.0
+        self.inner < 550.0
     }
 
     pub(super) fn gutter(self) -> f32 {
-        if self.compact() { 32.0 } else { 48.0 }
+        (self.inner / 20.0).max(space::XXL)
     }
 
     pub(super) fn shows_frequency(self, band: usize) -> bool {
-        (self.width >= 610.0 || band.is_multiple_of(2) || band == 9)
-            && (self.width >= 430.0 || band != 8)
-    }
-
-    pub(super) fn stack_monitor(self) -> bool {
-        self.width < 640.0
+        (self.inner >= 540.0 || band.is_multiple_of(2) || band == 9)
+            && (self.inner >= 460.0 || band != 8)
     }
 
     pub(super) fn stack_energy(self) -> bool {
-        self.width < 720.0
+        self.side.unwrap_or(self.frame.column) < 640.0
     }
 
     pub(super) fn stack_panels(self) -> bool {
-        self.width < 820.0
-    }
-
-    pub(super) fn band_min_width(self) -> f32 {
-        if self.width < 840.0 { 78.0 } else { 68.0 }
+        self.frame.column < 760.0
     }
 }
 
@@ -551,8 +565,7 @@ mod tests {
 
     /// Width the page and card padding leave for the plot, which the axis thresholds assume.
     fn plot_width(layout: Layout) -> f32 {
-        layout.width.min(Layout::MAX_WIDTH)
-            - 2.0 * (Layout::PAGE_PAD + Layout::CARD_PAD + layout.gutter())
+        layout.inner - 2.0 * layout.gutter()
     }
 
     fn bass_boosted() -> [f32; 10] {
@@ -869,11 +882,32 @@ mod tests {
     }
 
     #[test]
+    fn panes_and_band_centres_follow_the_same_frame() {
+        for width in 316..=4000 {
+            for glass in [false, true] {
+                let layout = Layout::new(width as f32, 820.0, glass);
+                let room = layout.curve + layout.side.map_or(0.0, |w| w + layout.frame.gutter);
+                assert_eq!(room, layout.frame.column);
+                assert_eq!(layout.side.is_some(), width >= 1200);
+                assert_eq!(layout.bands_per_row, if width >= 736 { 10 } else { 5 });
+                if layout.bands_per_row == 10 {
+                    for band in 0..10 {
+                        let control = layout.inner * (band as f32 + 0.5) / 10.0;
+                        let point = layout.gutter() + plot_width(layout) * band as f32 / 9.0;
+                        assert!((point - control).abs() < 0.001);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn narrow_windows_keep_axis_labels_apart_and_stack_their_sections() {
+        let for_width = |w| Layout::new(w, 820.0, true);
         // Narrowest content: the 360 px minimum window less the 44 px sidebar rail.
         let narrowest = 316;
         for width in narrowest..=1600 {
-            let layout = Layout::for_width(width as f32);
+            let layout = for_width(width as f32);
             let shown: Vec<usize> = (0..10)
                 .filter(|band| layout.shows_frequency(*band))
                 .collect();
@@ -897,21 +931,21 @@ mod tests {
             );
         }
 
-        let small = Layout::for_width(narrowest as f32);
-        assert!(small.compact() && small.stack_monitor() && small.stack_energy());
+        let small = for_width(narrowest as f32);
+        assert!(small.compact() && small.stack_energy());
         assert!(small.stack_panels());
-        assert_eq!((small.gutter(), small.band_min_width()), (32.0, 78.0));
+        assert_eq!((small.gutter(), small.bands_per_row), (32.0, 5));
 
-        let wide = Layout::for_width(1280.0);
-        assert!(!wide.compact() && !wide.stack_monitor() && !wide.stack_energy());
+        let wide = for_width(1280.0);
+        assert!(!wide.compact() && wide.stack_energy());
         assert!(!wide.stack_panels());
-        assert_eq!((wide.gutter(), wide.band_min_width()), (48.0, 68.0));
+        assert_eq!((wide.gutter(), wide.bands_per_row), (wide.inner / 20.0, 10));
         assert!((0..10).all(|band| wide.shows_frequency(band)));
 
-        assert_eq!(Layout::for_width(f32::NAN), Layout::for_width(0.0));
+        assert_eq!(for_width(f32::NAN), for_width(0.0));
         assert_eq!(
-            plot_width(Layout::for_width(4000.0)),
-            plot_width(Layout::for_width(Layout::MAX_WIDTH))
+            plot_width(for_width(4000.0)),
+            plot_width(for_width(PageFrame::WIDEST + 64.0))
         );
     }
 
