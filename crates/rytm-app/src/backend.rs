@@ -113,6 +113,22 @@ fn sponsor_skip_allowed(
         && active_ab_loop.is_none_or(|(a, b)| target_ms >= a && target_ms < b)
 }
 
+/// Where the playback that is over had no audio left, if it gave none since its last start or
+/// seek. An engine that stands at zero has only not begun yet.
+fn silent_from(end: &AudioMetrics) -> Option<u64> {
+    let over = end.status == PlaybackStatus::Stopped && end.raw_position_ms > 0;
+    (over && !end.sounded).then_some(end.raw_position_ms)
+}
+
+/// Drops a loop that starts where no audio is left. Every jump back there would end the playback
+/// at once, and so on for ever.
+fn drop_silent_loop(player: &mut PlayerEngineState, silent_from: Option<u64>) {
+    let starts_at = player.snapshot.ab_loop.map(|(a, _)| a);
+    if silent_from.is_some_and(|from| starts_at.is_some_and(|a| a >= from)) {
+        player.set_ab_loop(None);
+    }
+}
+
 fn parse_content_range_header(value: &str) -> Option<(u64, u64, Option<u64>)> {
     let rest = value.trim().strip_prefix("bytes ")?.trim();
     let (range_part, total_part) = rest.split_once('/')?;
@@ -1709,7 +1725,7 @@ impl LiveBackend {
             let play_generation = self.inner.play_generation.load(Ordering::Acquire);
             let video_session = self.inner.active_video_seq.load(Ordering::Acquire);
             let video_epoch = is_synced_cinema.then(|| self.current_sync_epoch());
-            let metrics = self.inner.audio.snapshot_metrics();
+            let metrics;
             let prev_audio_status;
 
             let mut eof_detected = false;
@@ -1725,6 +1741,9 @@ impl LiveBackend {
 
             {
                 let mut player = self.inner.player.write();
+                // Pause and Play change engine and player under this lock. An older look at the
+                // engine would take the listener's last word back.
+                metrics = self.inner.audio.snapshot_metrics();
                 current_media_id = if is_synced_cinema {
                     player.snapshot.current_video.as_ref().map(|v| v.id.clone())
                 } else {
@@ -1987,7 +2006,10 @@ impl LiveBackend {
                     && handled.swap(play_generation, Ordering::AcqRel) != play_generation
                 {
                     let bg = self.clone();
-                    tokio::spawn(async move { bg.handle_track_eof(play_generation).await });
+                    let silent_from = silent_from(&metrics);
+                    tokio::spawn(async move {
+                        bg.handle_track_eof(play_generation, silent_from).await;
+                    });
                 } else if let (Some(epoch), Some(id)) = (video_epoch, current_media_id.as_deref()) {
                     state_changed |= self.finish_native_video(id, video_session, epoch);
                 }
@@ -2965,6 +2987,22 @@ impl LiveBackend {
         }
     }
 
+    /// The engine is at the end of `play_gen`, nobody has noticed yet, and the listener has just
+    /// gone back. So the song, or the video of this `session`, goes on from there.
+    async fn go_on_after_the_end(&self, play_gen: u64, session: u64) {
+        let synced = *self.inner.video_mode.read() == Some(CinemaVideoMode::SyncedNative);
+        let video = self.inner.player.read().snapshot.current_video.clone();
+        if let Some(video) = video.filter(|_| synced) {
+            let start = CinemaStart::Reopen {
+                session,
+                repeat: false,
+            };
+            self.start_youtube_synced_audio(video, None, false, start);
+        } else {
+            self.load_again(play_gen, false).await;
+        }
+    }
+
     fn finish_native_video(&self, id: &str, session: u64, epoch: u64) -> bool {
         let (repeat_video, sleep, frame) = {
             let mut state = self.inner.resume_persistence.lock();
@@ -2991,6 +3029,7 @@ impl LiveBackend {
             }
             self.clear_finished_video(&mut state, id);
             let sleep = self.take_end_of_track_sleep_timer();
+            drop_silent_loop(&mut player, silent_from(&self.inner.audio.snapshot_metrics()));
             let repeat_video = if !sleep && player.snapshot.ab_loop.is_some() {
                 player.snapshot.current_video.clone()
             } else {
@@ -7904,33 +7943,47 @@ impl RytmBackend for LiveBackend {
                 let player = self.inner.player.read();
                 player.snapshot.current_track.as_ref().map(|track| track.id.clone())
             };
-            let mut gapless = self.inner.gapless_state.lock();
-            self.inner.audio.cancel_next();
-            let shown = song();
-            if self.apply_gapless_promotions(&mut gapless) && song() != shown {
-                // The song that was on screen is over, and the next one plays from its start.
-                drop(gapless);
-                return Ok(self.publish_state());
-            }
-            // One step under the player lock: another song could have the engine right after.
-            let (effective_ms, generation) = {
+            let (effective_ms, generation, session, over) = {
+                let mut gapless = self.inner.gapless_state.lock();
+                self.inner.audio.cancel_next();
+                let shown = song();
+                if self.apply_gapless_promotions(&mut gapless) && song() != shown {
+                    // The song that was on screen is over, and the next one plays from its start.
+                    drop(gapless);
+                    return Ok(self.publish_state());
+                }
+                // One step under the player lock: another song could have the engine right after.
                 let mut player = self.inner.player.write();
                 let effective_ms = player.seek_effective(position_ms);
                 let axis = player.snapshot.axis;
+                let mut over = false;
                 if native && self.native_audio_carries(axis) {
                     self.inner.gapless_generation.fetch_add(1, Ordering::AcqRel);
                     gapless.reset();
-                    self.inner.audio.seek_ms(effective_ms);
+                    if self.inner.audio.seek_ms(effective_ms) == MediaSeekResult::Stopped {
+                        let end = self.inner.audio.snapshot_metrics();
+                        over = end.status == PlaybackStatus::Stopped
+                            && effective_ms < end.raw_position_ms
+                            && matches!(
+                                player.snapshot.status,
+                                PlaybackStatus::Playing | PlaybackStatus::Loading
+                            );
+                    }
                 } else if axis == AppAxis::Music {
                     self.bump_sync_epoch();
                 }
                 (
                     effective_ms,
                     self.inner.play_generation.load(Ordering::Acquire),
+                    self.inner.active_video_seq.load(Ordering::Acquire),
+                    over,
                 )
             };
-            drop(gapless);
             self.on_music_seek(effective_ms);
+            if over {
+                self.go_on_after_the_end(generation, session).await;
+                return Ok(self.publish_state());
+            }
             self.checkpoint_playback(Checkpoint::Seek {
                 position_ms: effective_ms,
                 generation,
@@ -12597,6 +12650,7 @@ mod tests {
             seek_rollback_ms: None,
             position_ms: 5_000,
             raw_position_ms: 5_000,
+            sounded: true,
             duration_ms: 20_000,
             codec_info: String::new(),
             volume: 1.0,

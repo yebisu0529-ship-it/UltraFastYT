@@ -63,6 +63,9 @@ const DEFAULT_RATE: u32 = 48_000;
 const DEFAULT_SHARED_OUTPUT_LATENCY_MS: u32 = 35;
 /// Upper bound on compensated output buffer latency (ms).
 const MAX_OUTPUT_LATENCY_MS: u32 = 250;
+/// A position nearer than this (ms) to a song's stated length is its end. Catalogs
+/// state whole seconds, and files state a little more than they hold.
+const SONG_END_SLACK_MS: u64 = 1_000;
 /// Initial volume, matching `rytm_core::PlaybackSnapshot`.
 const DEFAULT_VOLUME: f32 = 0.85;
 /// Capacity of the non-blocking visualizer tap ring (in stereo samples).
@@ -221,6 +224,8 @@ pub struct AudioMetrics {
     pub seek_rollback_ms: Option<u64>,
     pub position_ms: u64,
     pub raw_position_ms: u64,
+    /// Whether any audio has been rendered since the last start or seek.
+    pub sounded: bool,
     pub duration_ms: u64,
     pub codec_info: String,
     pub volume: f32,
@@ -615,10 +620,22 @@ impl Inner {
         self.status.store(STATUS_STOPPED, Ordering::Release);
     }
 
+    /// Whether the position that was asked for is the end of `tap`'s song, so
+    /// that finding nothing to play there is no failure. If nobody knows the
+    /// length, the missing audio is what tells the end.
+    fn asked_for_the_end(&self, tap: &SourceTap) -> bool {
+        let position = self.seek_base_ms.load(Ordering::Relaxed);
+        let length = tap.effective_duration_hint_ms();
+        position > 0 && (length == 0 || position.abs_diff(length) < SONG_END_SLACK_MS)
+    }
+
     /// Settles the seek that `tap`'s decoder just ran and returns whether that
     /// decoder should keep decoding. A newer request supersedes the outcome.
-    /// Success confirms the target. Failure stops playback, because the decoder
-    /// would otherwise resume from wherever the failed seek left it.
+    /// Success confirms the target. If the decoder then finds no audio at all,
+    /// it comes back with [`AudioError::PastEnd`], as it does after a start.
+    /// At the end of the song that leaves `tap` at its end, from where one can
+    /// still seek back. Failure stops playback, because the decoder would
+    /// otherwise resume from wherever the failed seek left it.
     fn settle_seek(&self, tap: &Arc<SourceTap>, result: Result<(), AudioError>) -> bool {
         let mut pipe = self.pipeline.lock();
         if !pipe
@@ -636,7 +653,15 @@ impl Inner {
                 pipe.seek_fallback_ms = None;
                 true
             }
+            Err(AudioError::PastEnd) if self.asked_for_the_end(tap) => {
+                pipe.seek_fallback_ms = None;
+                tap.eof.store(true, Ordering::Release);
+                tap.ready.store(true, Ordering::Release);
+                self.leave_loading();
+                true
+            }
             Err(error) => {
+                tracing::warn!(%error, "seek failed");
                 self.stop_with_fault(format!("seek: {error}"), pipe.seek_fallback_ms.take());
                 false
             }
@@ -650,13 +675,17 @@ impl Inner {
             .active()
             .is_some_and(|active| Arc::ptr_eq(active, tap))
         {
-            let _ = self.status.compare_exchange(
-                STATUS_LOADING,
-                STATUS_PLAYING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            self.leave_loading();
         }
+    }
+
+    fn leave_loading(&self) {
+        let _ = self.status.compare_exchange(
+            STATUS_LOADING,
+            STATUS_PLAYING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     fn current_position_ms(&self) -> u64 {
@@ -1218,13 +1247,17 @@ fn decoder_thread(
         }
     };
 
+    let duration = decoded.duration_ms();
+    if duration > 0 {
+        tap.decoded_duration_ms.store(duration, Ordering::Relaxed);
+    }
     if start_ms > 0 && !inner.settle_seek(&tap, decoded.seek_ms(start_ms)) {
         tap.eof.store(true, Ordering::Release);
         tap.notify_pump();
         return;
     }
 
-    let decoded_duration = {
+    {
         let mut pipe = inner.pipeline.lock();
         if !pipe
             .gapless
@@ -1254,9 +1287,7 @@ fn decoder_thread(
                 inner.telemetry.set_track_lkfs(Some(lkfs));
             }
         }
-        let duration = decoded.duration_ms();
         if duration > 0 {
-            tap.decoded_duration_ms.store(duration, Ordering::Relaxed);
             inner.decoded_duration_ms.store(duration, Ordering::Relaxed);
         }
         let desc = decoded.describe();
@@ -1282,15 +1313,16 @@ fn decoder_thread(
         } else {
             *codec_guard = src_codec;
         }
-        duration
-    };
-    if decoded_duration > 0 {
-        tap.set_waveform_duration_hint(decoded_duration);
+    }
+    if duration > 0 {
+        tap.set_waveform_duration_hint(duration);
     }
 
     let chunk = (output_rate as usize * STEREO * DECODER_CHUNK_MS / 1_000).max(STEREO * 2);
     let prefill = (output_rate as usize * STEREO * PREFILL_MS / 1_000).max(chunk);
     let mut scratch = vec![0.0_f32; chunk];
+    // Whether no audio has come since the last start or seek.
+    let mut silent = true;
 
     loop {
         if tap.is_cancelled() || inner.generation.load(Ordering::Acquire) != my_generation {
@@ -1308,14 +1340,10 @@ fn decoder_thread(
             if ms > 0 {
                 tap.freeze_waveform_prefix();
             }
+            silent = true;
             let result = decoded.seek_ms(ms);
-            match &result {
-                Ok(()) if ms == 0 => {
-                    let hint = tap.effective_duration_hint_ms();
-                    tap.reset_waveform(output_rate, hint);
-                }
-                Ok(()) => {}
-                Err(e) => tracing::warn!(error = %e, "seek failed"),
+            if result.is_ok() && ms == 0 {
+                tap.reset_waveform(output_rate, tap.effective_duration_hint_ms());
             }
             if !inner.settle_seek(&tap, result) {
                 tap.eof.store(true, Ordering::Release);
@@ -1353,26 +1381,26 @@ fn decoder_thread(
             tap.notify_pump();
             break;
         }
+        if read == 0 && silent {
+            drop(seek_req);
+            if inner.settle_seek(&tap, Err(AudioError::PastEnd)) {
+                continue;
+            }
+            tap.eof.store(true, Ordering::Release);
+            tap.notify_pump();
+            break;
+        }
         if read == 0 {
             tap.eof.store(true, Ordering::Release);
             tap.ready.store(true, Ordering::Release);
+            drop(seek_req);
             if status == STATUS_LOADING {
-                drop(seek_req);
-                if tap.ring.is_empty() {
-                    let message = inner
-                        .error
-                        .lock()
-                        .as_ref()
-                        .map(|fault| fault.message.clone())
-                        .unwrap_or_else(|| "audio stream ended with no decodable frames".into());
-                    inner.report_active_tap_error(&tap, message);
-                    break;
-                }
                 inner.finish_loading(&tap);
             }
             tap.notify_pump();
             continue;
         }
+        silent = false;
         let pushed = tap.ring.push(&scratch[..read]);
         let aligned = pushed & !1;
         let has_cb = inner.waveform_callback.read().is_some();
@@ -2235,8 +2263,8 @@ impl AudioEngine {
     }
 
     /// Seek into the current source. While `Stopped` this is a no-op.
-    pub fn seek_ms(&self, pos_ms: u64) {
-        let _ = self.seek_ms_impl(None, pos_ms);
+    pub fn seek_ms(&self, pos_ms: u64) -> MediaSeekResult {
+        self.seek_ms_impl(None, pos_ms)
     }
 
     /// Seek into the current source only if both the pipeline's active tap
@@ -3181,6 +3209,7 @@ impl AudioEngine {
             seek_rollback_ms,
             position_ms: inner.compensated_position_ms(),
             raw_position_ms: inner.current_position_ms(),
+            sounded: f64::from_bits(inner.src_frames_bits.load(Ordering::Relaxed)) > 0.0,
             duration_ms: if decoded > 0 {
                 decoded
             } else {
@@ -4003,6 +4032,187 @@ mod tests {
         let _ = std::fs::remove_file(wav);
     }
 
+    /// Songs, what the catalog says about their length, and where they end for the listener. The
+    /// first length is rounded up. The second song can be opened at its end but has nothing left
+    /// there. The third one is like a song from YouTube: its stated length reaches 7 ms beyond the
+    /// last packet. Nobody knows the length of the fourth one. FFmpeg plays the fifth one.
+    fn songs_with_their_ends(engine: &AudioEngine, name: &str) -> Vec<(PathBuf, u64, u64)> {
+        let wav = |ending: &str| test_wav(engine, &format!("{name}_{ending}.wav"), 2.0);
+        let webm = |ending: &str, bytes: &[u8]| {
+            let path = temp_wav(&format!("{name}_{ending}.webm"));
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let silence = include_bytes!("../tests/data/silence.webm");
+        let mut unstated = silence.to_vec();
+        let length = silence.windows(3).position(|id| id == [0x44, 0x89, 0x88]);
+        let void = [0xEC, 0x89, 0x00];
+        unstated[length.unwrap()..][..void.len()].copy_from_slice(&void);
+        let mut songs = vec![
+            (wav("rounded"), 2_500, 2_500),
+            (wav("exact"), 2_000, 2_000),
+            (webm("youtube", silence), 3_021, 3_021),
+            (webm("unstated", &unstated), 0, 9_000),
+        ];
+        songs.extend(song_for_ffmpeg(name).map(|song| (song, 2_500, 2_500)));
+        songs
+    }
+
+    /// Two silent seconds in a format that only FFmpeg reads here, if this PC has it.
+    fn song_for_ffmpeg(name: &str) -> Option<PathBuf> {
+        let length = 2 * SR * 4;
+        let mut au = b".snd".to_vec();
+        for field in [24, length, 3, SR, 2] {
+            au.extend(field.to_be_bytes());
+        }
+        au.resize(24 + length as usize, 0);
+        let path = temp_wav(&format!("{name}.au"));
+        std::fs::write(&path, au).unwrap();
+        let opened = crate::DecodedSource::open_file(&path, SR);
+        if let Err(error) = &opened {
+            eprintln!("Skipping the song for FFmpeg: {error}");
+        }
+        opened.is_ok().then_some(path)
+    }
+
+    fn play_until(engine: &AudioEngine, song: &Path, length_ms: u64, position_ms: u64) {
+        engine
+            .play_source(AudioInput::File(song.to_owned()), length_ms, String::new())
+            .unwrap();
+        render_until(engine, || position_of(engine) >= position_ms);
+    }
+
+    /// Renders what is left and checks that the song is over, not broken.
+    fn assert_ends_at(engine: &AudioEngine, end_ms: u64) {
+        render_until(engine, || {
+            !matches!(
+                engine.snapshot_metrics().status,
+                PlaybackStatus::Playing | PlaybackStatus::Loading
+            )
+        });
+        let over = engine.snapshot_metrics();
+        assert_eq!(over.status, PlaybackStatus::Stopped, "{end_ms}");
+        assert_eq!(over.seek_rollback_ms, None);
+        assert_eq!(over.raw_position_ms, end_ms);
+        assert!(!over.sounded);
+    }
+
+    fn wait_until_the_seek_is_settled(engine: &AudioEngine) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while engine.inner.pipeline.lock().seek_fallback_ms.is_some() {
+            let metrics = engine.snapshot_metrics();
+            assert!(Instant::now() < deadline, "never settled: {metrics:?}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_seek_to_the_end_ends_the_song() {
+        let engine = manually_clocked_engine();
+        for (song, length_ms, end_ms) in songs_with_their_ends(&engine, "seek_to_end") {
+            play_until(&engine, &song, length_ms, 100);
+            engine.seek_ms(end_ms);
+            assert_ends_at(&engine, end_ms);
+
+            // Before the first sound, as when a song goes on where another device left it.
+            engine
+                .play_source(AudioInput::File(song.clone()), length_ms, String::new())
+                .unwrap();
+            engine.seek_ms(end_ms);
+            assert_ends_at(&engine, end_ms);
+            let _ = std::fs::remove_file(song);
+        }
+    }
+
+    #[test]
+    fn a_paused_song_waits_at_its_end_and_can_go_back() {
+        let engine = manually_clocked_engine();
+        let old_rate = engine.output_sample_rate();
+        let new_rate = if old_rate == 44_100 { 48_000 } else { 44_100 };
+        for (song, length_ms, end_ms) in songs_with_their_ends(&engine, "paused_at_end") {
+            play_until(&engine, &song, length_ms, 100);
+            engine.pause();
+            engine.seek_ms(end_ms);
+            wait_until_the_seek_is_settled(&engine);
+            let waiting = engine.snapshot_metrics();
+            assert_eq!(waiting.status, PlaybackStatus::Paused);
+            assert_eq!(waiting.raw_position_ms, end_ms);
+
+            engine.seek_ms(500);
+            engine.resume();
+            render_until(&engine, || position_of(&engine) >= 600);
+            assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Playing);
+
+            // Another output opens the song anew, at the same place.
+            engine.pause();
+            engine.seek_ms(end_ms);
+            wait_until_the_seek_is_settled(&engine);
+            engine.change_output_rate(new_rate);
+            engine.resume();
+            assert_ends_at(&engine, end_ms);
+            engine.change_output_rate(old_rate);
+            let _ = std::fs::remove_file(song);
+        }
+    }
+
+    #[test]
+    fn a_seek_to_the_end_ends_a_gapless_promoted_track_too() {
+        let engine = manually_clocked_engine();
+        let first = test_wav(&engine, "promoted_seek_to_end_first.wav", 0.25);
+        for (song, _, end_ms) in songs_with_their_ends(&engine, "promoted_seek_to_end") {
+            stage_gapless_tracks(&engine, &first, AudioInput::File(song.clone()));
+            render_until(&engine, || !engine.drain_promotions().is_empty());
+            render_until(&engine, || position_of(&engine) >= 100);
+            engine.seek_ms(end_ms);
+            assert_ends_at(&engine, end_ms);
+            let _ = std::fs::remove_file(song);
+        }
+        let _ = std::fs::remove_file(first);
+    }
+
+    #[test]
+    fn a_song_that_lacks_audio_before_its_end_has_not_ended() {
+        let engine = manually_clocked_engine();
+        // Two of the eight seconds that its header promises.
+        let short_wav = test_wav(&engine, "lacks_audio.wav", 8.0);
+        let bytes = std::fs::read(&short_wav).unwrap();
+        std::fs::write(&short_wav, &bytes[..bytes.len() / 4]).unwrap();
+        let songs = [Some(short_wav), song_for_ffmpeg("lacks_audio")];
+        for song in songs.into_iter().flatten() {
+            for heard_ms in [100, 0, 100, 0, 100, 0] {
+                play_until(&engine, &song, 8_000, heard_ms);
+                engine.seek_ms(4_000);
+                render_until(&engine, || {
+                    !matches!(
+                        engine.snapshot_metrics().status,
+                        PlaybackStatus::Playing | PlaybackStatus::Loading
+                    )
+                });
+                let refused = engine.snapshot_metrics();
+                assert!(matches!(refused.status, PlaybackStatus::Error(_)), "{refused:?}");
+                assert_eq!(refused.raw_position_ms, 4_000);
+            }
+            engine.stop();
+            let _ = std::fs::remove_file(song);
+        }
+    }
+
+    #[test]
+    fn a_slow_last_millisecond_counts_as_sound() {
+        let engine = manually_clocked_engine();
+        let song = test_wav(&engine, "last_millisecond.wav", 2.0);
+        engine.set_playback_rate(0.5);
+        play_until(&engine, &song, 2_000, 100);
+        engine.seek_ms(1_999);
+        assert!(!engine.snapshot_metrics().sounded);
+        render_until(&engine, || {
+            engine.snapshot_metrics().status == PlaybackStatus::Stopped
+        });
+        assert!(engine.snapshot_metrics().sounded);
+        engine.stop();
+        let _ = std::fs::remove_file(song);
+    }
+
     #[test]
     fn failed_seek_falls_back_to_the_seek_the_decoder_completed() {
         let engine = manually_clocked_engine();
@@ -4175,6 +4385,30 @@ mod tests {
         );
         assert_eq!(failed.raw_position_ms, played);
 
+        engine.stop();
+    }
+
+    #[test]
+    fn a_song_with_nothing_left_yields_to_a_newer_seek() {
+        let engine = manually_clocked_engine();
+        // The test acts as the decoder here too.
+        let tap = SourceTap::new(4_096, 2_000, "pcm".into(), None, None, 1, true);
+        engine
+            .inner
+            .pipeline
+            .lock()
+            .gapless
+            .set_active(Some(Arc::clone(&tap)));
+        engine.inner.status.store(STATUS_LOADING, Ordering::Release);
+        engine.seek_ms(2_000);
+        assert_eq!(tap.seek_req.lock().take(), Some(2_000));
+        assert!(engine.inner.settle_seek(&tap, Ok(())));
+
+        // Nothing is there, and the listener goes back before the decoder could say so.
+        engine.seek_ms(500);
+        assert!(engine.inner.settle_seek(&tap, Err(AudioError::PastEnd)));
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Loading);
+        assert_eq!(tap.seek_req.lock().take(), Some(500));
         engine.stop();
     }
 

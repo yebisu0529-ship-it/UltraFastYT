@@ -1263,6 +1263,8 @@ pub(crate) fn spawn_standby_predecoder_with_hooks(
 
             let chunk = (output_rate as usize * STEREO * DECODER_CHUNK_MS / 1_000).max(STEREO * 2);
             let mut scratch = vec![0.0_f32; chunk];
+            // Whether no audio has come since the last seek.
+            let mut silent = false;
 
             loop {
                 if tap.should_stop_predecoding(&current_gen) {
@@ -1285,6 +1287,7 @@ pub(crate) fn spawn_standby_predecoder_with_hooks(
                     if ms > 0 {
                         tap.freeze_waveform_prefix();
                     }
+                    silent = true;
                     let result = src.seek_ms(ms);
                     if result.is_ok() && ms == 0 {
                         tap.reset_waveform(output_rate, tap.effective_duration_hint_ms());
@@ -1328,12 +1331,25 @@ pub(crate) fn spawn_standby_predecoder_with_hooks(
                     fail_predecoder(&tap, e.to_string(), on_active_error.as_ref());
                     break;
                 }
+                if read == 0
+                    && silent
+                    && let Some(settle) = &on_active_seek
+                {
+                    drop(seek_req);
+                    if settle(&tap, Err(AudioError::PastEnd)) {
+                        continue;
+                    }
+                    tap.eof.store(true, Ordering::Release);
+                    tap.notify_pump();
+                    break;
+                }
                 if read == 0 {
                     tap.eof.store(true, Ordering::Release);
                     tap.ready.store(true, Ordering::Release);
                     tap.notify_pump();
                     continue;
                 }
+                silent = false;
                 let pushed = tap.ring.push(&scratch[..read]);
                 let aligned = pushed & !1;
                 let has_cb = waveform_callback

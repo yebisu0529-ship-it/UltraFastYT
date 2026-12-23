@@ -58,4 +58,7 @@ pub enum AudioError {
     Io(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    /// The requested position has no audio at or behind it.
+    #[error("no audio from this position on")]
+    PastEnd,
 }

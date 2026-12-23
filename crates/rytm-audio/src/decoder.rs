@@ -25,6 +25,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Waker};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Condvar as ParkingCondvar, Mutex as ParkingMutex};
@@ -42,7 +43,7 @@ use symphonia::core::codecs::{
     CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32LE, CODEC_TYPE_PCM_S8,
     CODEC_TYPE_PCM_U8, CODEC_TYPE_VORBIS,
 };
-use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey, Value as MetaValue};
@@ -2039,7 +2040,7 @@ impl SymphoniaSource {
                     track_id: Some(self.track_id),
                 },
             )
-            .map_err(map_symphonia("seek"))?;
+            .map_err(map_symphonia_seek)?;
         let mut landed_frame = self.frames_for_timestamp(seeked.actual_ts);
         match &mut self.decoder {
             PacketDecoder::Symphonia { decoder, .. } => decoder.reset(),
@@ -2081,6 +2082,8 @@ struct FfmpegPcmSource {
     input_desc: String,
     input_kind: FfmpegInput,
     stderr_tail: Arc<Mutex<String>>,
+    stderr_reader: Option<JoinHandle<()>>,
+    start_ms: u64,
     total_bytes_read: u64,
     eof: bool,
 }
@@ -2491,6 +2494,7 @@ struct SpawnedFfmpeg {
     child: Child,
     stdout: BufReader<ChildStdout>,
     stderr_tail: Arc<Mutex<String>>,
+    stderr_reader: JoinHandle<()>,
     pump_stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -2578,7 +2582,7 @@ fn spawn_ffmpeg(
     // Drain stderr on a side thread so the pipe never blocks the decoder,
     // keeping a small tail for error messages.
     let tail_handle = Arc::clone(&stderr_tail);
-    if let Err(e) = std::thread::Builder::new()
+    let stderr_reader = match std::thread::Builder::new()
         .name("ffmpeg-stderr".into())
         .spawn(move || {
             let mut buf = [0_u8; 512];
@@ -2597,13 +2601,15 @@ fn spawn_ffmpeg(
                     }
                 }
             }
-        })
-    {
-        pump_stop.store(true, Ordering::Release);
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(AudioError::Ffmpeg(format!("stderr thread: {e}")));
-    }
+        }) {
+        Ok(reader) => reader,
+        Err(e) => {
+            pump_stop.store(true, Ordering::Release);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AudioError::Ffmpeg(format!("stderr thread: {e}")));
+        }
+    };
 
     if let FfmpegInput::HttpPipe {
         user_agent,
@@ -2678,6 +2684,7 @@ fn spawn_ffmpeg(
         child,
         stdout: BufReader::with_capacity(FFMPEG_BLOCK_FRAMES * 2 * 4, stdout),
         stderr_tail,
+        stderr_reader,
         pump_stop,
     })
 }
@@ -2770,6 +2777,8 @@ impl FfmpegPcmSource {
             input_desc: input.to_string(),
             input_kind,
             stderr_tail: spawned.stderr_tail,
+            stderr_reader: Some(spawned.stderr_reader),
+            start_ms: ss_ms.unwrap_or(0),
             total_bytes_read: 0,
             eof: false,
         })
@@ -2783,19 +2792,22 @@ impl FfmpegPcmSource {
         self.stdout = Some(spawned.stdout);
         self.pump_stop = spawned.pump_stop;
         self.stderr_tail = spawned.stderr_tail;
+        self.stderr_reader = Some(spawned.stderr_reader);
+        self.start_ms = ss_ms.unwrap_or(0);
         self.total_bytes_read = 0;
         self.eof = false;
         Ok(())
     }
 
-    fn stderr_message(&self) -> String {
+    fn last_stderr_line(&self) -> Option<String> {
         let tail = self.stderr_tail.lock().unwrap_or_else(|p| p.into_inner());
-        tail.lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("ffmpeg exited abnormally")
-            .trim()
-            .to_string()
+        let line = tail.lines().rev().find(|l| !l.trim().is_empty())?;
+        Some(line.trim().to_string())
+    }
+
+    fn stderr_message(&self) -> String {
+        self.last_stderr_line()
+            .unwrap_or_else(|| "ffmpeg exited abnormally".into())
     }
 
     /// Read the next block of PCM into `out`; returns `true` at end of stream.
@@ -2844,10 +2856,17 @@ impl FfmpegPcmSource {
             .store(true, std::sync::atomic::Ordering::Release);
         let status = self.child.as_mut().and_then(|c| c.wait().ok());
         let ok_exit = status.map(|s| s.success()).unwrap_or(false);
-        if !ok_exit || self.total_bytes_read == 0 {
-            return Err(AudioError::Ffmpeg(self.stderr_message()));
+        // Its last words may arrive after it has gone.
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join();
         }
-        Ok(true)
+        // It starts at any position, and where no audio is left it has nothing to complain about.
+        let started_behind_the_audio = self.start_ms > 0 && self.last_stderr_line().is_none();
+        if ok_exit && (self.total_bytes_read > 0 || started_behind_the_audio) {
+            Ok(true)
+        } else {
+            Err(AudioError::Ffmpeg(self.stderr_message()))
+        }
     }
 
     fn kill(&mut self) {
@@ -3211,7 +3230,9 @@ impl DecodedSource {
 
     /// Seek to `ms` into the stream. Symphonia discards decoded frames before
     /// the requested position when the container lands early. FFmpeg respawns
-    /// the child with `-ss`.
+    /// the child with `-ss`. Where no audio is left, this fails with
+    /// [`AudioError::PastEnd`], or the next read finds the end at once. Seeking
+    /// back from there works.
     pub fn seek_ms(&mut self, ms: u64) -> Result<(), AudioError> {
         self.resampler.reset();
         self.eof = false;
@@ -3326,6 +3347,16 @@ fn local_path_from_url_for_os(url: &str, is_windows: bool) -> Option<PathBuf> {
 /// Map a URL (or bare local path) to a local file path when applicable.
 fn local_path_from_url(url: &str) -> Option<PathBuf> {
     local_path_from_url_for_os(url, cfg!(windows))
+}
+
+/// A reader that knows the length refuses a position behind it. Any other one looks for the
+/// position until the data is over.
+fn map_symphonia_seek(error: SymphoniaError) -> AudioError {
+    match error {
+        SymphoniaError::SeekError(SeekErrorKind::OutOfRange) => AudioError::PastEnd,
+        SymphoniaError::IoError(e) if e.kind() == ErrorKind::UnexpectedEof => AudioError::PastEnd,
+        other => map_symphonia("seek")(other),
+    }
 }
 
 fn map_symphonia(

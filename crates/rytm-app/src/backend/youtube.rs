@@ -173,10 +173,11 @@ pub(super) mod bench {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use parking_lot::Mutex;
     use rytm_core::config::ConfigManager;
     use rytm_core::{AppAxis, PlaybackSnapshot, Track, WsEvent};
     use rytm_server::ServerState;
-    use tokio::sync::broadcast;
+    use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
     use super::LiveBackend;
     use super::fake::FakeYouTube;
@@ -185,9 +186,15 @@ pub(super) mod bench {
         pub backend: LiveBackend,
         pub youtube: Arc<FakeYouTube>,
         pub dir: PathBuf,
-        events: broadcast::Receiver<WsEvent>,
-        toasts: Vec<String>,
+        events: Mutex<Receiver<WsEvent>>,
+        heard: Mutex<Heard>,
         _server: Arc<ServerState>,
+    }
+
+    #[derive(Default)]
+    struct Heard {
+        toasts: Vec<String>,
+        skips: Vec<u64>,
     }
 
     impl Bench {
@@ -205,43 +212,65 @@ pub(super) mod bench {
                 false,
             )
             .unwrap();
-            let origin = serve_audio(silent_wav(seconds));
             {
                 let mut config = backend.inner.config.write();
-                config.invidious_url = Some(origin.clone());
                 config.locale = "ja".into();
                 config.sheetsage.enabled = false;
                 config.sponsorblock_music_skip = false;
                 config.discord_rpc_enabled = false;
             }
             let youtube = FakeYouTube::install(&backend);
-            *youtube.audio_url.lock() = format!("{origin}/song.wav");
             let server = Arc::new(ServerState::new(Arc::new(backend.clone()), "test"));
             backend.attach_server_state(&server);
-            Self {
-                events: server.ws.subscribe(),
+            let bench = Self {
+                events: Mutex::new(server.ws.subscribe()),
                 backend,
                 youtube,
                 dir,
-                toasts: Vec::new(),
+                heard: Mutex::default(),
                 _server: server,
-            }
+            };
+            bench.stream(silent_wav(seconds));
+            bench
+        }
+
+        /// From now on every song streams `audio`.
+        pub fn stream(&self, audio: Vec<u8>) {
+            let origin = serve_audio(audio);
+            *self.youtube.audio_url.lock() = format!("{origin}/song");
+            self.backend.inner.config.write().invidious_url = Some(origin);
         }
 
         /// Everything the listener was told so far.
         pub fn toasts(&mut self) -> &[String] {
-            while let Ok(event) = self.events.try_recv() {
-                if let WsEvent::Toast { message, .. } = event {
-                    self.toasts.push(message);
+            self.listen();
+            &self.heard.get_mut().toasts
+        }
+
+        /// The milliseconds that every automatic skip so far has saved.
+        pub fn skips(&mut self) -> &[u64] {
+            self.listen();
+            &self.heard.get_mut().skips
+        }
+
+        fn listen(&self) {
+            let (mut events, mut heard) = (self.events.lock(), self.heard.lock());
+            loop {
+                match events.try_recv() {
+                    Ok(WsEvent::Toast { message, .. }) => heard.toasts.push(message),
+                    Ok(WsEvent::SponsorSkipped { saved_ms, .. }) => heard.skips.push(saved_ms),
+                    Ok(_) => {}
+                    Err(TryRecvError::Lagged(lost)) => panic!("{lost} events went unheard"),
+                    Err(_) => return,
                 }
             }
-            &self.toasts
         }
 
         /// Runs the player's own clock until `done`, or fails after ten seconds.
         pub async fn until(&self, what: &str, done: impl Fn(&PlaybackSnapshot) -> bool) {
             for tick in 1..=400u64 {
                 self.backend.ticker_step(tick).await;
+                self.listen();
                 if done(&self.backend.current_snapshot()) {
                     return;
                 }

@@ -3,6 +3,9 @@ use std::f64::consts::TAU;
 
 const RATE: u32 = 48_000;
 const WINDOW_FRAMES: usize = RATE as usize / 10;
+/// Three seconds in the format of YouTube. Like YouTube's files, it states a length that reaches
+/// 7 ms beyond its last packet.
+const SILENCE: &[u8] = include_bytes!("../../tests/data/silence.webm");
 
 fn marked_wav() -> Vec<u8> {
     let frames = RATE * 5;
@@ -73,6 +76,51 @@ fn wav_seek_starts_at_the_requested_frame() {
     assert_eq!(tail, reference[2 * frame_at(4_999)..]);
     assert_eq!(source.read(&mut [0.0; 2]), 0);
     assert!(source.take_error().is_none());
+}
+
+#[test]
+fn a_seek_behind_the_last_audio_is_told_apart_and_can_be_taken_back() {
+    for (song, end_ms) in [(marked_wav(), 5_001), (SILENCE.to_vec(), 3_021)] {
+        let mut source = DecodedSource::open_bytes(song, RATE).unwrap();
+        for ms in [end_ms, end_ms + 60_000] {
+            let result = source.seek_ms(ms);
+            assert!(matches!(result, Err(AudioError::PastEnd)), "{ms} ms: {result:?}");
+        }
+        source.seek_ms(1_000).unwrap();
+        read_frames(&mut source, WINDOW_FRAMES);
+    }
+}
+
+#[test]
+fn ffmpeg_ends_behind_the_last_audio_and_fails_where_the_file_breaks_off() {
+    if FfmpegPcmSource::find_ffmpeg().is_none() {
+        eprintln!("Skipping because FFmpeg is unavailable");
+        return;
+    }
+    let open = |name: &str, song: &[u8]| {
+        let path = std::env::temp_dir().join(format!("rytm-{name}-{}", std::process::id()));
+        std::fs::write(&path, song).unwrap();
+        let child = FfmpegPcmSource::open(&path.to_string_lossy(), RATE, None, None).unwrap();
+        let kind = SourceKind::Ffmpeg(child);
+        let (codec, note, info) = ("ffmpeg".into(), String::new(), String::new());
+        (DecodedSource::wrap(kind, codec, RATE, 2, note, RATE, info, 0), path)
+    };
+    let (mut whole, whole_path) = open("whole", SILENCE);
+    for ms in [3_021, 63_021] {
+        whole.seek_ms(ms).unwrap();
+        assert_eq!(whole.read(&mut [0.0; 64]), 0, "{ms} ms");
+        assert!(whole.take_error().is_none(), "{ms} ms");
+    }
+    whole.seek_ms(1_000).unwrap();
+    read_frames(&mut whole, WINDOW_FRAMES);
+
+    let (mut half, half_path) = open("half", &SILENCE[..2_450]);
+    half.seek_ms(3_021).unwrap();
+    assert_eq!(half.read(&mut [0.0; 64]), 0);
+    assert!(matches!(half.take_error(), Some(AudioError::Ffmpeg(_))));
+    drop((whole, half));
+    std::fs::remove_file(whole_path).unwrap();
+    std::fs::remove_file(half_path).unwrap();
 }
 
 fn encode_opus(container: &str) -> Option<Vec<u8>> {
