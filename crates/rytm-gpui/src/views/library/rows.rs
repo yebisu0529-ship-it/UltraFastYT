@@ -31,7 +31,7 @@ use crate::{
     },
     http_client::track_cover_url,
     i18n::Text,
-    icons::{IconName, icon},
+    icons::{IconName, heart, icon},
     state::{AppStore, MusicView},
     views::{
         home::{
@@ -297,7 +297,7 @@ fn list_row(
         } else {
             store.t("Like", "高評価")
         };
-        let heart = icon(IconName::Heart).when(liked, |heart| heart.text_color(accent));
+        let heart = heart(liked).when(liked, |heart| heart.text_color(accent));
         Button::new(("library-like", index))
             .ghost()
             .small()

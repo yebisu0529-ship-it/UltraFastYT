@@ -33,6 +33,7 @@ const PIXELS_PER_NOTCH: f32 = 48.0;
 
 const RAIL_W: f32 = 76.0;
 const COMPACT_RAIL_W: f32 = 60.0;
+const DOCK_RAIL_W: f32 = 88.0;
 const RAIL_H: f32 = 22.0;
 const TRACK_H: f32 = 4.0;
 const KNOB_REST: f32 = 8.0;
@@ -267,6 +268,8 @@ impl WheelStep {
 pub(crate) enum RailSize {
     /// For a row without room to spare. The level shows above the rail instead of beside it.
     Compact,
+    /// For the dock, longer. The level shows above it too, so the row ends where the rail ends.
+    Dock,
     Regular,
     /// One and a half times, beside the large controls of a fullscreen video.
     Big,
@@ -275,7 +278,7 @@ pub(crate) enum RailSize {
 impl RailSize {
     fn scale(self) -> f32 {
         match self {
-            Self::Compact | Self::Regular => 1.0,
+            Self::Compact | Self::Dock | Self::Regular => 1.0,
             Self::Big => 1.5,
         }
     }
@@ -284,6 +287,7 @@ impl RailSize {
     fn rail(self) -> f32 {
         match self {
             Self::Compact => COMPACT_RAIL_W,
+            Self::Dock => DOCK_RAIL_W,
             Self::Regular | Self::Big => RAIL_W,
         }
     }
@@ -291,7 +295,7 @@ impl RailSize {
     /// Width a row needs for the rail and its level.
     pub(crate) fn width(self) -> f32 {
         match self {
-            Self::Compact => COMPACT_RAIL_W,
+            Self::Compact | Self::Dock => self.rail(),
             Self::Regular | Self::Big => CANVAS_WIDTH * self.scale(),
         }
     }
@@ -661,7 +665,7 @@ fn paint_label(
         .text_system()
         .shape_line(text, scaled(LABEL_SIZE), &[run], None);
     let origin = match size {
-        RailSize::Compact => point(
+        RailSize::Compact | RailSize::Dock => point(
             rail.center().x - line.width * 0.5,
             rail.top() - scaled(LABEL_LINE),
         ),
@@ -847,7 +851,12 @@ mod tests {
 
     #[test]
     fn the_knob_sits_under_the_pointer_at_every_percent() {
-        for size in [RailSize::Compact, RailSize::Regular, RailSize::Big] {
+        for size in [
+            RailSize::Compact,
+            RailSize::Dock,
+            RailSize::Regular,
+            RailSize::Big,
+        ] {
             let at = |offset: f32| size.percent_at(offset * size.scale());
             for value in 0..=100 {
                 let knob = size.knob_offset(pct(value));

@@ -28,7 +28,7 @@ use crate::{
     },
     http_client::{sized_cover_url, video_thumb_url},
     i18n::{Locale, tr_pair},
-    icons::{IconName, icon},
+    icons::{Icon, IconName, heart, icon},
     navigation,
     state::{AppStore, MusicView, YtView},
     theme::{RytmThemePalette, mix_accent},
@@ -368,7 +368,7 @@ fn cover(
 /// A small icon button on a song. It names itself, and its click stays off the song behind it.
 fn song_action(
     id: impl Into<ElementId>,
-    glyph: IconName,
+    glyph: Icon,
     label: &'static str,
     side: f32,
     cx: &Context<UltraFastApp>,
@@ -390,7 +390,7 @@ fn song_action(
             cx.stop_propagation();
             act(app, cx);
         }))
-        .child(icon(glyph).size(px(side * 0.5)))
+        .child(glyph.size(px(side * 0.5)))
 }
 
 fn like_label(locale: Locale, liked: bool) -> &'static str {
@@ -421,7 +421,7 @@ pub(super) fn song_actions(
         let track = track.clone();
         song_action(
             id(name),
-            action.glyph(),
+            icon(action.glyph()),
             action.label(style.locale),
             24.0,
             cx,
@@ -435,7 +435,7 @@ pub(super) fn song_actions(
         let track = track.clone();
         song_action(
             id("like"),
-            IconName::Heart,
+            heart(liked),
             like_label(style.locale, liked),
             24.0,
             cx,
@@ -760,7 +760,7 @@ fn render_track_card(
         let track = track.clone();
         song_action(
             ElementId::Name(format!("{name}-{key}").into()),
-            action.glyph(),
+            icon(action.glyph()),
             action.label(locale),
             22.0,
             cx,
@@ -775,7 +775,7 @@ fn render_track_card(
         let track = track.clone();
         song_action(
             ElementId::Name(format!("hc-like-{key}").into()),
-            IconName::Heart,
+            heart(liked),
             like_label(locale, liked),
             22.0,
             cx,

@@ -149,6 +149,15 @@ pub(crate) fn segment(
     chosen: bool,
     palette: &RytmThemePalette,
 ) -> Stateful<Div> {
+    bare_segment(id, chosen, palette).child(label.into())
+}
+
+/// A [`segment`] that is still empty, for one that holds more than its name.
+pub(crate) fn bare_segment(
+    id: impl Into<ElementId>,
+    chosen: bool,
+    palette: &RytmThemePalette,
+) -> Stateful<Div> {
     let accent = rgb(palette.accent);
     let bright = rgb(palette.foreground);
     div()
@@ -159,6 +168,7 @@ pub(crate) fn segment(
         .rounded(px(corners(palette).thumb))
         .flex()
         .items_center()
+        .gap(px(space::S))
         .text_xs()
         .font_weight(if chosen {
             FontWeight::SEMIBOLD
@@ -175,7 +185,6 @@ pub(crate) fn segment(
         .when(!chosen, |segment| {
             segment.hover(move |s| s.text_color(bright))
         })
-        .child(label.into())
 }
 
 /// The one thing a page or a part of it is there for.

@@ -29,7 +29,7 @@ type AppCx<'a> = Context<'a, UltraFastApp>;
 type Pair = (&'static str, &'static str);
 
 const PANEL_WIDTH: f32 = 740.0;
-const TITLEBAR_INSET: f32 = 44.0;
+const TITLEBAR_INSET: f32 = crate::components::titlebar::TITLEBAR_HEIGHT;
 const SCREEN_MARGIN: f32 = 32.0;
 const HEADER_AND_FOOTER: f32 = 120.0;
 const MIN_BODY_HEIGHT: f32 = 160.0;

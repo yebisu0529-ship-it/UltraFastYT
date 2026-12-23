@@ -9,7 +9,7 @@ use gpui::{
     anchored, canvas, deferred, div, fill, img, linear_color_stop, linear_gradient, point,
     prelude::FluentBuilder as _, px, rgb, size,
 };
-use gpui_component::{ActiveTheme as _, TitleBar, tooltip::Tooltip};
+use gpui_component::{ActiveTheme as _, TitleBar};
 use rytm_core::{AppAxis, AppConfig, GlassMode, PlaybackStatus, WaveformFxMode};
 
 static BRAND_APP_ICON: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
@@ -26,7 +26,13 @@ pub fn brand_app_icon() -> Arc<gpui::Image> {
 use crate::{
     WindowAction,
     app::{ControlAction, Overlay, UltraFastApp},
-    components::SHORTCUT_CONTEXT,
+    components::{
+        SHORTCUT_CONTEXT,
+        dock::hints::{self, Hinted as _},
+        page::{PageFrame, space},
+        parts::{CONTROL, bare_segment, corners, segments},
+        sidebar::SIDEBAR_WIDTH,
+    },
     http_client::image_url,
     i18n::{Locale, Text, tr_pair},
     icons::{IconName, icon},
@@ -269,7 +275,15 @@ fn swallow_titlebar_drag(_: &gpui::MouseDownEvent, window: &mut Window, cx: &mut
     cx.stop_propagation();
 }
 
-const TITLEBAR_HEIGHT: f32 = 44.0;
+pub(crate) const TITLEBAR_HEIGHT: f32 = 48.0;
+/// What the bar keeps free before its first child, on macOS for the buttons of the window.
+const BAR_START: f32 = if cfg!(target_os = "macos") {
+    80.0
+} else {
+    12.0
+};
+const SEARCH_MIN: f32 = 152.0;
+const SEARCH_MAX: f32 = 360.0;
 const THEME_POPOVER_GAP: f32 = 6.0;
 const THEME_POPOVER_EDGE: f32 = 10.0;
 const THEME_POPOVER_MIN_HEIGHT: f32 = 120.0;
@@ -513,6 +527,55 @@ pub(crate) fn glass_section(picker: &GlassPicker, cx: &Context<UltraFastApp>) ->
         )
 }
 
+/// A button of the bar without its glyph. It gets a surface under the pointer or while `on`.
+fn bar_shell(id: &'static str, on: bool, palette: &RytmThemePalette) -> Stateful<Div> {
+    let accent = rgb(palette.accent);
+    let (hover, bright) = (rgb(palette.hover), rgb(palette.foreground));
+    div()
+        .id(id)
+        .key_context(SHORTCUT_CONTEXT)
+        .size(px(CONTROL))
+        .flex_none()
+        .rounded(px(corners(palette).control))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(if on {
+            accent
+        } else {
+            rgb(palette.secondary_text)
+        })
+        .when(on, |button| button.bg(accent.alpha(0.16)))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover).text_color(bright))
+        .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
+}
+
+fn bar_button(
+    id: &'static str,
+    glyph: IconName,
+    on: bool,
+    palette: &RytmThemePalette,
+) -> Stateful<Div> {
+    bar_shell(id, on, palette).child(icon(glyph).size(px(16.0)))
+}
+
+/// One of the two sides of the app. In a narrow window only its glyph is left.
+fn axis_tab(
+    id: &'static str,
+    (glyph, tint): (IconName, Hsla),
+    name: &'static str,
+    named: bool,
+    chosen: bool,
+    palette: &RytmThemePalette,
+) -> Stateful<Div> {
+    bare_segment(id, chosen, palette)
+        .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
+        .child(icon(glyph).size(px(14.0)).text_color(tint))
+        .when(named, |tab| tab.child(name))
+        .when(!named, |tab| tab.hint(name))
+}
+
 pub fn render(
     app: &mut UltraFastApp,
     window: &mut Window,
@@ -520,17 +583,15 @@ pub fn render(
 ) -> impl IntoElement {
     let width = f32::from(window.viewport_size().width);
     let popover_max_height = theme_popover_max_height(f32::from(window.viewport_size().height));
-    let compact = width < 1024.0;
-    let icon_search = width < 884.0;
-    let icon_tabs = width < 736.0;
-    let search_width = if icon_search {
-        34.0
-    } else {
-        (width - 920.0).clamp(152.0, 260.0)
-    };
+    // The brand takes the width of the sidebar below it. What follows then starts on the line on
+    // which the pages begin.
+    let over_sidebar = width >= 820.0;
+    let search_field = width >= 960.0;
+    let tab_names = width >= 600.0;
+    let copilot_name = width >= 1080.0;
+    let language = width >= 1000.0;
     let palette = current_palette(app);
     let accent = rgb(palette.accent);
-    let accent2 = rgb(palette.secondary_accent);
     let on_accent = rgb(palette.on_accent);
     let bg_elevated = rgb(palette.elevated);
     let bg_panel = rgb(palette.panel);
@@ -612,12 +673,8 @@ pub fn render(
     } else {
         "ALPHA".to_string()
     };
-    let lang_badge = match locale {
-        Locale::En => "EN",
-        Locale::Ja => "JA",
-    };
 
-    let radius_sm = px(palette.radius.max(4) as f32);
+    let radius_sm = px(corners(&palette).control);
     let radius_lg = px(palette.radius_large.max(8) as f32);
 
     // Left: Logo badge + brand + ALPHA / Update pill
@@ -625,8 +682,13 @@ pub fn render(
         .flex()
         .when(width < 464.0, |el| el.hidden())
         .items_center()
-        .gap_2()
+        .gap(px(space::S))
         .flex_none()
+        .pl(px(space::XS))
+        .when(over_sidebar, |zone| {
+            let page = SIDEBAR_WIDTH + PageFrame::new(width - SIDEBAR_WIDTH).margin;
+            zone.min_w(px(page - BAR_START - space::M))
+        })
         .child(
             div()
                 .id("brand-logo-badge")
@@ -653,7 +715,7 @@ pub fn render(
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(fg)
-                        .when(width < 940.0, |el| el.hidden())
+                        .when(!over_sidebar, |el| el.hidden())
                         .child(app.store.tr(Text::App)),
                 ),
         )
@@ -662,27 +724,22 @@ pub fn render(
                 .id("titlebar-update-pill")
                 .key_context(SHORTCUT_CONTEXT)
                 .flex()
-                .when(width < 1160.0 && !update_available, |el| el.hidden())
-                .when(width < 884.0, |el| el.hidden())
+                .when(!over_sidebar, |el| el.hidden())
                 .items_center()
-                .gap_1()
-                .px_2()
-                .h(px(20.0))
-                .rounded_full()
+                .gap(px(space::XS))
+                .px(px(space::S))
+                .h(px(space::XL))
+                .rounded(radius_sm)
                 .cursor_pointer()
                 .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .border_1()
                 .when(update_available, |el| {
                     el.bg(accent.alpha(0.18))
-                        .border_color(accent.alpha(0.65))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(accent)
                         .hover(|s| s.bg(accent.alpha(0.28)))
                 })
                 .when(!update_available, |el| {
-                    el.bg(bg_panel)
-                        .border_color(border)
-                        .text_color(fg_muted)
+                    el.text_color(fg_muted)
                         .hover(|s| s.bg(bg_hover).text_color(fg_sec))
                 })
                 .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
@@ -695,177 +752,113 @@ pub fn render(
                 .child(div().max_w(px(88.0)).truncate().child(update_label)),
         );
 
-    // Center: Interactive Ctrl+K quick search bar + Dual-axis underlined tabs
+    // The search field and the switch between the two sides of the app.
     let center_zone = div()
         .flex()
+        .flex_1()
         .items_center()
-        .gap_3()
+        .gap(px(space::M))
         .min_w_0()
         .child(
             div()
                 .id("titlebar-quick-search")
                 .key_context(SHORTCUT_CONTEXT)
-                .w(px(search_width))
-                .when(icon_search, |el| {
-                    el.tooltip(move |window, cx| Tooltip::new(search_placeholder).build(window, cx))
-                })
-                .h(px(28.0))
-                .px_2p5()
+                .h(px(CONTROL))
                 .rounded(radius_sm)
-                .bg(bg_well)
-                .border_1()
-                .border_color(border)
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap_2()
+                .gap(px(space::S))
+                .text_color(fg_muted)
                 .cursor_pointer()
-                .hover(|s| s.bg(bg_panel).border_color(border_strong))
                 .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
                 .on_click(cx.listener(|app, _, window, cx| {
                     app.store.close_popovers();
                     app.dispatch(ControlAction::Toggle(Overlay::Palette), window, cx);
                 }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .min_w_0()
-                        .text_color(fg_muted)
-                        .child(icon(IconName::Search).size(px(13.0)))
-                        .when(!icon_search, |el| {
-                            el.child(
-                                div()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .truncate()
-                                    .child(search_placeholder),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .px_1p5()
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(bg_elevated)
+                .map(|field| {
+                    if !search_field {
+                        return field
+                            .w(px(CONTROL))
+                            .flex_none()
+                            .justify_center()
+                            .text_color(fg_sec)
+                            .hover(|s| s.bg(bg_hover).text_color(fg))
+                            .hint(hints::keyed(search_placeholder, Text::Search))
+                            .child(icon(IconName::Search).size(px(16.0)));
+                    }
+                    field
+                        .flex_1()
+                        .min_w(px(SEARCH_MIN))
+                        .max_w(px(SEARCH_MAX))
+                        .px(px(space::M))
+                        .bg(bg_well)
                         .border_1()
                         .border_color(border)
-                        .text_xs()
-                        .text_color(fg_muted)
-                        .when(search_width < 196.0, |el| el.hidden())
-                        .child(crate::app::shortcut_label("Ctrl+K")),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .h(px(44.0))
-                .gap_1()
-                .child({
-                    let active = axis == AppAxis::Music;
-                    let music_tab_accent = hairline
-                        .as_ref()
-                        .map_or_else(|| Hsla::from(accent), |h| h.tab_pulse_color);
-                    div()
-                        .id("axis-tab-music")
-                        .key_context(SHORTCUT_CONTEXT)
-                        .relative()
-                        .h_full()
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(if active {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::MEDIUM
-                        })
-                        .text_color(if active { fg } else { fg_sec })
-                        .hover(|s| s.text_color(fg).bg(bg_hover.alpha(0.45)))
-                        .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.dispatch(ControlAction::Music(music_view), window, cx);
-                        }))
-                        .child(icon(IconName::Music).size(px(13.0)).text_color(
-                            if active || hairline.is_some() {
-                                music_tab_accent
-                            } else {
-                                Hsla::from(fg_muted)
-                            },
-                        ))
-                        .when(!icon_tabs, |el| el.child(music_label))
-                        .when(icon_tabs, |el| {
-                            el.tooltip(move |window, cx| {
-                                Tooltip::new(music_label).build(window, cx)
-                            })
-                        })
-                        .when(active, |el| {
-                            el.child(
+                        .hover(|s| s.bg(bg_panel).border_color(border_strong))
+                        .child(icon(IconName::Search).size(px(14.0)).flex_none())
+                        // Out of the flow, so that its length never widens the bar.
+                        .child(
+                            div().relative().flex_1().min_w_0().h_full().child(
                                 div()
                                     .absolute()
-                                    .left_2()
-                                    .right_2()
-                                    .bottom_0()
-                                    .h(px(2.0))
-                                    .rounded_full()
-                                    .bg(music_tab_accent),
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .text_sm()
+                                    .child(div().min_w_0().truncate().child(search_placeholder)),
+                            ),
+                        )
+                        .when(width >= 1160.0, |field| {
+                            field.child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .child(crate::app::shortcut_label("Ctrl+K")),
                             )
                         })
+                }),
+        )
+        .child(
+            segments(&palette)
+                .child({
+                    let active = axis == AppAxis::Music;
+                    let pulse = hairline
+                        .as_ref()
+                        .map_or_else(|| Hsla::from(accent), |h| h.tab_pulse_color);
+                    let tint = if active || hairline.is_some() {
+                        pulse
+                    } else {
+                        Hsla::from(fg_muted)
+                    };
+                    axis_tab(
+                        "axis-tab-music",
+                        (IconName::Music, tint),
+                        music_label,
+                        tab_names,
+                        active,
+                        &palette,
+                    )
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.dispatch(ControlAction::Music(music_view), window, cx);
+                    }))
                 })
                 .when(yt_enabled, |tabs| {
                     let active = axis == AppAxis::YouTube;
+                    let tint = Hsla::from(if active { accent } else { fg_muted });
                     tabs.child(
-                        div()
-                            .id("axis-tab-youtube")
-                            .key_context(SHORTCUT_CONTEXT)
-                            .relative()
-                            .h_full()
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(if active {
-                                gpui::FontWeight::SEMIBOLD
-                            } else {
-                                gpui::FontWeight::MEDIUM
-                            })
-                            .text_color(if active { fg } else { fg_sec })
-                            .hover(|s| s.text_color(fg).bg(bg_hover.alpha(0.45)))
-                            .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
-                            .on_click(cx.listener(move |app, _, window, cx| {
+                        axis_tab(
+                            "axis-tab-youtube",
+                            (IconName::Monitor, tint),
+                            yt_label,
+                            tab_names,
+                            active,
+                            &palette,
+                        )
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| {
                                 app.dispatch(ControlAction::YouTube(yt_view), window, cx);
-                            }))
-                            .child(
-                                icon(IconName::Monitor)
-                                    .size(px(13.0))
-                                    .text_color(if active { accent } else { fg_muted }),
-                            )
-                            .when(!icon_tabs, |el| el.child(yt_label))
-                            .when(icon_tabs, |el| {
-                                el.tooltip(move |window, cx| {
-                                    Tooltip::new(yt_label).build(window, cx)
-                                })
-                            })
-                            .when(active, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .left_2()
-                                        .right_2()
-                                        .bottom_0()
-                                        .h(px(2.0))
-                                        .rounded_full()
-                                        .bg(accent),
-                                )
-                            }),
+                            },
+                        )),
                     )
                 }),
         );
@@ -877,41 +870,19 @@ pub fn render(
     let theme_trigger = div()
         .relative()
         .child(
-            div()
-                .id("titlebar-theme-btn")
-                .key_context(SHORTCUT_CONTEXT)
-                .h(px(28.0))
-                .px_2()
-                .rounded(radius_sm)
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .cursor_pointer()
-                .border_1()
-                .border_color(if theme_open { accent } else { border })
-                .bg(if theme_open {
-                    accent.alpha(0.14)
-                } else {
-                    bg_panel.alpha(0.7)
-                })
-                .text_color(if theme_open { accent } else { fg_sec })
-                .hover(|s| s.bg(bg_hover).text_color(fg))
-                .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
-                .on_click(cx.listener(|app, _, _, cx| {
-                    let next = !app.store.theme_popover_open;
-                    app.store.close_popovers();
-                    app.store.theme_popover_open = next;
-                    cx.notify();
-                }))
-                .child(icon(IconName::Palette).size(px(13.0)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(accent))
-                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(accent2)),
-                ),
+            bar_button(
+                "titlebar-theme-btn",
+                IconName::Palette,
+                theme_open,
+                &palette,
+            )
+            .when(!theme_open, |button| button.hint(app.store.tr(Text::Theme)))
+            .on_click(cx.listener(|app, _, _, cx| {
+                let next = !app.store.theme_popover_open;
+                app.store.close_popovers();
+                app.store.theme_popover_open = next;
+                cx.notify();
+            })),
         )
         .when(theme_open, |wrap| {
             let active_id = current_theme_id.clone();
@@ -1101,7 +1072,10 @@ pub fn render(
         .or_else(|| account.email.clone())
         .unwrap_or_else(|| {
             app.store
-                .t("Sign in to see your YouTube Music library", "ログインすると YouTube Music のライブラリを使えます")
+                .t(
+                    "Sign in to see your YouTube Music library",
+                    "ログインすると YouTube Music のライブラリを使えます",
+                )
                 .to_string()
         });
     let sign_in_label = app.store.tr(Text::SignIn);
@@ -1116,60 +1090,40 @@ pub fn render(
     let account_trigger = div()
         .relative()
         .child(
-            div()
-                .id("titlebar-account-btn")
-                .key_context(SHORTCUT_CONTEXT)
-                .h(px(28.0))
-                .px_1p5()
-                .rounded_full()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .cursor_pointer()
-                .border_1()
-                .border_color(if account_open { accent } else { border })
-                .bg(if account_open {
-                    accent.alpha(0.14)
-                } else {
-                    bg_panel.alpha(0.7)
+            bar_shell("titlebar-account-btn", account_open, &palette)
+                .when(!account_open, |button| {
+                    button.hint(app.store.t("Account", "アカウント"))
                 })
-                .hover(|s| s.bg(bg_hover))
-                .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
                 .on_click(cx.listener(|app, _, _, cx| {
                     let next = !app.store.account_popover_open;
                     app.store.close_popovers();
                     app.store.account_popover_open = next;
                     cx.notify();
                 }))
-                .child(
-                    div()
-                        .relative()
-                        .w(px(20.0))
-                        .h(px(20.0))
-                        .rounded_full()
-                        .overflow_hidden()
-                        .bg(if signed_in { accent } else { bg_well })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(if signed_in { on_accent } else { fg_muted })
-                        .map(|el| {
-                            if let Some(url) = avatar_url.clone() {
-                                el.child(img(url).size_full().object_fit(ObjectFit::Cover))
-                            } else if signed_in {
-                                el.child(account_initial.clone())
-                            } else {
-                                el.child(icon(IconName::CircleUser).size(px(14.0)))
-                            }
-                        }),
-                )
-                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(if signed_in {
-                    accent2
-                } else {
-                    fg_muted
-                })),
+                .map(|button| {
+                    if !signed_in {
+                        return button.child(icon(IconName::CircleUser).size(px(16.0)));
+                    }
+                    button.child(
+                        div()
+                            .size(px(24.0))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .bg(accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(on_accent)
+                            .map(|face| match avatar_url.clone() {
+                                Some(url) => {
+                                    face.child(img(url).size_full().object_fit(ObjectFit::Cover))
+                                }
+                                None => face.child(account_initial.clone()),
+                            }),
+                    )
+                }),
         )
         .when(account_open, |wrap| {
             wrap.child(
@@ -1490,167 +1444,133 @@ pub fn render(
             )
         });
 
-    // Right zone: AI Copilot, Theme swatch popover, JA/EN toggle, Account, Mini-Player, Tray Hibernate, Settings
+    // The assistant; how the app looks and speaks and who listens; the window.
     let right_zone = div()
         .flex()
         .items_center()
-        .gap_1p5()
+        .gap(px(space::XS))
         .flex_none()
-        .child(
-            div()
-                .id("titlebar-copilot-btn")
-                .key_context(SHORTCUT_CONTEXT)
-                .h(px(28.0))
-                .px_2p5()
-                .rounded(radius_sm)
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .cursor_pointer()
-                .border_1()
-                .text_xs()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .when(copilot_open || listening.is_some(), |el| {
-                    el.bg(accent.alpha(0.18))
-                        .border_color(accent)
-                        .text_color(accent)
-                })
-                .when(!copilot_open && listening.is_none(), |el| {
-                    el.bg(bg_panel.alpha(0.75))
-                        .border_color(border)
-                        .text_color(fg)
-                        .hover(|s| s.bg(bg_hover).border_color(border_strong))
-                })
-                .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
-                .on_click(cx.listener(|app, _, window, cx| {
-                    app.store.close_popovers();
-                    app.dispatch(ControlAction::Toggle(Overlay::Copilot), window, cx);
-                }))
-                .child(
-                    icon(if listening.is_some() {
-                        IconName::Headphones
-                    } else {
-                        IconName::Bot
+        .when(width >= 512.0, |zone| {
+            let busy = copilot_open || listening.is_some();
+            zone.child(
+                bar_shell("titlebar-copilot-btn", busy, &palette)
+                    .when(copilot_name, |button| {
+                        button
+                            .w_auto()
+                            .px(px(space::M))
+                            .gap(px(space::S))
+                            .border_1()
+                            .border_color(if busy { accent } else { border })
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .when(!busy, |button| button.text_color(fg))
                     })
-                    .size(px(13.0))
-                    .text_color(accent),
-                )
-                .when(!compact, |el| el.child(copilot_label))
-                .when(compact, |el| {
-                    el.tooltip(move |window, cx| Tooltip::new(copilot_label).build(window, cx))
-                })
-                .when(width < 512.0, |el| el.hidden()),
-        )
-        .when(width >= 640.0, |el| el.child(theme_trigger))
-        .child(
-            div()
-                .id("titlebar-locale-toggle")
-                .key_context(SHORTCUT_CONTEXT)
-                .h(px(28.0))
-                .px_2()
-                .rounded(radius_sm)
-                .border_1()
-                .border_color(border)
-                .bg(bg_panel.alpha(0.7))
-                .flex()
-                .items_center()
-                .gap_1()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(fg_sec)
-                .cursor_pointer()
-                .hover(|s| s.bg(bg_hover).text_color(fg))
-                .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    let next_locale = match locale {
-                        Locale::En => "ja",
-                        Locale::Ja => "en",
-                    };
-                    let mut next_cfg = app.store.config.clone();
-                    next_cfg.locale = next_locale.to_string();
-                    app.apply_config(next_cfg, cx);
-                    crate::views::settings::change_config(app, cx, move |cfg| {
-                        cfg.locale = next_locale.to_string();
-                    });
-                    cx.notify();
-                }))
-                .child(icon(IconName::Globe).size(px(12.0)).text_color(fg_muted))
-                .when(width < 640.0, |el| el.hidden())
-                .child(lang_badge),
-        )
-        .when(width >= 520.0, |el| el.child(account_trigger))
-        .when(width >= 640.0, |el| {
-            el.child(div().w(px(1.0)).h(px(16.0)).bg(border))
+                    .when(!copilot_name, |button| button.hint(copilot_label))
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.store.close_popovers();
+                        app.dispatch(ControlAction::Toggle(Overlay::Copilot), window, cx);
+                    }))
+                    .child(
+                        icon(if listening.is_some() {
+                            IconName::Headphones
+                        } else {
+                            IconName::Bot
+                        })
+                        .size(px(16.0))
+                        .text_color(accent),
+                    )
+                    .when(copilot_name, |button| button.child(copilot_label)),
+            )
         })
         .child(
             div()
-                .id("titlebar-mini-player")
-                .key_context(SHORTCUT_CONTEXT)
-                .w(px(28.0))
-                .h(px(28.0))
-                .rounded(radius_sm)
                 .flex()
                 .items_center()
-                .justify_center()
-                .text_color(fg_sec)
-                .cursor_pointer()
-                .hover(|s| s.bg(bg_hover).text_color(fg))
-                .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
-                .on_click(cx.listener(|app, _, window, cx| {
-                    app.dispatch(ControlAction::Window(WindowAction::ToggleMini), window, cx);
-                }))
-                .when(width < 464.0, |el| el.hidden())
-                .child(icon(IconName::Minimize2).size(px(14.0))),
-        )
-        .child(
-            div()
-                .id("titlebar-tray-hibernate")
-                .key_context(SHORTCUT_CONTEXT)
-                .w(px(28.0))
-                .h(px(28.0))
-                .rounded(radius_sm)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(fg_sec)
-                .cursor_pointer()
-                .hover(|s| s.bg(bg_hover).text_color(fg))
-                .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    let action = if tray_available {
-                        WindowAction::Hide
-                    } else {
-                        WindowAction::Minimize
-                    };
-                    app.dispatch(ControlAction::Window(action), window, cx);
-                }))
-                .when(width < 520.0, |el| el.hidden())
-                .child(icon(IconName::PanelBottomClose).size(px(14.0))),
-        )
-        .child(
-            div()
-                .id("titlebar-settings")
-                .key_context(SHORTCUT_CONTEXT)
-                .w(px(28.0))
-                .h(px(28.0))
-                .rounded(radius_sm)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(if settings_open { accent } else { fg_sec })
-                .bg(if settings_open {
-                    accent.alpha(0.16)
-                } else {
-                    gpui::transparent_black().into()
+                .gap(px(space::XS))
+                .when(width >= 512.0, |group| group.ml(px(space::S)))
+                .when(width >= 640.0, |group| group.child(theme_trigger))
+                .when(language, |group| {
+                    group.child(
+                        bar_button("titlebar-locale-toggle", IconName::Globe, false, &palette)
+                            .hint(app.store.t("日本語に切り替える", "Switch to English"))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                let next_locale = match locale {
+                                    Locale::En => "ja",
+                                    Locale::Ja => "en",
+                                };
+                                let mut next_cfg = app.store.config.clone();
+                                next_cfg.locale = next_locale.to_string();
+                                app.apply_config(next_cfg, cx);
+                                crate::views::settings::change_config(app, cx, move |cfg| {
+                                    cfg.locale = next_locale.to_string();
+                                });
+                                cx.notify();
+                            })),
+                    )
                 })
-                .cursor_pointer()
-                .hover(|s| s.bg(bg_hover).text_color(fg))
-                .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
-                .on_click(cx.listener(|app, _, window, cx| {
-                    app.store.close_popovers();
-                    app.dispatch(ControlAction::Toggle(Overlay::Settings), window, cx);
-                }))
-                .child(icon(IconName::Settings).size(px(14.0))),
+                .when(width >= 520.0, |group| group.child(account_trigger)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::XS))
+                .when(width >= 640.0, |group| group.ml(px(space::S)))
+                .when(width >= 464.0, |group| {
+                    group.child(
+                        bar_button("titlebar-mini-player", IconName::Minimize2, false, &palette)
+                            .hint(hints::keyed(
+                                app.store.tr(Text::MiniPlayer),
+                                Text::MiniPlayer,
+                            ))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.dispatch(
+                                    ControlAction::Window(WindowAction::ToggleMini),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                })
+                .when(width >= 520.0, |group| {
+                    group.child(
+                        bar_button(
+                            "titlebar-tray-hibernate",
+                            IconName::PanelBottomClose,
+                            false,
+                            &palette,
+                        )
+                        .hint(if tray_available {
+                            app.store
+                                .t("Keep playing in the tray", "トレイにしまって再生を続ける")
+                        } else {
+                            app.store.t("Minimize", "最小化")
+                        })
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                let action = if tray_available {
+                                    WindowAction::Hide
+                                } else {
+                                    WindowAction::Minimize
+                                };
+                                app.dispatch(ControlAction::Window(action), window, cx);
+                            },
+                        )),
+                    )
+                })
+                .child(
+                    bar_button(
+                        "titlebar-settings",
+                        IconName::Settings,
+                        settings_open,
+                        &palette,
+                    )
+                    .hint(hints::keyed(app.store.tr(Text::Settings), Text::Settings))
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.store.close_popovers();
+                        app.dispatch(ControlAction::Toggle(Overlay::Settings), window, cx);
+                    })),
+                ),
         );
 
     div()
@@ -1677,9 +1597,8 @@ pub fn render(
                         .min_w_0()
                         .h_full()
                         .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .pr_2()
+                        .gap(px(space::M))
+                        .pr(px(space::S))
                         .child(left_zone)
                         .child(center_zone)
                         .child(right_zone),

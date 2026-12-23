@@ -8,7 +8,12 @@ use rytm_core::{AppAxis, GlassMode, PlaybackStatus, WaveformFxMode, WaveformSect
 
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
-    components::{SHORTCUT_CONTEXT, waveform},
+    components::{
+        SHORTCUT_CONTEXT,
+        page::space,
+        parts::{CONTROL, OUTSET, corners},
+        waveform,
+    },
     glass::{self, Surface},
     i18n::{Locale, Text},
     icons::{IconName, icon},
@@ -22,7 +27,11 @@ use crate::{
 pub const SIDEBAR_WIDTH: f32 = 224.0;
 const RAIL_WIDTH: f32 = 44.0;
 /// A window lower than this cannot show every entry at full height.
-const SHORT_BELOW: f32 = 660.0;
+const SHORT_BELOW: f32 = 680.0;
+/// Between the glyph of an entry and its name. The brand in the title bar keeps the same two
+/// lines, so glyphs and names stand under each other from the top of the window to its foot.
+const GLYPH_GAP: f32 = space::M;
+const GLYPH: f32 = 16.0;
 
 pub(crate) fn width_for(viewport_width: f32) -> f32 {
     if viewport_width < 640.0 {
@@ -322,8 +331,8 @@ fn section_header(compact: bool, label: &'static str, fg_muted: gpui::Rgba) -> i
         return div().h(px(1.0)).mx_1().mb_1().bg(fg_muted.alpha(0.25));
     }
     div()
-        .px_2p5()
-        .pb_1()
+        .px(px(OUTSET))
+        .pb(px(space::XS))
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(fg_muted)
@@ -352,7 +361,7 @@ fn nav_item(
     let fg_sec = rgb(palette.secondary_text);
     let fg_muted = rgb(palette.muted_text);
     let bg_hover = rgb(palette.hover);
-    let radius = px(palette.radius.max(5) as f32);
+    let radius = px(corners(palette).control);
     let glass_on = glass_mode != GlassMode::Off;
     let selected_bg = if glass_on {
         linear_gradient(
@@ -374,11 +383,11 @@ fn nav_item(
             el.justify_center()
                 .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
         })
-        .when(!compact, |el| el.px_2p5())
+        .when(!compact, |el| el.px(px(OUTSET)))
         .rounded(radius)
         .flex()
         .items_center()
-        .gap_2p5()
+        .gap(px(GLYPH_GAP))
         .cursor_pointer()
         .when(glass_on, |el| {
             el.border_1()
@@ -403,8 +412,8 @@ fn nav_item(
                 div()
                     .absolute()
                     .left(px(0.0))
-                    .top(px(7.0))
-                    .bottom(px(7.0))
+                    .top(px(10.0))
+                    .bottom(px(10.0))
                     .w(px(3.0))
                     .rounded_full()
                     .bg(accent),
@@ -412,7 +421,7 @@ fn nav_item(
         })
         .child(
             icon(entry.icon)
-                .size(px(15.0))
+                .size(px(GLYPH))
                 .flex_shrink_0()
                 .text_color(if active { accent } else { fg_muted }),
         )
@@ -432,12 +441,12 @@ pub fn render(
     let accent = rgb(palette.accent);
     let accent2 = rgb(palette.secondary_accent);
     let bg_elevated = rgb(palette.elevated);
-    let (bg_panel, bg_well, bg_hover) = control_fills(&palette, glass_mode);
+    let (_, bg_well, bg_hover) = control_fills(&palette, glass_mode);
     let border = rgb(palette.border);
     let fg = rgb(palette.foreground);
     let fg_sec = rgb(palette.secondary_text);
     let fg_muted = rgb(palette.muted_text);
-    let radius = px(palette.radius.max(5) as f32);
+    let radius = px(corners(&palette).control);
 
     let axis = app.store.axis;
     let diag_open = app.store.diagnostics_expanded;
@@ -451,7 +460,7 @@ pub fn render(
         palette: &palette,
         glass_mode,
         compact,
-        row_px: if short { 30.0 } else { 34.0 },
+        row_px: if short { 32.0 } else { 36.0 },
     };
     let mut stage_trailing = (!compact && axis == AppAxis::Music && has_active_track).then(|| {
         waveform::render_micro_bars_el(
@@ -472,16 +481,17 @@ pub fn render(
         .overflow_y_scroll()
         .when(compact, |nav| nav.px_1().py_1())
         .when(!compact, |nav| {
-            nav.px_2p5().py(px(if short { 5.0 } else { 12.0 }))
+            nav.px(px(space::M))
+                .py(px(if short { space::XS } else { space::M }))
         })
         .flex()
         .flex_col()
         .gap(px(if short {
-            6.0
+            space::XS
         } else if compact {
-            8.0
+            space::S
         } else {
-            16.0
+            space::L
         }))
         .children(nav_groups(axis).iter().map(|group| {
             let heading = app.store.t(group.heading.0, group.heading.1);
@@ -529,16 +539,11 @@ pub fn render(
     let shortcuts = div()
         .id("sidebar-shortcuts-btn")
         .key_context(SHORTCUT_CONTEXT)
-        .w(px(28.0))
-        .h(px(28.0))
+        .size(px(CONTROL))
         .flex_none()
         .rounded(radius)
-        .bg(bg_panel)
-        .border_1()
-        .border_color(if app.store.shortcuts_open {
-            accent
-        } else {
-            border
+        .when(app.store.shortcuts_open, |button| {
+            button.bg(accent.alpha(0.16))
         })
         .flex()
         .items_center()
@@ -548,7 +553,7 @@ pub fn render(
         .text_color(if app.store.shortcuts_open {
             accent
         } else {
-            fg_sec
+            fg_muted
         })
         .cursor_pointer()
         .hover(|s| s.bg(bg_hover).text_color(fg))
@@ -613,23 +618,20 @@ pub fn render(
 
     let telemetry_footer = div()
         .flex_none()
-        .border_t_1()
-        .border_color(border)
-        .p_2p5()
+        .px(px(space::M))
+        .pb(px(space::S))
         .flex()
         .flex_col()
-        .gap_1p5()
+        .gap(px(space::XS))
         .when(diag_open, |footer| {
             footer.child(
                 div()
-                    .p_2()
+                    .p(px(OUTSET))
                     .rounded(radius)
                     .bg(bg_well)
-                    .border_1()
-                    .border_color(border)
                     .flex()
                     .flex_col()
-                    .gap_1p5()
+                    .gap(px(space::XS))
                     .text_xs()
                     .child(
                         div()
@@ -722,23 +724,19 @@ pub fn render(
             div()
                 .flex()
                 .items_center()
-                .gap_1p5()
                 .child(
                     div()
                         .id("sidebar-telemetry-pill")
                         .key_context(SHORTCUT_CONTEXT)
                         .flex_1()
                         .min_w_0()
-                        .h(px(28.0))
-                        .px_2()
+                        .h(px(CONTROL))
+                        .px(px(OUTSET))
                         .rounded(radius)
-                        .bg(bg_panel)
-                        .border_1()
-                        .border_color(if diag_open { accent.alpha(0.6) } else { border })
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_1p5()
+                        .gap(px(space::S))
                         .cursor_pointer()
                         .hover(|s| s.bg(bg_hover))
                         .on_click(cx.listener(|app, _, _, cx| {
@@ -749,15 +747,21 @@ pub fn render(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap(px(GLYPH_GAP))
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
+                                        .w(px(GLYPH))
+                                        .flex()
                                         .flex_none()
-                                        .rounded_full()
-                                        .bg(if is_playing { accent2 } else { fg_muted }),
+                                        .justify_center()
+                                        .child(
+                                            div().size(px(6.0)).rounded_full().bg(if is_playing {
+                                                accent2
+                                            } else {
+                                                fg_muted
+                                            }),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -803,37 +807,23 @@ pub fn render(
         } else {
             0.0
         };
-        let bg_alpha = if badge.in_climax {
-            (0.16 + pulse * 0.08).clamp(0.0, 1.0)
-        } else if can_jump {
-            (0.08 + pulse * 0.05).clamp(0.0, 1.0)
-        } else {
-            0.06
-        };
-        let border_alpha = if badge.in_climax {
-            (0.55 + pulse * 0.20).clamp(0.0, 1.0)
-        } else if can_jump {
-            (0.32 + pulse * 0.14).clamp(0.0, 1.0)
-        } else {
-            0.22
-        };
 
-        div().flex_none().px_2p5().pb_2().child(
+        div().flex_none().px(px(space::M)).child(
             div()
                 .id("sidebar-climax-jump-pill")
                 .key_context(SHORTCUT_CONTEXT)
                 .w_full()
                 .min_w_0()
-                .h(px(28.0))
-                .px_2p5()
-                .rounded_full()
-                .bg(badge.accent_color.alpha(bg_alpha))
-                .border_1()
-                .border_color(badge.accent_color.alpha(border_alpha))
+                .h(px(CONTROL))
+                .px(px(OUTSET))
+                .rounded(radius)
+                .when(badge.in_climax, |row| {
+                    row.bg(badge.accent_color.alpha(0.16 + pulse * 0.08))
+                })
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_1p5()
+                .gap(px(space::S))
                 .when_some(badge.jump_label, |el, label| {
                     el.cursor_pointer()
                         .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
@@ -843,7 +833,6 @@ pub fn render(
                             } else {
                                 0.18
                             }))
-                            .border_color(badge.accent_color.alpha(0.78))
                         })
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.jump_to_next_climax(cx);
@@ -853,13 +842,14 @@ pub fn render(
                     div()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap(px(space::XS))
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
                         .child(
                             icon(IconName::Zap)
-                                .size(px(12.0))
+                                .size(px(GLYPH))
+                                .mr(px(GLYPH_GAP - space::XS))
                                 .flex_shrink_0()
                                 .text_color(badge.accent_color),
                         )

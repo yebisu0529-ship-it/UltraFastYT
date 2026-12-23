@@ -1,4 +1,4 @@
-//! What the dock's controls say when the pointer rests on them.
+//! What the controls of the bars say when the pointer rests on them.
 
 use gpui::{SharedString, StatefulInteractiveElement};
 use gpui_component::tooltip::Tooltip;
@@ -9,7 +9,7 @@ use crate::{
     i18n::{Locale, Text, tr_pair},
 };
 
-pub(super) trait Hinted: StatefulInteractiveElement + Sized {
+pub(crate) trait Hinted: StatefulInteractiveElement + Sized {
     fn hint(self, hint: impl Into<SharedString>) -> Self {
         let hint = hint.into();
         self.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
@@ -19,7 +19,7 @@ pub(super) trait Hinted: StatefulInteractiveElement + Sized {
 impl<E: StatefulInteractiveElement> Hinted for E {}
 
 /// `label` with the key bound to `shortcut`, read from the binding table so the two cannot drift.
-pub(super) fn keyed(label: &str, shortcut: Text) -> SharedString {
+pub(crate) fn keyed(label: &str, shortcut: Text) -> SharedString {
     match SHORTCUTS.iter().find(|item| item.label == shortcut) {
         Some(item) => format!("{label} ({})", shortcut_label(item.keys)).into(),
         None => SharedString::new(label),

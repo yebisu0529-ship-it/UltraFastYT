@@ -1,4 +1,4 @@
-mod hints;
+pub(super) mod hints;
 mod layout;
 mod output;
 
@@ -8,9 +8,8 @@ use gpui::{
     Anchor, Background, Bounds, Context, Corners, DispatchPhase, Div, FontWeight, HitboxBehavior,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, PaintQuad, ParentElement, Pixels, Rgba, StatefulInteractiveElement,
-    Styled, StyledImage, Subscription, Window, anchored, canvas, deferred, div, fill, img,
-    linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, relative, rgb,
-    size,
+    Styled, StyledImage, Subscription, Window, anchored, canvas, deferred, div, fill, img, point,
+    prelude::FluentBuilder as _, px, relative, rgb, size,
 };
 use rytm_core::{
     AppAxis, GlassMode, PlaybackSnapshot, PlaybackStatus, RepeatMode, SleepTimerStatus,
@@ -21,8 +20,8 @@ use rytm_server::EnqueueRequest;
 use self::{
     hints::Hinted as _,
     layout::{
-        CENTER_MAX, COVER, DockLayout, DockRow, EDGE, ICON_BUTTON, OUTPUT_SLOT, STACKED_EDGE,
-        TOOL_GAP, TRACK_GAP, VIDEO_BUTTON, ZONE_GAP, jump_label_fits,
+        COVER, COVER_GAP, DockLayout, DockRow, EDGE, ICON_BUTTON, PLAY_BUTTON, STACKED_EDGE,
+        STEP_BUTTON, TOOL_GAP, TRACK_GAP, Transport, VOLUME_GAP, VideoButton, ZONE_GAP,
     },
     output::OutputBadge,
 };
@@ -30,15 +29,17 @@ use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
     components::{
         SHORTCUT_CONTEXT, loading, names,
+        page::space,
+        parts::corners,
         track_menu::{TrackPlace, with_track_menu},
         volume, waveform,
     },
     glass::{self, Surface},
     http_client::sized_cover_url,
     i18n::{Locale, Text},
-    icons::{IconName, icon},
+    icons::{IconName, heart, icon},
     state::{IndexedWaveform, MusicView, PlaybackCommand, SettingsTab},
-    theme::{RytmThemePalette, control_fills, glow, mix_accent, selected_fill},
+    theme::{RytmThemePalette, control_fills, glow, selected_fill},
     views::library,
 };
 
@@ -1020,6 +1021,7 @@ pub fn render(
     let fg_muted = rgb(palette.muted_text);
     let radius_sm = px(palette.radius.max(5) as f32);
     let radius_lg = px(palette.radius_large.max(8) as f32);
+    let corners = corners(&palette);
 
     let pb = &app.store.playback;
     let is_playing = pb.status == PlaybackStatus::Playing;
@@ -1080,16 +1082,20 @@ pub fn render(
     let dur_ms = pb.duration_ms;
     let locale = app.store.locale;
     let ja = locale == Locale::Ja;
-    let video_button = yt_enabled && layout.video_button();
-    let output = layout
-        .output_badge()
-        .then(|| pb.signal_path.as_ref()?.output.as_ref())
-        .flatten()
-        .and_then(OutputBadge::of);
-    let single_row =
-        (!stacked).then(|| DockRow::plan(viewport_w, layout, video_button, output.is_some()));
-    let jump_labelled =
-        jump_label_fits(single_row.map_or(viewport_w - 2.0 * STACKED_EDGE, |plan| plan.center));
+    let video_button = layout.video_button().filter(|_| yt_enabled);
+    let single_row = (!stacked).then(|| DockRow::plan(viewport_w, layout, video_button));
+    let output_label = single_row.and_then(DockRow::output_label);
+    // Sound in call quality is worth a sign even where its name does not fit.
+    let output = pb
+        .signal_path
+        .as_ref()
+        .and_then(|path| path.output.as_ref())
+        .and_then(OutputBadge::of)
+        .filter(|badge| {
+            output_label.is_some() || (badge.call_quality() && layout == DockLayout::Wide)
+        });
+    let transport =
+        Transport::plan(single_row.map_or(viewport_w - 2.0 * STACKED_EDGE, |plan| plan.center));
     let stage_hint = hints::keyed(app.store.tr(Text::Stage), Text::Stage);
     let video_hint = hints::keyed(app.store.t("Open video", "動画を開く"), Text::Cinema);
     let like_hint = current_track.is_some().then(|| {
@@ -1183,17 +1189,16 @@ pub fn render(
                 .id("dock-cover-art")
                 .key_context(SHORTCUT_CONTEXT)
                 .size(px(cover_size))
+                .mr(px(COVER_GAP - TRACK_GAP))
                 .flex_none()
-                .rounded(px(8.0))
+                .rounded(px(corners.thumb))
                 .overflow_hidden()
                 .bg(bg_well)
-                .border_1()
-                .border_color(border)
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover(|s| s.border_color(accent))
+                .hover(|s| s.opacity(0.86))
                 .hint(if in_video && yt_enabled {
                     video_hint.clone()
                 } else {
@@ -1261,11 +1266,6 @@ pub fn render(
                 .justify_center()
                 .cursor_pointer()
                 .text_color(if is_liked { accent } else { fg_muted })
-                .bg(if is_liked {
-                    selected_fill(accent, glass_mode, 0.14)
-                } else {
-                    gpui::transparent_black().into()
-                })
                 .hover(|s| s.bg(bg_hover).text_color(accent))
                 .when(pending, |button| button.opacity(0.65))
                 .when_some(like_hint, |button, hint| button.hint(hint))
@@ -1275,24 +1275,20 @@ pub fn render(
                     };
                     library::set_liked(app, track, !is_liked, cx);
                 }))
-                .child(icon(IconName::Heart).size(px(14.0)))
-                .when(is_liked, |button| button.child(state_dot(accent)))
+                .child(heart(is_liked).size(px(16.0)))
         })
-        .when(video_button, |left| {
+        .when_some(video_button, |left, look| {
             left.child(
                 div()
                     .id("dock-handoff-cinema")
                     .key_context(SHORTCUT_CONTEXT)
-                    .w(px(VIDEO_BUTTON))
-                    .h(px(26.0))
+                    .w(px(look.width()))
+                    .h(px(ICON_BUTTON))
+                    .ml(px(TOOL_GAP - TRACK_GAP))
                     .flex_none()
-                    .rounded(radius_sm)
-                    .border_1()
-                    .border_color(if in_video { accent } else { border })
-                    .bg(if in_video {
-                        selected_fill(accent, glass_mode, 0.16)
-                    } else {
-                        bg_panel
+                    .rounded(px(corners.control))
+                    .when(in_video, |button| {
+                        button.bg(selected_fill(accent, glass_mode, 0.16))
                     })
                     .flex()
                     .items_center()
@@ -1302,11 +1298,13 @@ pub fn render(
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(if in_video { accent } else { fg_sec })
                     .cursor_pointer()
-                    .hover(|s| s.bg(bg_hover).text_color(fg).border_color(border_strong))
+                    .hover(|s| s.bg(bg_hover).text_color(fg))
                     .hint(video_hint)
                     .on_click(cx.listener(|app, _, window, cx| app.open_current_video(window, cx)))
-                    .child(icon(IconName::Clapperboard).size(px(12.0)))
-                    .child(app.store.t("Video", "動画")),
+                    .child(icon(IconName::Clapperboard).size(px(14.0)))
+                    .when(look == VideoButton::Labelled, |button| {
+                        button.child(app.store.t("Video", "動画"))
+                    }),
             )
         });
     let left_zone = match &current_track {
@@ -1315,7 +1313,6 @@ pub fn render(
     };
 
     // CENTER ZONE: Transport row + Custom GPU Canvas Scrub Bar
-    let orb_grad_end = rgb(mix_accent(palette.accent, palette.secondary_accent, 0.35));
     let repeat_icon = if repeat == RepeatMode::One {
         IconName::Repeat1
     } else {
@@ -1329,20 +1326,23 @@ pub fn render(
 
     let center_zone = div()
         .when(stacked, |zone| zone.w_full())
-        .when(!stacked, |zone| zone.flex_1())
+        .when_some(single_row, |zone, plan| {
+            zone.flex_1().max_w(px(plan.center))
+        })
         .min_w_0()
-        .max_w(px(CENTER_MAX))
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(3.0))
+        .gap(px(space::HAIR))
         .child(
             div()
+                .relative()
+                .w_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap_2()
+                .gap(px(transport.gap))
                 .child(
                     div()
                         .id("dock-shuffle")
@@ -1385,8 +1385,7 @@ pub fn render(
                     div()
                         .id("dock-prev")
                         .key_context(SHORTCUT_CONTEXT)
-                        .w(px(30.0))
-                        .h(px(30.0))
+                        .size(px(STEP_BUTTON))
                         .rounded_full()
                         .flex()
                         .items_center()
@@ -1407,11 +1406,10 @@ pub fn render(
                 .child(
                     div()
                         .relative()
-                        .w(px(34.0))
-                        .h(px(34.0))
+                        .size(px(PLAY_BUTTON))
                         .flex_none()
                         .when(halo_alpha > 0.001, |wrap| {
-                            let halo_d = 34.0 + halo_expand * 2.0;
+                            let halo_d = PLAY_BUTTON + halo_expand * 2.0;
                             wrap.child(
                                 div()
                                     .absolute()
@@ -1429,14 +1427,9 @@ pub fn render(
                             div()
                                 .id("dock-play-pause")
                                 .key_context(SHORTCUT_CONTEXT)
-                                .w(px(34.0))
-                                .h(px(34.0))
+                                .size(px(PLAY_BUTTON))
                                 .rounded_full()
-                                .bg(linear_gradient(
-                                    135.0,
-                                    linear_color_stop(accent, 0.0),
-                                    linear_color_stop(orb_grad_end, 1.0),
-                                ))
+                                .bg(accent)
                                 .text_color(on_accent)
                                 .shadow_sm()
                                 .when(glass_mode != GlassMode::Off, |orb| {
@@ -1471,7 +1464,7 @@ pub fn render(
                                     } else {
                                         IconName::Play
                                     })
-                                    .size(px(16.0))
+                                    .size(px(18.0))
                                     .into_any_element()
                                 }),
                         ),
@@ -1480,8 +1473,7 @@ pub fn render(
                     div()
                         .id("dock-next")
                         .key_context(SHORTCUT_CONTEXT)
-                        .w(px(30.0))
-                        .h(px(30.0))
+                        .size(px(STEP_BUTTON))
                         .rounded_full()
                         .flex()
                         .items_center()
@@ -1547,15 +1539,17 @@ pub fn render(
                         div()
                             .id("dock-ab-indicator")
                             .key_context(SHORTCUT_CONTEXT)
-                            .h(px(22.0))
-                            .px_1p5()
-                            .rounded_full()
+                            .absolute()
+                            .left_0()
+                            .h(px(space::XL))
+                            .when(transport.labels, |pill| pill.px(px(space::S)))
+                            .when(!transport.labels, |pill| {
+                                pill.w(px(ICON_BUTTON)).justify_center()
+                            })
+                            .rounded(px(corners.control))
                             .bg(accent2.alpha(0.16))
-                            .border_1()
-                            .border_color(accent2.alpha(0.65))
                             .flex()
                             .items_center()
-                            .gap_1()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(accent2)
@@ -1573,8 +1567,45 @@ pub fn render(
                                     cx,
                                 );
                             }))
-                            .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(accent2))
                             .child("A-B"),
+                    )
+                })
+                .when_some(jump_label, |row, jump_label| {
+                    row.child(
+                        div()
+                            .id("dock-drop-jump-btn")
+                            .key_context(SHORTCUT_CONTEXT)
+                            .absolute()
+                            .right_0()
+                            .h(px(space::XL))
+                            .when(transport.labels, |pill| pill.px(px(space::S)))
+                            .when(!transport.labels, |pill| {
+                                pill.w(px(ICON_BUTTON)).justify_center()
+                            })
+                            .rounded(px(corners.control))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if next_drop_approaching {
+                                accent
+                            } else {
+                                fg_sec
+                            })
+                            .when(next_drop_approaching, |pill| {
+                                pill.bg(selected_fill(accent, glass_mode, 0.18))
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(bg_hover).text_color(fg))
+                            .hint(jump_label)
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.jump_to_next_climax(cx);
+                            }))
+                            .child(icon(IconName::Sparkles).size(px(12.0)).text_color(
+                                accent.alpha(if next_drop_approaching { 1.0 } else { 0.85 }),
+                            ))
+                            .when(transport.labels, |pill| pill.child(jump_label)),
                     )
                 }),
         )
@@ -1685,61 +1716,6 @@ pub fn render(
                         .text_color(fg_muted)
                         .child(format_mmss(dur_ms)),
                 )
-                .when_some(jump_label, |row, jump_label| {
-                    let pill_tint = if next_drop_approaching {
-                        accent
-                    } else {
-                        accent2
-                    };
-                    row.child(
-                        div()
-                            .id("dock-drop-jump-btn")
-                            .key_context(SHORTCUT_CONTEXT)
-                            .h(px(20.0))
-                            .px_2()
-                            .flex_none()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(if next_drop_approaching {
-                                pill_tint.alpha(0.78)
-                            } else {
-                                border
-                            })
-                            .bg(if next_drop_approaching {
-                                pill_tint.alpha(0.18)
-                            } else {
-                                bg_panel
-                            })
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if next_drop_approaching {
-                                pill_tint
-                            } else {
-                                fg_sec
-                            })
-                            .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(pill_tint.alpha(0.22))
-                                    .text_color(fg)
-                                    .border_color(pill_tint)
-                            })
-                            .hint(jump_label)
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.jump_to_next_climax(cx);
-                            }))
-                            .child(icon(IconName::Sparkles).size(px(11.0)).text_color(
-                                if next_drop_approaching {
-                                    pill_tint
-                                } else {
-                                    accent.alpha(0.85)
-                                },
-                            ))
-                            .when(jump_labelled, |pill| pill.child(jump_label)),
-                    )
-                })
         });
 
     // RIGHT ZONE: Speed popover, Sleep Timer popover, Stage, EQ, Queue, Mute, Volume bar
@@ -1750,19 +1726,11 @@ pub fn render(
             div()
                 .id("dock-speed-btn")
                 .key_context(SHORTCUT_CONTEXT)
-                .h(px(26.0))
+                .h(px(ICON_BUTTON))
                 .px_1p5()
-                .rounded(radius_sm)
-                .border_1()
-                .border_color(if speed_open || (rate - 1.0).abs() > 0.01 {
-                    accent.alpha(0.65)
-                } else {
-                    border
-                })
-                .bg(if speed_open || (rate - 1.0).abs() > 0.01 {
-                    selected_fill(accent, glass_mode, 0.14)
-                } else {
-                    bg_panel
+                .rounded(px(corners.control))
+                .when(speed_open || (rate - 1.0).abs() > 0.01, |button| {
+                    button.bg(selected_fill(accent, glass_mode, 0.14))
                 })
                 .flex()
                 .items_center()
@@ -1941,22 +1909,16 @@ pub fn render(
             div()
                 .id("dock-sleep-btn")
                 .key_context(SHORTCUT_CONTEXT)
-                .h(px(26.0))
+                .h(px(ICON_BUTTON))
+                .min_w(px(ICON_BUTTON))
                 .px_1p5()
-                .rounded(radius_sm)
-                .border_1()
-                .border_color(if sleep_open || sleep_timer.active {
-                    accent.alpha(0.65)
-                } else {
-                    border
-                })
-                .bg(if sleep_open || sleep_timer.active {
-                    selected_fill(accent, glass_mode, 0.14)
-                } else {
-                    bg_panel
+                .rounded(px(corners.control))
+                .when(sleep_open || sleep_timer.active, |button| {
+                    button.bg(selected_fill(accent, glass_mode, 0.14))
                 })
                 .flex()
                 .items_center()
+                .justify_center()
                 .gap_1()
                 .text_xs()
                 .text_color(if sleep_open || sleep_timer.active {
@@ -1973,7 +1935,7 @@ pub fn render(
                     app.store.sleep_popover_open = next;
                     cx.notify();
                 }))
-                .child(icon(IconName::Timer).size(px(13.0)))
+                .child(icon(IconName::Timer).size(px(14.0)))
                 .when_some(sleep_badge.clone(), |btn, badge| btn.child(badge)),
         )
         .when(sleep_open, |wrap| {
@@ -2089,37 +2051,30 @@ pub fn render(
             };
             zone.child(
                 div()
-                    .w(px(OUTPUT_SLOT))
-                    .flex_none()
+                    .id("dock-output-badge")
+                    .key_context(SHORTCUT_CONTEXT)
+                    .h(px(ICON_BUTTON))
+                    .min_w(px(ICON_BUTTON))
+                    .px_1p5()
+                    .rounded(px(corners.control))
                     .flex()
-                    .justify_end()
-                    .child(
-                        div()
-                            .id("dock-output-badge")
-                            .key_context(SHORTCUT_CONTEXT)
-                            .h(px(26.0))
-                            .min_w_0()
-                            .max_w_full()
-                            .px_1p5()
-                            .rounded(radius_sm)
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(tone)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(bg_hover).text_color(fg))
-                            .hint(badge.hint(locale))
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.dispatch(
-                                    ControlAction::SettingsTab(SettingsTab::Audio),
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .child(icon(badge.icon()).size(px(12.0)))
-                            .child(div().min_w_0().truncate().child(badge.label(locale))),
-                    ),
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(tone)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(bg_hover).text_color(fg))
+                    .hint(badge.hint(locale))
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.dispatch(ControlAction::SettingsTab(SettingsTab::Audio), window, cx);
+                    }))
+                    .child(icon(badge.icon()).size(px(14.0)))
+                    .when_some(output_label, |button, room| {
+                        button
+                            .max_w(px(room))
+                            .child(div().min_w_0().truncate().child(badge.label(locale)))
+                    }),
             )
         })
         .child(speed_trigger)
@@ -2199,13 +2154,11 @@ pub fn render(
                 }))
                 .child(icon(IconName::ListMusic).size(px(14.0))),
         )
-        .when(volume_rail == Some(volume::RailSize::Regular), |zone| {
-            zone.child(div().w(px(1.0)).h(px(18.0)).mx_0p5().bg(border))
-        })
         .child(
             div()
                 .id("dock-mute-btn")
                 .key_context(SHORTCUT_CONTEXT)
+                .when(volume_rail.is_some(), |button| button.ml(px(VOLUME_GAP)))
                 .w(px(ICON_BUTTON))
                 .h(px(ICON_BUTTON))
                 .rounded(radius_sm)
@@ -2223,7 +2176,7 @@ pub fn render(
                         cx,
                     );
                 }))
-                .child(icon(vol_icon).size(px(15.0))),
+                .child(icon(vol_icon).size(px(16.0))),
         )
         .when_some(volume_rail, |zone, size| {
             zone.child(render_volume_canvas(
