@@ -15,7 +15,11 @@ use rytm_core::{AppConfig, SHEETSAGE_LICENSE_LABEL, SheetSageStatus, WaveformFxM
 
 use crate::{
     app::{ControlAction, UltraFastApp},
-    components::titlebar::{GlassPicker, glass_section},
+    components::{
+        page::space,
+        parts::corners,
+        titlebar::{GlassPicker, glass_section},
+    },
     i18n::{Locale, Text, tr_pair},
     state::{MusicView, SettingsTab},
     theme::THEME_REGISTRY,
@@ -24,7 +28,43 @@ use crate::{
 const APPEARANCE_TITLE: (&str, &str) = ("Appearance", "外観");
 const THEMES_CAPTION: (&str, &str) = ("Themes", "テーマ");
 const SETTINGS_GLASS_ID: &str = "settings-glass";
-const GLASS_PICKER_MAX_WIDTH: f32 = 460.0;
+const TITLEBAR_HEIGHT: f32 = 48.0;
+const NAV_WIDTH: f32 = 200.0;
+const THEME_MIN_WIDTH: f32 = 132.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SettingsLayout {
+    width: f32,
+    height: f32,
+    stacked: bool,
+    content_width: f32,
+}
+
+impl SettingsLayout {
+    fn new(viewport_width: f32, viewport_height: f32) -> Self {
+        let width = (viewport_width - 2.0 * space::XXL).min(1040.0).max(0.0);
+        let height = (viewport_height - 96.0).min(760.0).max(0.0);
+        let stacked = viewport_width < 640.0;
+        let content_width =
+            (width - if stacked { 0.0 } else { NAV_WIDTH } - 2.0 * space::L).max(0.0);
+        Self {
+            width,
+            height,
+            stacked,
+            content_width,
+        }
+    }
+
+    fn theme_grid(&self) -> (usize, f32) {
+        let columns = ((self.content_width + space::S) / (THEME_MIN_WIDTH + space::S))
+            .floor()
+            .clamp(1.0, 6.0) as usize;
+        let width = ((self.content_width + space::S) / columns as f32 - space::S)
+            .floor()
+            .max(0.0);
+        (columns, width)
+    }
+}
 
 pub(super) const WAVEFORM_FX_OPTIONS: [(WaveformFxMode, &str, &str, &str); 3] = [
     (
@@ -168,17 +208,15 @@ pub(super) fn close_button(id: &'static str, app: &UltraFastApp, cx: &AppCx<'_>)
 
 pub(super) fn group(title: &'static str, body: impl IntoElement, cx: &AppCx<'_>) -> Div {
     div()
-        .rounded_lg()
-        .border_1()
-        .border_color(cx.theme().border)
-        .p_4()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap(px(space::M))
         .child(
             div()
-                .text_sm()
+                .text_base()
+                .line_height(px(space::XL))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(cx.theme().foreground)
                 .child(title),
         )
         .child(body)
@@ -195,16 +233,65 @@ pub(super) fn property(label: &'static str, control: impl IntoElement) -> Div {
         .child(control)
 }
 
+fn setting(
+    label: &'static str,
+    explanation: &'static str,
+    control: impl IntoElement,
+    cx: &AppCx<'_>,
+) -> Div {
+    div()
+        .w_full()
+        .min_h(px(48.0))
+        .py(px(space::XS))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(space::M))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(160.0))
+                .flex()
+                .flex_col()
+                .gap(px(space::HAIR))
+                .child(
+                    div()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(explanation),
+                ),
+        )
+        .child(
+            div()
+                .max_w_full()
+                .flex_none()
+                .flex()
+                .justify_end()
+                .child(control),
+        )
+}
+
 fn toggle(
     id: &'static str,
     label: &'static str,
+    explanation: &'static str,
     checked: bool,
     app: &UltraFastApp,
     cx: &AppCx<'_>,
     change: impl Fn(&mut AppConfig) + Copy + Send + 'static,
 ) -> Div {
-    property(
+    setting(
         label,
+        explanation,
         Button::new(id)
             .small()
             .selected(checked)
@@ -215,23 +302,26 @@ fn toggle(
             })
             .tooltip(label)
             .on_click(cx.listener(move |app, _, _, cx| change_config(app, cx, change))),
+        cx,
     )
 }
 
 fn choices(
     id: &'static str,
     label: &'static str,
+    explanation: &'static str,
     current: &str,
     options: &[(&'static str, &'static str)],
     cx: &AppCx<'_>,
     set: fn(&mut AppConfig, &'static str),
 ) -> Div {
-    property(
+    setting(
         label,
+        explanation,
         div()
             .flex()
             .flex_wrap()
-            .gap_1()
+            .gap(px(space::XS))
             .children(options.iter().map(|&(value, title)| {
                 Button::new(format!("{id}-{value}"))
                     .small()
@@ -241,55 +331,50 @@ fn choices(
                         change_config(app, cx, move |config| set(config, value))
                     }))
             })),
+        cx,
     )
 }
 
 fn waveform_fx_control(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
     let current = app.store.config.waveform_fx_mode;
     let (note_en, note_ja) = WAVEFORM_FX_REDUCE_MOTION_NOTE;
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(property(
-            app.store.t("Waveform & particles", "波形と粒子"),
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .children(WAVEFORM_FX_OPTIONS.iter().map(|&(mode, id, en, ja)| {
-                    Button::new(id)
-                        .small()
-                        .selected(current == mode)
-                        .label(app.store.t(en, ja))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.set_waveform_fx_mode(mode, cx);
-                        }))
-                })),
-        ))
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(app.store.t(note_en, note_ja)),
-        )
+    setting(
+        app.store.t("Waveform & particles", "波形と粒子"),
+        app.store.t(note_en, note_ja),
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::XS))
+            .children(WAVEFORM_FX_OPTIONS.iter().map(|&(mode, id, en, ja)| {
+                Button::new(id)
+                    .small()
+                    .selected(current == mode)
+                    .label(app.store.t(en, ja))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.set_waveform_fx_mode(mode, cx);
+                    }))
+            })),
+        cx,
+    )
 }
 
 fn stepper(
     id: &'static str,
     label: &'static str,
+    explanation: &'static str,
     value: String,
     cx: &AppCx<'_>,
     can_decrease: bool,
     can_increase: bool,
     change: impl Fn(&mut AppConfig, i64) + Copy + Send + 'static,
 ) -> Div {
-    property(
+    setting(
         label,
+        explanation,
         div()
             .flex()
             .items_center()
-            .gap_2()
+            .gap(px(space::S))
             .child(
                 Button::new(format!("{id}-minus"))
                     .small()
@@ -309,6 +394,7 @@ fn stepper(
                         change_config(app, cx, move |config| change(config, 1))
                     })),
             ),
+        cx,
     )
 }
 
@@ -376,6 +462,9 @@ fn wallpaper_picker(cx: &mut AppCx<'_>) {
 }
 
 fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> Div {
+    let viewport = window.viewport_size();
+    let layout = SettingsLayout::new(viewport.width.into(), viewport.height.into());
+    let (_, theme_width) = layout.theme_grid();
     let wallpaper = if let Some(wallpaper) = &app.store.wallpaper_url_input {
         wallpaper.clone()
     } else {
@@ -405,49 +494,56 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
     let apply = wallpaper.clone();
     let clear = wallpaper.clone();
     let locale = app.store.locale;
-    let border = cx.theme().border;
     let current = crate::theme::theme(&app.store.config.theme);
-    let themes = div()
-        .flex()
-        .flex_wrap()
-        .gap_2()
-        .children(THEME_REGISTRY.iter().enumerate().map(|(index, theme)| {
-            let name = theme.name(locale);
-            let id = theme.id;
-            let selected = current.id == id;
-            div()
-                .id(("theme-swatch", index))
-                .w(px(112.))
-                .px_2()
-                .py_2()
-                .rounded_md()
-                .cursor_pointer()
-                .bg(rgb(theme.elevated))
-                .text_color(rgb(theme.foreground))
-                .border_1()
-                .border_color(rgb(if selected { theme.accent } else { theme.border }))
-                .hover(|view| view.border_color(rgb(theme.accent)))
-                .child(
-                    div().flex().gap_1().pb_2().children(
-                        [
-                            theme.canvas,
-                            theme.panel,
-                            theme.accent,
-                            theme.secondary_accent,
-                        ]
-                        .map(|color| div().flex_1().h(px(12.)).rounded_sm().bg(rgb(color))),
-                    ),
-                )
-                .child(div().truncate().text_xs().child(name))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    change_config(app, cx, move |config| config.theme = id.into())
-                }))
-        }));
+    let themes =
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S))
+            .children(THEME_REGISTRY.iter().enumerate().map(|(index, theme)| {
+                let name = theme.name(locale);
+                let id = theme.id;
+                let selected = current.id == id;
+                div()
+                    .id(("theme-swatch", index))
+                    .w(px(theme_width))
+                    .min_h(px(68.0))
+                    .px(px(space::S))
+                    .py(px(space::S))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(rgb(theme.elevated))
+                    .text_color(rgb(theme.foreground))
+                    .border_1()
+                    .border_color(rgb(if selected { theme.accent } else { theme.border }))
+                    .hover(|view| view.border_color(rgb(theme.accent)))
+                    .child(
+                        div().flex().gap_1().pb_2().children(
+                            [
+                                theme.canvas,
+                                theme.panel,
+                                theme.accent,
+                                theme.secondary_accent,
+                            ]
+                            .map(|color| div().flex_1().h(px(12.)).rounded_sm().bg(rgb(color))),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(px(space::L))
+                            .line_clamp(2)
+                            .child(name),
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        change_config(app, cx, move |config| config.theme = id.into())
+                    }))
+            }));
     let appearance = div()
         .flex()
         .flex_col()
         .gap_3()
-        .child(div().max_w(px(GLASS_PICKER_MAX_WIDTH)).child(glass_section(
+        .child(div().w_full().child(glass_section(
             &GlassPicker {
                 id_prefix: SETTINGS_GLASS_ID,
                 current: app.store.config.glass_mode,
@@ -471,46 +567,133 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
                 .child(themes),
         );
     let custom = &app.store.config.custom_theme;
-    let wallpaper_controls = div().flex().flex_col().gap_3()
-        .child(toggle("custom-theme", app.store.t("Enable custom theme", "カスタムテーマを有効にする"), custom.enabled, app, cx, |c| c.custom_theme.enabled = !c.custom_theme.enabled))
-        .child(div().flex().gap_2().items_center()
-            .child(div().flex_1().min_w_0().child(Input::new(&wallpaper).aria_label(app.store.t("Wallpaper image URL", "壁紙画像の URL"))))
-            .child(Button::new("wallpaper-apply").small().label(app.store.t("Apply URL", "URL を適用"))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    let value = apply.read(cx).value();
-                    wallpaper_source(app, &value, cx);
-                }))))
-        .child(stepper("wallpaper-alpha", app.store.t("Wallpaper opacity", "壁紙の不透明度"),
-            format!("{:.0}%", custom.wallpaper_alpha * 100.), cx, custom.wallpaper_alpha > 0., custom.wallpaper_alpha < 1.,
-            |config, step| config.custom_theme.wallpaper_alpha = (config.custom_theme.wallpaper_alpha + step as f32 * 0.05).clamp(0., 1.)))
-        .child(stepper("wallpaper-surface", app.store.t("Panel opacity", "パネルの不透明度"),
-            format!("{:.0}%", custom.surface_alpha * 100.), cx, custom.surface_alpha > 0.35, custom.surface_alpha < 1.,
-            |config, step| config.custom_theme.surface_alpha = (config.custom_theme.surface_alpha + step as f32 * 0.05).clamp(0.35, 1.)))
-        .child(div().border_t_1().border_color(border).pt_3()
-            .child(div().text_xs().text_color(cx.theme().muted_foreground)
-                .child(app.store.t("Drop a PNG, JPEG, GIF, or WebP image on the window to set it as wallpaper.", "ウィンドウに PNG、JPEG、GIF、WebP 画像をドロップして壁紙に設定できます。")))
-            .child(div().flex().gap_2().pt_2()
-                .child(Button::new("wallpaper-picker").small().label(app.store.t("Choose image…", "画像を選択…"))
-                    .on_click(cx.listener(|_, _, _, cx| wallpaper_picker(cx))))
-                .child(Button::new("wallpaper-clear").small().ghost().label(app.store.t("Clear wallpaper", "壁紙を消去"))
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        clear.update(cx, |input, cx| input.set_value("", window, cx));
-                        app.run_backend(
-                            |backend| async move {
-                                let _guard = CONFIG_WRITE.lock().await;
-                                backend.delete_wallpaper().await?;
-                                let mut config = backend.get_config().await?;
-                                config.custom_theme.wallpaper_source = None;
-                                backend.update_config(config).await
-                            },
-                            |app, config, cx| app.apply_config(config, cx),
-                            cx,
-                        );
-                    })))));
+    let wallpaper_controls = div()
+        .flex()
+        .flex_col()
+        .gap(px(space::M))
+        .child(toggle(
+            "custom-theme",
+            app.store.t("Enable custom theme", "カスタムテーマを有効にする"),
+            app.store.t(
+                "Use your own wallpaper and surface opacity.",
+                "壁紙とパネルの不透明度をカスタマイズします。",
+            ),
+            custom.enabled,
+            app,
+            cx,
+            |config| config.custom_theme.enabled = !config.custom_theme.enabled,
+        ))
+        .child(setting(
+            app.store.t("Wallpaper image URL", "壁紙画像の URL"),
+            app.store.t(
+                "Use an HTTP or HTTPS image as the wallpaper.",
+                "HTTP または HTTPS の画像を壁紙にします。",
+            ),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::S))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&wallpaper)
+                            .aria_label(app.store.t("Wallpaper image URL", "壁紙画像の URL")),
+                    ),
+                )
+                .child(
+                    Button::new("wallpaper-apply")
+                        .small()
+                        .label(app.store.t("Apply URL", "URL を適用"))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            let value = apply.read(cx).value();
+                            wallpaper_source(app, &value, cx);
+                        })),
+                ),
+            cx,
+        ))
+        .child(stepper(
+            "wallpaper-alpha",
+            app.store.t("Wallpaper opacity", "壁紙の不透明度"),
+            app.store.t(
+                "Set how strongly the wallpaper shows through.",
+                "壁紙の見え方を調整します。",
+            ),
+            format!("{:.0}%", custom.wallpaper_alpha * 100.),
+            cx,
+            custom.wallpaper_alpha > 0.,
+            custom.wallpaper_alpha < 1.,
+            |config, step| {
+                config.custom_theme.wallpaper_alpha = (config.custom_theme.wallpaper_alpha
+                    + step as f32 * 0.05)
+                    .clamp(0., 1.)
+            },
+        ))
+        .child(stepper(
+            "wallpaper-surface",
+            app.store.t("Panel opacity", "パネルの不透明度"),
+            app.store.t(
+                "Set the opacity of dialogs and panes.",
+                "ダイアログとパネルの不透明度を設定します。",
+            ),
+            format!("{:.0}%", custom.surface_alpha * 100.),
+            cx,
+            custom.surface_alpha > 0.35,
+            custom.surface_alpha < 1.,
+            |config, step| {
+                config.custom_theme.surface_alpha = (config.custom_theme.surface_alpha
+                    + step as f32 * 0.05)
+                    .clamp(0.35, 1.)
+            },
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::S))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(app.store.t(
+                            "Drop a PNG, JPEG, GIF, or WebP image on the window to set it as wallpaper.",
+                            "ウィンドウに PNG、JPEG、GIF、WebP 画像をドロップして壁紙に設定できます。",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(space::S))
+                        .child(
+                            Button::new("wallpaper-picker")
+                                .small()
+                                .label(app.store.t("Choose image…", "画像を選択…"))
+                                .on_click(cx.listener(|_, _, _, cx| wallpaper_picker(cx))),
+                        )
+                        .child(
+                            Button::new("wallpaper-clear")
+                                .small()
+                                .ghost()
+                                .label(app.store.t("Clear wallpaper", "壁紙を消去"))
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    clear.update(cx, |input, cx| input.set_value("", window, cx));
+                                    app.run_backend(
+                                        |backend| async move {
+                                            let _guard = CONFIG_WRITE.lock().await;
+                                            backend.delete_wallpaper().await?;
+                                            let mut config = backend.get_config().await?;
+                                            config.custom_theme.wallpaper_source = None;
+                                            backend.update_config(config).await
+                                        },
+                                        |app, config, cx| app.apply_config(config, cx),
+                                        cx,
+                                    );
+                                })),
+                        ),
+                ),
+        );
     div()
         .flex()
         .flex_col()
-        .gap_4()
+        .gap(px(space::XXL))
         .child(group(
             app.store.t(APPEARANCE_TITLE.0, APPEARANCE_TITLE.1),
             appearance,
@@ -525,6 +708,10 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
                 .child(choices(
                     "settings-locale",
                     app.store.t("Language", "言語"),
+                    app.store.t(
+                        "Choose the language used by the interface.",
+                        "画面の表示言語を選びます。",
+                    ),
                     &app.store.config.locale,
                     &[
                         ("auto", app.store.t("System", "システム設定")),
@@ -537,6 +724,10 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
                 .child(choices(
                     "settings-density",
                     app.store.t("UI density", "表示密度"),
+                    app.store.t(
+                        "Change the space around controls and lists.",
+                        "操作とリストの間隔を調整します。",
+                    ),
                     &app.store.config.ui_density,
                     &[
                         ("compact", app.store.t("Compact", "コンパクト")),
@@ -574,9 +765,14 @@ fn account(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
             .child(div().text_lg().child(identity.to_owned()))
             .when_some(account.handle.clone(), |view, handle| view.child(handle))
             .when(signed_in, |view| {
-                view.child(property(
+                view.child(setting(
                     app.store.t("Authentication source", "認証元"),
+                    app.store.t(
+                        "How this account was signed in.",
+                        "このアカウントに使用した認証方式です。",
+                    ),
                     account.auth_source.clone(),
+                    cx,
                 ))
             })
             .when(account.is_premium, |view| {
@@ -649,7 +845,7 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap_4()
+        .gap(px(space::XXL))
         .child(group(
             app.store.t("Video engine", "動画エンジン"),
             app.store.video_engine_label.clone(),
@@ -664,6 +860,10 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                 .child(choices(
                     "video-quality",
                     app.store.t("Preferred quality", "優先画質"),
+                    app.store.t(
+                        "Choose the highest resolution YouTube should play.",
+                        "YouTube 動画の優先解像度を選びます。",
+                    ),
                     &config.video_preferred_quality,
                     &[
                         ("auto", app.store.t("Auto", "自動")),
@@ -677,46 +877,28 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                     cx,
                     |config, value| config.video_preferred_quality = value.into(),
                 ))
-                .child(
+                .child(setting(
+                    app.store
+                        .t("Keep video and sound in sync", "映像と音をそろえる"),
+                    app.store
+                        .t("Always on in this app.", "このアプリではいつもオンです。"),
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .py_1()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    app.store
-                                        .t("Keep video and sound in sync", "映像と音をそろえる"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(app.store.t(
-                                            "Always on in this app.",
-                                            "このアプリではいつもオンです。",
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .text_xs()
-                                .bg(cx.theme().secondary)
-                                .text_color(cx.theme().accent)
-                                .child(app.store.t("Active", "有効")),
-                        ),
-                )
+                        .px(px(space::S))
+                        .py(px(space::XS))
+                        .rounded_md()
+                        .text_xs()
+                        .bg(cx.theme().secondary)
+                        .text_color(cx.theme().accent)
+                        .child(app.store.t("Active", "有効")),
+                    cx,
+                ))
                 .child(toggle(
                     "video-hide-shorts",
                     app.store.t("Hide Shorts", "ショート動画を非表示"),
+                    app.store.t(
+                        "Keep short-form videos out of search results.",
+                        "検索結果にショート動画を表示しません。",
+                    ),
                     config.hide_shorts,
                     app,
                     cx,
@@ -734,13 +916,23 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                     "sponsorblock-music",
                     app.store
                         .t("Skip segments in music", "曲の余分な区間をスキップ"),
+                    app.store.t(
+                        "Apply SponsorBlock rules while playing music.",
+                        "音楽の再生にも SponsorBlock を適用します。",
+                    ),
                     config.sponsorblock_music_skip,
                     app,
                     cx,
                     |config| config.sponsorblock_music_skip = !config.sponsorblock_music_skip,
                 ))
-                .child(
-                    div().flex().flex_wrap().gap_1().children(
+                .child(setting(
+                    app.store
+                        .t("Segments to skip in videos", "動画でスキップする区間"),
+                    app.store.t(
+                        "Choose which kinds of YouTube segments to skip.",
+                        "スキップする YouTube 動画の区間を選びます。",
+                    ),
+                    div().flex().flex_wrap().gap(px(space::XS)).children(
                         [
                             ("sponsor", "Sponsor", "スポンサー"),
                             ("selfpromo", "Self-promotion", "自己宣伝"),
@@ -770,7 +962,8 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                                 }))
                         }),
                     ),
-                ),
+                    cx,
+                )),
             cx,
         ))
         .child(group(
@@ -785,6 +978,10 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                         "Talk-style Live Translate (Local PLaMo)",
                         "トーク風のライブ翻訳（この PC の PLaMo を使用）",
                     ),
+                    app.store.t(
+                        "Translate talk-style lines with the local PLaMo model.",
+                        "この PC の PLaMo でトーク風の文章を翻訳します。",
+                    ),
                     config.talk_translate.enabled,
                     app,
                     cx,
@@ -793,6 +990,10 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                 .child(toggle(
                     "labs-talk-easy-ja",
                     app.store.t("Easy Japanese rewrite", "やさしい日本語で翻訳"),
+                    app.store.t(
+                        "Rewrite translations in simpler Japanese.",
+                        "翻訳を読みやすい やさしい日本語に書き換えます。",
+                    ),
                     config.talk_translate.easy_japanese,
                     app,
                     cx,
@@ -803,6 +1004,10 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                 .child(choices(
                     "labs-talk-theme",
                     app.store.t("Talk theme", "トークの配色"),
+                    app.store.t(
+                        "Choose light or dark text for translated lines.",
+                        "翻訳した文章の配色を選びます。",
+                    ),
                     &config.talk_translate.theme,
                     &[
                         ("light", app.store.t("Light", "ライト")),
@@ -817,6 +1022,10 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                         "Chord Chart (Local SheetSage2)",
                         "コード譜を自動で作る（SheetSage2 を使用）",
                     ),
+                    app.store.t(
+                        "Analyze songs locally and show their chord charts.",
+                        "この PC で曲を解析してコード譜を表示します。",
+                    ),
                     config.sheetsage.enabled,
                     app,
                     cx,
@@ -827,6 +1036,10 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                     app.store.t(
                         "Auto-switch on instrumental / no lyrics",
                         "歌詞なし・インスト曲で自動表示",
+                    ),
+                    app.store.t(
+                        "Show the chord chart when a song has no lyrics.",
+                        "歌詞がない曲やインスト曲でコード譜を自動表示します。",
                     ),
                     config.sheetsage.auto_switch_no_lyrics,
                     app,
@@ -840,14 +1053,22 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                     "labs-chord-prefetch",
                     app.store
                         .t("Pre-analyze next queued track", "次の曲を先行解析"),
+                    app.store.t(
+                        "Prepare the next song's chord chart before it plays.",
+                        "次の曲が始まる前にコード譜を準備します。",
+                    ),
                     config.sheetsage.prefetch_next,
                     app,
                     cx,
                     |config| config.sheetsage.prefetch_next = !config.sheetsage.prefetch_next,
                 ))
                 .child(idle_unload_choices(app, cx))
-                .child(property(
+                .child(setting(
                     app.store.t("Engine for this PC", "この PC に合うエンジン"),
+                    app.store.t(
+                        "Check this PC and choose a local analysis engine.",
+                        "この PC を診断してローカル解析エンジンを選びます。",
+                    ),
                     Button::new("labs-hardware-setup")
                         .small()
                         .label(app.store.t("Hardware setup", "PC環境に合わせて選択"))
@@ -858,6 +1079,7 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                                 cx,
                             )
                         })),
+                    cx,
                 ))
                 .child(sheetsage_status_row(app, cx)),
             cx,
@@ -889,13 +1111,17 @@ fn sheetsage_summary(locale: Locale, status: Option<&SheetSageStatus>) -> String
 
 fn idle_unload_choices(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
     let current = app.store.config.sheetsage.idle_unload_secs;
-    property(
+    setting(
         app.store
             .t("Idle auto-unload", "アイドル時の自動アンロード"),
+        app.store.t(
+            "Free the local model after this much idle time.",
+            "一定時間使わないときにローカルモデルを解放します。",
+        ),
         div()
             .flex()
             .flex_wrap()
-            .gap_1()
+            .gap(px(space::XS))
             .children(IDLE_UNLOAD_OPTIONS.map(|(secs, id, en, ja)| {
                 Button::new(id)
                     .small()
@@ -907,6 +1133,7 @@ fn idle_unload_choices(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                         })
                     }))
             })),
+        cx,
     )
 }
 
@@ -923,22 +1150,41 @@ fn sheetsage_status_row(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
         }
     });
     div()
+        .w_full()
+        .min_h(px(48.0))
+        .py(px(space::XS))
         .flex()
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap_2()
+        .gap(px(space::M))
         .child(
             div()
+                .flex_1()
+                .min_w(px(160.0))
                 .flex()
                 .flex_col()
-                .gap_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(sheetsage_summary(app.store.locale, status))
+                .gap(px(space::HAIR))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(app.store.t("Local analysis status", "ローカル解析の状態")),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(sheetsage_summary(app.store.locale, status)),
+                )
                 .when_some(note.filter(|note| !note.is_empty()), |column, note| {
-                    column.child(note)
+                    column.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(note),
+                    )
                 }),
         )
         .child(
@@ -989,13 +1235,17 @@ fn storage(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
     div()
         .flex()
         .flex_col()
-        .gap_4()
+        .gap(px(space::XXL))
         .child(cache)
         .child(group(
             app.store.t("Cache capacity", "キャッシュ上限"),
             stepper(
                 "cache-capacity",
                 app.store.t("Maximum size", "最大容量"),
+                app.store.t(
+                    "Keep downloaded media within this limit.",
+                    "ダウンロードしたメディアをこの容量内に保持します。",
+                ),
                 format!("{capacity} MiB"),
                 cx,
                 capacity > 256,
@@ -1159,25 +1409,37 @@ fn updates(app: &UltraFastApp, ui: &gpui::Entity<SettingsUi>, cx: &AppCx<'_>) ->
     div()
         .flex()
         .flex_col()
-        .gap_4()
+        .gap(px(space::XXL))
         .child(group(
             app.store.t("Application updates", "アプリの更新"),
             div()
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(property(
+                .child(setting(
                     app.store.t("Current version", "現在のバージョン"),
+                    app.store
+                        .t("The version running now.", "現在実行中のバージョンです。"),
                     current,
+                    cx,
                 ))
-                .child(property(
+                .child(setting(
                     app.store.t("Latest version", "最新バージョン"),
+                    app.store.t(
+                        "The newest version found by the update check.",
+                        "更新チェックで見つかった最新バージョンです。",
+                    ),
                     version.clone().unwrap_or_else(|| "—".into()),
+                    cx,
                 ))
                 .child(toggle(
                     "update-prerelease",
                     app.store
                         .t("Include prerelease builds", "プレリリースを含める"),
+                    app.store.t(
+                        "Offer test versions as well as stable releases.",
+                        "正式版だけでなくテスト版も更新候補にします。",
+                    ),
                     app.store.config.update_include_prereleases,
                     app,
                     cx,
@@ -1288,7 +1550,9 @@ pub fn render(
 ) -> impl IntoElement + use<> {
     let ui = window.use_keyed_state("settings-studio-ui", cx, |_, _| SettingsUi::default());
     let tab = app.store.settings_tab;
-    let stacked = window.viewport_size().width < px(640.0);
+    let viewport = window.viewport_size();
+    let layout = SettingsLayout::new(viewport.width.into(), viewport.height.into());
+    let stacked = layout.stacked;
     if tab == SettingsTab::Audio
         && (ui.read(cx).last_tab != Some(tab)
             || ui.read(cx).last_audio_revision != Some(app.store.playback.output_revision))
@@ -1319,7 +1583,7 @@ pub fn render(
         SettingsTab::Account => div()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap(px(space::XXL))
             .child(account(app, cx))
             .child(group(
                 app.store.t("Hidden songs", "非表示にした曲"),
@@ -1353,10 +1617,14 @@ pub fn render(
         ),
         (SettingsTab::Updates, "Updates & help", "更新とサポート"),
     ];
+    let palette = app.active_palette();
+    let accent = rgb(palette.accent);
+    let foreground = rgb(palette.foreground);
+    let secondary = rgb(palette.secondary_text);
     let top_inset = if app.store.fullscreen || app.store.focus_mode {
         0.0
     } else {
-        44.0
+        TITLEBAR_HEIGHT
     };
     div()
         .absolute()
@@ -1372,9 +1640,9 @@ pub fn render(
         .child(
             div()
                 .occlude()
-                .w(px(880.))
+                .w(px(layout.width))
                 .max_w_full()
-                .h(px(600.))
+                .h(px(layout.height))
                 .max_h_full()
                 .min_h_0()
                 .rounded_xl()
@@ -1395,8 +1663,9 @@ pub fn render(
                         .px_5()
                         .child(
                             div()
-                                .text_lg()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_size(px(24.0))
+                                .line_height(px(32.0))
+                                .font_weight(gpui::FontWeight::BOLD)
                                 .child(app.store.tr(Text::Settings)),
                         )
                         .child(close_button("settings-close", app, cx)),
@@ -1421,18 +1690,47 @@ pub fn render(
                                             .p_2()
                                             .border_b_1()
                                     } else {
-                                        nav.w(px(200.)).flex_col().p_3().border_r_1()
+                                        nav.w(px(NAV_WIDTH)).flex_col().p_3().border_r_1()
                                     }
                                 })
                                 .border_color(border)
                                 .overflow_y_scroll()
                                 .children(nav.into_iter().enumerate().map(
                                     |(index, (section, en, ja))| {
+                                        let selected = section == tab;
                                         Button::new(("settings-tab", index))
                                             .ghost()
                                             .small()
-                                            .selected(section == tab)
+                                            .relative()
+                                            .h(px(36.0))
+                                            .px(px(space::M))
+                                            .rounded(px(corners(&palette).control))
+                                            .justify_start()
+                                            .when(!stacked, |button| button.w_full())
+                                            .selected(selected)
+                                            .text_color(if selected {
+                                                foreground
+                                            } else {
+                                                secondary
+                                            })
+                                            .when(selected, |button| {
+                                                button
+                                                    .bg(accent.alpha(0.14))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            })
                                             .label(app.store.t(en, ja))
+                                            .when(selected, |button| {
+                                                button.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left_0()
+                                                        .top(px(7.0))
+                                                        .bottom(px(7.0))
+                                                        .w(px(3.0))
+                                                        .rounded_full()
+                                                        .bg(accent),
+                                                )
+                                            })
                                             .on_click(cx.listener(move |app, _, window, cx| {
                                                 app.dispatch(
                                                     ControlAction::SettingsTab(section),
@@ -1450,7 +1748,7 @@ pub fn render(
                                 .min_w_0()
                                 .min_h_0()
                                 .overflow_y_scroll()
-                                .map(|body| if stacked { body.p_2() } else { body.p_4() })
+                                .p(px(space::L))
                                 .child(content),
                         ),
                 ),
@@ -1460,6 +1758,25 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dialog_and_theme_grid_fit_every_window() {
+        for width in 480..=2_600 {
+            for height in [600, 760, 820, 1000, 1400] {
+                let layout = SettingsLayout::new(width as f32, height as f32);
+                assert_eq!(layout.width, (width as f32 - 64.0).min(1040.0));
+                assert_eq!(layout.height, (height as f32 - 96.0).min(760.0));
+                let (columns, card) = layout.theme_grid();
+                let used = columns as f32 * (card + space::S) - space::S;
+                assert!(columns >= 1 && card > 0.0, "{width}px");
+                assert!(used <= layout.content_width + 0.01, "{width}px");
+                assert!(layout.content_width - used < columns as f32, "{width}px");
+            }
+        }
+        assert_eq!(SettingsLayout::new(1280.0, 820.0).width, 1040.0);
+        assert_eq!(SettingsLayout::new(1280.0, 820.0).height, 724.0);
+        assert_eq!(SettingsLayout::new(1920.0, 1040.0).height, 760.0);
+    }
 
     #[test]
     fn waveform_fx_options_cover_three_modes_with_bilingual_labels() {

@@ -291,48 +291,58 @@ pub(super) fn render(app: &UltraFastApp, ui: &gpui::Entity<SettingsUi>, cx: &App
                     } else {
                         format!("{name} · {rates} kHz")
                     };
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .min_w_0()
+                    let selected = pinned == Some(&id);
+                    Button::new(("audio-output", index))
+                        .small()
+                        .w_full()
+                        .min_h(px(48.0))
+                        .justify_between()
+                        .selected(selected)
+                        .tooltip(tip)
                         .child(
-                            Button::new(("audio-output", index))
-                                .small()
-                                .w_full()
-                                .selected(pinned == Some(&id))
-                                .tooltip(tip)
-                                .child(div().flex_1().min_w_0().truncate().child(name))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    set_output(
-                                        app,
-                                        Some(id.clone()),
-                                        app.store.config.wasapi_exclusive,
-                                        cx,
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(space::HAIR))
+                                .child(div().truncate().text_sm().child(name))
+                                .when(!detail.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(detail),
                                     )
-                                })),
+                                }),
                         )
-                        .when(!detail.is_empty(), |v| {
-                            v.child(
-                                div()
-                                    .pl_2()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(detail),
-                            )
+                        .when(selected, |row| {
+                            row.child(icon(IconName::Check).size(px(16.0)))
                         })
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            set_output(app, Some(id.clone()), app.store.config.wasapi_exclusive, cx)
+                        }))
                 }),
         );
     let music = toggle(
         "bluetooth-music",
         store.t("Bluetooth music mode", "Bluetooth 音楽モード"),
+        store.t(
+            "On system default, prefer stereo on the same headset. Leave an extra 1 dB for encoding when the true-peak limiter is active.",
+            "既定出力では同じヘッドセットのステレオを優先します。ピークリミッターが有効なら、無線変換に備えて上限を 1 dB 下げます。",
+        ),
         store.config.bluetooth_music_mode,
         app,
         cx,
         |config| config.bluetooth_music_mode = !config.bluetooth_music_mode,
     );
-    let exclusive_control = property(
+    let exclusive_control = setting(
         store.t("WASAPI Exclusive", "WASAPI 排他モード"),
+        store.t(
+            "Take direct control of the selected audio output.",
+            "選択したオーディオ出力をこのアプリが直接制御します。",
+        ),
         Button::new("audio-exclusive")
             .small()
             .selected(exclusive)
@@ -349,31 +359,45 @@ pub(super) fn render(app: &UltraFastApp, ui: &gpui::Entity<SettingsUi>, cx: &App
                     cx,
                 )
             })),
+        cx,
     );
-    div().flex().flex_col().gap_3()
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
         .child(profile_card(app, cx))
         .child(output_panel(app, cx))
-        .child(group(store.t("Playback", "再生"), div().flex().flex_col().gap_3()
-            .child(music)
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(store.t(
-                "On system default, prefer stereo on the same headset. Leave an extra 1 dB for encoding when the true-peak limiter is active.",
-                "既定出力では同じヘッドセットのステレオを優先します。ピークリミッターが有効なら、無線変換に備えて上限を 1 dB 下げます。",
-            )))
-            .child(exclusive_control)
-            .when(exclusive && !store.playback.wasapi_exclusive_active, |v| {
-                v.child(div().text_xs().child(store.t(
-                    "Exclusive mode is unavailable on this output.",
-                    "この出力では現在、排他モードを使用できません。",
-                )))
-            })
-            .child(Button::new("audio-eq").small()
-                .icon(icon(IconName::AudioWaveform))
-                .label(store.t("Open EQ Studio", "EQ スタジオを開く"))
-                .on_click(cx.listener(|app, _, window, cx| {
-                    app.dispatch(ControlAction::CloseOverlay, window, cx);
-                    app.dispatch(ControlAction::Music(MusicView::Eq), window, cx);
-                }))), cx))
-        .child(group(store.t("Output devices", "出力デバイス"), devices, cx))
+        .child(group(
+            store.t("Playback", "再生"),
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(music)
+                .child(exclusive_control)
+                .when(exclusive && !store.playback.wasapi_exclusive_active, |v| {
+                    v.child(div().text_xs().child(store.t(
+                        "Exclusive mode is unavailable on this output.",
+                        "この出力では現在、排他モードを使用できません。",
+                    )))
+                })
+                .child(
+                    Button::new("audio-eq")
+                        .small()
+                        .icon(icon(IconName::AudioWaveform))
+                        .label(store.t("Open EQ Studio", "EQ スタジオを開く"))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.dispatch(ControlAction::CloseOverlay, window, cx);
+                            app.dispatch(ControlAction::Music(MusicView::Eq), window, cx);
+                        })),
+                ),
+            cx,
+        ))
+        .child(group(
+            store.t("Output devices", "出力デバイス"),
+            devices,
+            cx,
+        ))
 }
 
 #[cfg(test)]
