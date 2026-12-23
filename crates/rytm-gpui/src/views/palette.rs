@@ -3,7 +3,8 @@ use std::{sync::Arc, time::Duration};
 
 use gpui::{
     AppContext, Context, Div, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Point, ScrollHandle, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
+    Pixels, Point, ScrollHandle, StatefulInteractiveElement, Styled, WeakEntity, Window, div,
+    linear_color_stop, linear_gradient, px,
 };
 use gpui_component::{
     ActiveTheme, Sizable,
@@ -19,6 +20,7 @@ use tokio::task::JoinSet;
 
 use crate::{
     app::{ControlAction, UltraFastApp},
+    components::{page::space, parts::SLIM_ROW},
     glass::{Surface, cast, glass_bevel, glass_mode, glass_plate},
     i18n::Text,
     icons::{IconName, icon},
@@ -34,6 +36,14 @@ pub(crate) use filter::ResultFilter;
 use links::{LinkQuery, Unsupported};
 pub(crate) use rows::PlaylistSearchKeys;
 use rows::{Action, Listing, ResultRow, Section, filter_for, find_track, video_results};
+
+const TITLEBAR_HEIGHT: f32 = 48.0;
+const PANEL_TOP: f32 = TITLEBAR_HEIGHT + space::L;
+const PANEL_BOTTOM: f32 = space::XXL;
+const SEARCH_HEADER: f32 = 64.0;
+const RESULTS_PADDING: f32 = 16.0;
+const SECTION_HEIGHT: f32 = 32.0;
+const STATUS_HEIGHT: f32 = 48.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectionStep {
@@ -890,6 +900,7 @@ fn results(
     active: bool,
     query: &LinkQuery,
     rows: Vec<ResultRow>,
+    has_more: bool,
     scale: f32,
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
@@ -962,11 +973,32 @@ fn results(
     let body = body.when_some(status, |body, status| {
         body.child(div().p_4().text_sm().text_color(muted).child(status))
     });
+    let surface = super::settings::panel_surface(app, cx);
+    let mut clear = surface;
+    clear.a = 0.0;
+    let more = has_more
+        && (scroll.max_offset().y <= px(0.0)
+            || scroll.max_offset().y + scroll.offset().y > px(1.0));
     div()
         .relative()
         .flex_1()
         .min_h_0()
         .child(body)
+        .when(more, |frame| {
+            frame.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(space::XL))
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(clear, 0.0),
+                        linear_color_stop(surface, 1.0),
+                    )),
+            )
+        })
         .when(app.store.palette_open && active, |frame| {
             frame.child(Scrollbar::vertical(scroll).mode(ScrollbarMode::Always))
         })
@@ -1058,7 +1090,7 @@ fn search_view(
     inline: bool,
     window: &mut Window,
     cx: &mut Context<UltraFastApp>,
-) -> Div {
+) -> SearchView {
     let show_input = !inline || !app.store.palette_open;
     if show_input && let Some(scope) = SearchScope::active(&app.store) {
         let key = if inline {
@@ -1082,7 +1114,18 @@ fn search_view(
     };
     let keyboard_scroll = scroll.clone();
     let scale = window.scale_factor();
-    div()
+    let awaited = top_awaited(&app.store);
+    let status = status_for_query(&app.store, &query, rows.is_empty()).is_some();
+    let desired = panel_height(&rows, &chips, awaited, status, f32::INFINITY);
+    let height = panel_height(
+        &rows,
+        &chips,
+        awaited,
+        status,
+        window.viewport_size().height.into(),
+    );
+    let has_more = desired > height + 0.01;
+    let view = div()
         .size_full()
         .min_h_0()
         .flex()
@@ -1171,21 +1214,86 @@ fn search_view(
                     .border_1();
                 glass_plate(frame, mode, &palette, Surface::Overlay)
                     .overflow_hidden()
-                    .child(results(app, &scroll, show_input, &query, rows, scale, cx))
+                    .child(results(
+                        app, &scroll, show_input, &query, rows, has_more, scale, cx,
+                    ))
                     .into_any_element()
             }
-            None => results(app, &scroll, show_input, &query, rows, scale, cx).into_any_element(),
-        })
+            None => results(app, &scroll, show_input, &query, rows, has_more, scale, cx)
+                .into_any_element(),
+        });
+    SearchView { view, height }
 }
 
-fn panel_height(query: &LinkQuery, youtube: bool, padding: f32, viewport_h: f32) -> f32 {
-    let actions = match query {
-        LinkQuery::Keywords => return (viewport_h * 0.72).clamp(520., 860.),
-        LinkQuery::Unsupported(_) => return 160.,
-        LinkQuery::Playlist(_) => 1,
-        LinkQuery::Video(video) => video.axes(youtube).len(),
+fn push_result(
+    used: &mut f32,
+    previous: &mut Option<Section>,
+    next: Section,
+    height: f32,
+    room: f32,
+) -> bool {
+    let title = if *previous == Some(next) {
+        0.0
+    } else {
+        SECTION_HEIGHT
     };
-    124. + (26. + padding * 2.) * actions as f32
+    if *used + title + height > room + 0.01 {
+        return false;
+    }
+    *used += title + height;
+    *previous = Some(next);
+    true
+}
+
+fn results_height(rows: &[ResultRow], awaited: bool, status: bool, room: f32) -> f32 {
+    let kept = awaited.then(|| rows_above_top(rows));
+    let mut used = RESULTS_PADDING;
+    let mut section = None;
+    for index in 0..=rows.len() {
+        if kept == Some(index)
+            && !push_result(&mut used, &mut section, Section::Top, result::TOP_ROW, room)
+        {
+            break;
+        }
+        let Some(row) = rows.get(index) else {
+            break;
+        };
+        let height = if row.section == Section::Top {
+            result::TOP_ROW
+        } else {
+            SLIM_ROW
+        };
+        if !push_result(&mut used, &mut section, row.section, height, room) {
+            break;
+        }
+    }
+    if status && used + STATUS_HEIGHT <= room + 0.01 {
+        used += STATUS_HEIGHT;
+    }
+    used
+}
+
+fn panel_height(
+    rows: &[ResultRow],
+    chips: &[filter::Chip],
+    awaited: bool,
+    status: bool,
+    viewport_h: f32,
+) -> f32 {
+    let fixed = SEARCH_HEADER
+        + if chips.is_empty() {
+            0.0
+        } else {
+            filter::FILTER_HEIGHT
+        };
+    let available = (viewport_h - PANEL_TOP - PANEL_BOTTOM).max(fixed + RESULTS_PADDING);
+    let room = available - fixed;
+    fixed + results_height(rows, awaited, status, room)
+}
+
+struct SearchView {
+    view: Div,
+    height: f32,
 }
 
 pub fn render(
@@ -1214,34 +1322,29 @@ pub fn render(
     let border = cx.theme().border;
     let palette = app.active_palette();
     let glass = glass_mode(app);
-    let query = links::classify(&app.store.palette_query);
     let viewport = window.viewport_size();
     let width = if viewport.width >= px(1400.) {
         740.
     } else {
         680.
     };
-    let height = panel_height(
-        &query,
-        app.store.config.youtube_axis_enabled,
-        super::settings::row_padding(app).into(),
-        viewport.height.into(),
-    );
+    let search = search_view(app, &input, false, window, cx);
     div()
         .absolute()
         .inset_0()
         .flex()
         .justify_center()
         .items_start()
-        .pt_12()
-        .px_4()
+        .pt(px(PANEL_TOP))
+        .pb(px(PANEL_BOTTOM))
+        .px(px(space::L))
         .child(super::settings::scrim("command-scrim", cx))
         .child(
             div()
                 .occlude()
                 .w(px(width))
                 .max_w_full()
-                .h(px(height))
+                .h(px(search.height))
                 .max_h_full()
                 .min_h_0()
                 .rounded_xl()
@@ -1261,7 +1364,7 @@ pub fn render(
                     None => panel.border_color(border).bg(surface),
                 })
                 .overflow_hidden()
-                .child(search_view(app, &input, false, window, cx)),
+                .child(search.view),
         )
 }
 
@@ -1279,7 +1382,7 @@ pub fn render_inline_search(
     div()
         .id(ElementId::Name("inline-search".into()))
         .size_full()
-        .child(search_view(app, &input, true, window, cx))
+        .child(search_view(app, &input, true, window, cx).view)
 }
 
 #[cfg(test)]
@@ -1299,19 +1402,49 @@ mod tests {
         status_for_query(store, &links::classify(&store.palette_query), empty)
     }
 
+    fn song_row(index: usize) -> ResultRow {
+        ResultRow {
+            section: Section::Songs,
+            title: format!("Song {index}"),
+            detail: String::new(),
+            icon: IconName::Music,
+            picture: None,
+            duration_ms: 0,
+            song: None,
+            action: Action::Track(index.to_string()),
+        }
+    }
+
     #[test]
-    fn link_panel_fits_only_the_available_actions_and_keeps_keyword_space() {
-        let link = links::classify("https://youtu.be/AbCd0123-_Z?t=23");
-        let playlist = links::classify("https://youtube.com/playlist?list=PL1234567890abcdef");
-        let one = panel_height(&link, false, 8., 820.);
-        let two = panel_height(&link, true, 8., 820.);
-        assert_eq!(one, panel_height(&playlist, true, 8., 820.));
-        assert!(two > one && two < 240.);
-        assert!(two < panel_height(&link, true, 12., 820.));
-        let keywords = |height| panel_height(&LinkQuery::Keywords, true, 8., height);
-        assert_eq!(keywords(500.), 520.);
-        assert!((keywords(820.) - 590.4).abs() < 0.01);
-        assert_eq!(keywords(1382.), 860.);
+    fn the_panel_grows_with_whole_rows_and_stops_inside_the_window() {
+        let chips = [filter::Chip {
+            filter: ResultFilter::All,
+            count: Some(0),
+            active: true,
+        }];
+        assert_eq!(panel_height(&[], &chips, false, true, 820.), 176.);
+        let rows = (0..6).map(song_row).collect::<Vec<_>>();
+        assert_eq!(panel_height(&rows[..2], &[], false, false, 1000.), 208.);
+        assert_eq!(panel_height(&rows, &[], false, false, 1000.), 400.);
+        assert_eq!(panel_height(&rows, &[], false, false, 400.), 304.);
+        let mut top = song_row(0);
+        top.section = Section::Top;
+        assert_eq!(panel_height(&[top], &[], false, false, 1000.), 200.);
+
+        let (_rt, mut store) = test_store();
+        store.config.youtube_axis_enabled = false;
+        store.palette_query = "https://youtu.be/AbCd0123-_Z?t=23".into();
+        let one = Listing::of(&store);
+        assert_eq!(
+            panel_height(&one.rows, &one.chips, false, false, 820.),
+            160.
+        );
+        store.config.youtube_axis_enabled = true;
+        let two = Listing::of(&store);
+        assert_eq!(
+            panel_height(&two.rows, &two.chips, false, false, 820.),
+            208.
+        );
     }
 
     fn link_titles(store: &AppStore) -> Vec<String> {
@@ -2015,7 +2148,11 @@ mod tests {
     #[test]
     fn the_highlight_does_not_stay_on_the_other_side_because_that_answered_first() {
         for (axis, early, late) in [
-            (AppAxis::Music, video_response(), full_response(top_artist())),
+            (
+                AppAxis::Music,
+                video_response(),
+                full_response(top_artist()),
+            ),
             (AppAxis::YouTube, full_response(None), video_response()),
         ] {
             let (_rt, mut store) = test_store();
@@ -2063,7 +2200,11 @@ mod tests {
         draw_highlight(&mut store);
         assert_eq!(submitted_action(&store, "test123"), mine);
 
-        assert!(apply_search_response(&mut store, generation, full_response(top_artist())));
+        assert!(apply_search_response(
+            &mut store,
+            generation,
+            full_response(top_artist())
+        ));
         draw_highlight(&mut store);
         assert_eq!(submitted_action(&store, "test123"), mine);
         use Section::{Albums, Artists, Mine, Playlists, Songs, Top};
