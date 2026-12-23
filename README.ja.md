@@ -11,7 +11,7 @@
 </div>
 
 > [!WARNING]
-> **Early Alpha（`v0.1.0-alpha.4`）** は開発中のプレリリース版です。不具合や互換性を損なう変更が生じることがあります。不具合報告やご意見は [GitHub Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues) へお寄せください。
+> **Early Alpha（`v0.2.0`）** は開発中の版です。不具合や互換性を損なう変更が生じることがあります。不具合報告やご意見は [GitHub Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues) へお寄せください。
 
 ## UltraFastYT とは
 
@@ -189,7 +189,7 @@ Claude Desktop、Cursor、VS Code、Codex CLI から接続できます。UltraFa
 **GitHub から Early Alpha をインストール**
 
 ```powershell
-& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -Version v0.1.0-alpha.4
+& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -Version v0.2.0
 ```
 
 Music 専用版をインストールする場合は `-MusicOnly` を指定します。
@@ -208,7 +208,7 @@ Music 専用版をインストールする場合は `-MusicOnly` を指定しま
 
 ```powershell
 .\install.ps1 -Local
-.\install.ps1 -Archive .\UltraFastYT-v0.1.0-alpha.4-windows-x86_64.zip
+.\install.ps1 -Archive .\UltraFastYT-v0.2.0-windows-x86_64.zip
 .\UltraFastYT.exe install
 ```
 
@@ -231,14 +231,14 @@ Music 専用版をインストールする場合は `-MusicOnly` を指定しま
 **GitHub から Early Alpha をインストール**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.sh | bash -s -- --version v0.1.0-alpha.4
+curl -fsSL https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.sh | bash -s -- --version v0.2.0
 ```
 
 **ローカルビルド・ダウンロード済みアーカイブからインストール**
 
 ```sh
 bash install.sh --local
-bash install.sh --archive ./UltraFastYT-v0.1.0-alpha.4-x86_64-unknown-linux-gnu.tar.gz
+bash install.sh --archive ./UltraFastYT-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 - `--local` はリポジトリの `target/release` を使用。ビルド先や展開済みパッケージは `--local DIR` で指定できます。
@@ -259,7 +259,7 @@ bash "${XDG_DATA_HOME:-$HOME/.local/share}/ultrafastyt/uninstall.sh"
 
 **設定 > アップデート確認**を開くか、タイトルバーの更新バッジをクリックします。アプリは GitHub Releases で更新を確認し、取得したアーカイブの SHA-256 チェックサムを `SHA256SUMS.txt` と照合します。検証に成功すると、実行ファイルを安全に差し替えて自動で再起動します。設定とライブラリは保持されます。
 
-初期アルファ版（`v0.1.0-alpha.1` 以降）では、既定でプレリリースも更新対象に含まれます。設定から変更できます。
+既定では、プレリリースも更新対象に含まれます。設定から変更できます。
 
 ターミナルでは、1 行目で更新の有無を確認し、2 行目で利用可能な更新を適用します。
 
