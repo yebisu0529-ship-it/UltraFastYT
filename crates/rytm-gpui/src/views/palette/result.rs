@@ -18,6 +18,8 @@ use crate::{
     components::{
         cover_flow::missing_cover,
         names,
+        page::space,
+        parts::{LENGTH, SLIM_COVER, SLIM_ROW},
         track_menu::{TrackPlace, queue_track, track_menu_button, with_track_menu},
     },
     http_client::{sized_cover_url, track_cover_url},
@@ -26,7 +28,7 @@ use crate::{
 };
 
 const TOP_COVER: f32 = 64.0;
-const COVER: f32 = 36.0;
+pub(super) const TOP_ROW: f32 = 88.0;
 
 #[derive(Clone, Copy)]
 pub(super) struct Style {
@@ -48,8 +50,13 @@ pub(super) fn row(
         .id(row.action.element_id())
         .flex()
         .items_center()
-        .gap_0p5()
-        .pr_2()
+        .gap(px(space::HAIR))
+        .pr(px(space::S))
+        .h(px(if row.section == Section::Top {
+            TOP_ROW
+        } else {
+            SLIM_ROW
+        }))
         .rounded_md()
         .when(selected, |row| row.bg(hover))
         .hover(move |row| row.bg(hover))
@@ -111,16 +118,14 @@ fn body(
             })
             .into_any_element()
     } else if row.picture.is_some() {
-        body.px_3()
-            .py(super::super::settings::row_padding(app) - px(2.0))
-            .child(picture(app, row, COVER, style, cx))
+        body.px(px(space::M))
+            .child(picture(app, row, SLIM_COVER, style, cx))
             .child(text(app, row, false, cx))
             .children(time(row, cx))
             .into_any_element()
     } else {
         let enter = row.section == Section::Link && selected;
-        body.px_3()
-            .py(super::super::settings::row_padding(app))
+        body.px(px(space::M))
             .child(icon(row.icon).small().when(enter, |icon| {
                 icon.text_color(rgb(app.active_palette().accent))
             }))
@@ -239,7 +244,9 @@ fn text(app: &UltraFastApp, row: &ResultRow, large: bool, cx: &Context<UltraFast
 fn time(row: &ResultRow, cx: &Context<UltraFastApp>) -> Option<Div> {
     (row.duration_ms > 0).then(|| {
         div()
+            .w(px(LENGTH))
             .flex_none()
+            .text_right()
             .text_xs()
             .text_color(cx.theme().muted_foreground)
             .child(format_mmss(row.duration_ms))

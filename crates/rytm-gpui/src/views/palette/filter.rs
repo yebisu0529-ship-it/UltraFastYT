@@ -5,18 +5,23 @@
 //! empty box and a pasted link list all they have.
 
 use gpui::{
-    Context, Div, Focusable as _, ParentElement as _, Styled as _, div, prelude::FluentBuilder as _,
+    Context, Focusable as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, div, prelude::FluentBuilder as _, px, rgb,
 };
-use gpui_component::{
-    Sizable as _,
-    button::{Button, ButtonVariants as _},
-};
+use gpui_component::{scroll::ScrollableElement as _, tooltip::Tooltip};
 
 use super::{
     choose_filter,
     rows::{ResultRow, Section, albums, artists},
 };
-use crate::{app::UltraFastApp, i18n::Locale, state::AppStore};
+use crate::{
+    app::UltraFastApp,
+    components::{page::space, parts::chip},
+    i18n::Locale,
+    state::AppStore,
+};
+
+pub(super) const FILTER_HEIGHT: f32 = 48.0;
 
 /// Which results of a keyword search are listed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -165,45 +170,62 @@ pub(super) fn neighbor(chips: &[Chip], forward: bool) -> Option<ResultFilter> {
 }
 
 /// The chip row. A click narrows the list and hands the keyboard back to the search box.
-pub(super) fn bar(app: &UltraFastApp, chips: &[Chip], cx: &Context<UltraFastApp>) -> Div {
+pub(super) fn bar(
+    app: &UltraFastApp,
+    chips: &[Chip],
+    cx: &Context<UltraFastApp>,
+) -> impl IntoElement {
     let store = &app.store;
+    let palette = app.active_palette();
     let hint = store.t(
         "Ctrl+Tab switches filters",
         "Ctrl+Tab でフィルターを切り替え",
     );
     div()
-        .flex()
+        .w_full()
+        .h(px(FILTER_HEIGHT))
         .flex_none()
-        .flex_wrap()
-        .items_center()
-        .gap_1()
-        .px_3()
-        .pt_2()
-        .children(chips.iter().map(|chip| {
-            let Chip {
-                filter,
-                count,
-                active,
-            } = *chip;
-            Button::new(filter.id())
-                .small()
-                .ghost()
-                .when(active, |button| button.primary())
-                .when(count == Some(0) && !active, |button| button.opacity(0.6))
-                .toggled(active)
-                .label(filter.label(store))
-                .when_some(count, |button, count| {
-                    button.child(div().text_xs().opacity(0.7).child(count.to_string()))
-                })
-                .accessibility_label(chip.name(store))
-                .tooltip(hint)
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    choose_filter(app, filter, cx);
-                    if let Some(input) = &app.store.palette_input {
-                        input.read(cx).focus_handle(cx).focus(window, cx);
-                    }
-                }))
-        }))
+        .overflow_x_scrollbar()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(space::S))
+                .px(px(space::M))
+                .py(px(space::S))
+                .children(chips.iter().map(|entry| {
+                    let Chip {
+                        filter,
+                        count,
+                        active,
+                    } = *entry;
+                    chip(
+                        filter.id(),
+                        filter.label(store),
+                        active,
+                        rgb(palette.accent),
+                        &palette,
+                    )
+                    .when(count == Some(0) && !active, |chip| chip.opacity(0.6))
+                    .aria_toggled(if active {
+                        gpui::accesskit::Toggled::True
+                    } else {
+                        gpui::accesskit::Toggled::False
+                    })
+                    .children(
+                        count.map(|count| div().text_xs().opacity(0.7).child(count.to_string())),
+                    )
+                    .aria_label(entry.name(store))
+                    .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        choose_filter(app, filter, cx);
+                        if let Some(input) = &app.store.palette_input {
+                            input.read(cx).focus_handle(cx).focus(window, cx);
+                        }
+                    }))
+                })),
+        )
 }
 
 #[cfg(test)]
