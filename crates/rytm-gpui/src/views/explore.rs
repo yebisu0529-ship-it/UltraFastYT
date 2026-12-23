@@ -435,7 +435,6 @@ pub fn render(
         let queue_all_tracks = data.top_tracks.clone();
         let columns = chart_columns(&frame);
         let tracks = &data.top_tracks[..data.top_tracks.len().min(25)];
-        let per_column = tracks.len().div_ceil(columns);
         let heading_row = div()
             .flex()
             .items_center()
@@ -607,18 +606,23 @@ pub fn render(
                 .gap(px(space::M))
                 .child(heading_row)
                 .child(
-                    div().flex().items_start().gap(px(space::XXXL)).children(
-                        tracks
-                            .chunks(per_column)
-                            .enumerate()
-                            .map(|(column, songs)| {
-                                div().flex_1().min_w_0().child(rows().children(
-                                    songs.iter().enumerate().map(|(line, track)| {
-                                        place(column * per_column + line, track)
-                                    }),
-                                ))
-                            }),
-                    ),
+                    // Line by line, so that the first places are the ones on screen.
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(space::XXXL))
+                        .children((0..columns).map(|column| {
+                            div().flex_1().min_w_0().child(
+                                rows().children(
+                                    tracks
+                                        .iter()
+                                        .enumerate()
+                                        .skip(column)
+                                        .step_by(columns)
+                                        .map(|(i, track)| place(i, track)),
+                                ),
+                            )
+                        })),
                 ),
         );
     }

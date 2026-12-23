@@ -14,8 +14,9 @@ pub(super) const COVER_GAP: f32 = space::M;
 /// From the title to its buttons.
 pub(super) const TRACK_GAP: f32 = space::S;
 pub(super) const TOOL_GAP: f32 = space::XS;
-/// What the volume stands apart from the buttons before it, on top of [`TOOL_GAP`].
-pub(super) const VOLUME_GAP: f32 = space::S;
+/// What the buttons for pages and the volume stand apart from what comes before them, on top of
+/// [`TOOL_GAP`].
+pub(super) const GROUP_GAP: f32 = space::S;
 pub(super) const ICON_BUTTON: f32 = 28.0;
 pub(super) const STEP_BUTTON: f32 = 32.0;
 pub(super) const PLAY_BUTTON: f32 = 36.0;
@@ -74,6 +75,11 @@ impl DockLayout {
         self >= Self::Navigation
     }
 
+    /// What the buttons for pages stand apart from speed and sleep.
+    pub(super) fn page_gap(self) -> f32 {
+        if self >= Self::Wide { GROUP_GAP } else { 0.0 }
+    }
+
     pub(super) fn volume_rail(self) -> Option<RailSize> {
         if self >= Self::Full {
             Some(RailSize::Dock)
@@ -114,11 +120,11 @@ fn tools_width(layout: DockLayout) -> f32 {
     let (mut items, mut width) = (4.0, SPEED + 3.0 * ICON_BUTTON);
     if layout.navigation() {
         items += 2.0;
-        width += 2.0 * ICON_BUTTON;
+        width += layout.page_gap() + 2.0 * ICON_BUTTON;
     }
     if let Some(rail) = layout.volume_rail() {
         items += 1.0;
-        width += VOLUME_GAP + rail.width();
+        width += GROUP_GAP + rail.width();
     }
     width + (items - 1.0) * TOOL_GAP
 }
@@ -139,8 +145,8 @@ impl DockRow {
         let avail = viewport_w - 2.0 * (EDGE + ZONE_GAP);
         let tools = tools_width(layout);
         let least = track_chrome(video) + TITLE_MIN;
-        // A bit less than half of the row up to 608, two fifths of it in a wide window.
-        let wish = (avail * 0.46).min(608.0).max(avail * 0.4).min(720.0);
+        // A bit less than half of the row up to 592, two fifths of it in a wide window.
+        let wish = (avail * 0.46).min(592.0).max(avail * 0.4).min(720.0);
         let even = ((avail - wish) / 2.0).max(tools);
         let left = even.min(avail - tools - CENTER_COMFORT).max(least);
         let right = left.min(avail - left - CENTER_COMFORT).max(tools);

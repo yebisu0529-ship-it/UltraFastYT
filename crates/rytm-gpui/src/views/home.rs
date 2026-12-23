@@ -1939,13 +1939,10 @@ pub fn render(
                         Some(IconName::Zap),
                         &palette,
                     ))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(fg_muted)
-                            .child(super::facts::song_count(pick_count, app.store.locale)),
-                    ),
+                    // The rest follows in a shelf of its own.
+                    .child(div().flex_none().text_xs().text_color(fg_muted).child(
+                        super::facts::song_count(pick_count.min(in_panel), app.store.locale),
+                    )),
             )
             .child(
                 div()

@@ -20,8 +20,8 @@ use rytm_server::EnqueueRequest;
 use self::{
     hints::Hinted as _,
     layout::{
-        COVER, COVER_GAP, DockLayout, DockRow, EDGE, ICON_BUTTON, PLAY_BUTTON, STACKED_EDGE,
-        STEP_BUTTON, TOOL_GAP, TRACK_GAP, Transport, VOLUME_GAP, VideoButton, ZONE_GAP,
+        COVER, COVER_GAP, DockLayout, DockRow, EDGE, GROUP_GAP, ICON_BUTTON, PLAY_BUTTON,
+        STACKED_EDGE, STEP_BUTTON, TOOL_GAP, TRACK_GAP, Transport, VideoButton, ZONE_GAP,
     },
     output::OutputBadge,
 };
@@ -2084,6 +2084,7 @@ pub fn render(
                 div()
                     .id("dock-stage-btn")
                     .key_context(SHORTCUT_CONTEXT)
+                    .ml(px(layout.page_gap()))
                     .w(px(ICON_BUTTON))
                     .h(px(ICON_BUTTON))
                     .rounded(radius_sm)
@@ -2158,7 +2159,7 @@ pub fn render(
             div()
                 .id("dock-mute-btn")
                 .key_context(SHORTCUT_CONTEXT)
-                .when(volume_rail.is_some(), |button| button.ml(px(VOLUME_GAP)))
+                .when(volume_rail.is_some(), |button| button.ml(px(GROUP_GAP)))
                 .w(px(ICON_BUTTON))
                 .h(px(ICON_BUTTON))
                 .rounded(radius_sm)

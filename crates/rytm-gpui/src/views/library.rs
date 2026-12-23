@@ -848,7 +848,7 @@ pub fn render(
                 .when(!is_virtualized, |view| view.overflow_y_scroll())
                 .when(is_virtualized, |view| view.flex().flex_col())
                 .px(px(frame.margin))
-                .pb(px(space::L))
+                .when(!is_virtualized, |view| view.pb(px(space::L)))
                 .child(body),
         )
         .when_some(

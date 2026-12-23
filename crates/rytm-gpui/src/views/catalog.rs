@@ -90,23 +90,28 @@ impl Look {
     /// How many lists of songs stand next to each other. In one across a wide page the name of a
     /// song would lose sight of its length.
     fn song_columns(&self) -> usize {
-        if self.width >= 1200.0 { 2 } else { 1 }
+        if self.width >= 1000.0 { 2 } else { 1 }
     }
 
+    /// Width of one of these lists.
+    fn song_list(&self) -> f32 {
+        let gaps = (self.song_columns() - 1) as f32 * self.frame.section;
+        (self.frame.column - gaps) / self.song_columns() as f32
+    }
+
+    /// Whether the album has a column of its own. Otherwise it stands under the title.
     pub(super) fn album_column(&self) -> bool {
-        self.width >= 1000.0
+        self.song_list() >= 680.0 && self.song_columns() > 1
     }
 
     fn album_width(&self) -> f32 {
-        let gaps = (self.song_columns() - 1) as f32 * self.frame.section;
-        let list = (self.frame.column - gaps) / self.song_columns() as f32;
-        (list * 0.28).clamp(144.0, 224.0).round()
+        (self.song_list() * 0.28).clamp(144.0, 224.0).round()
     }
 
     fn title_size(&self) -> f32 {
-        if self.width >= 1500.0 {
+        if self.width >= 900.0 {
             40.0
-        } else if self.width >= 900.0 {
+        } else if self.width >= 640.0 {
             32.0
         } else {
             24.0
@@ -1025,8 +1030,7 @@ mod tests {
     fn the_name_of_a_song_never_loses_sight_of_its_length() {
         for width in 280..=3_000 {
             let look = page_of(width as f32);
-            let columns = look.song_columns() as f32;
-            let list = (look.frame.column - (columns - 1.0) * look.frame.section) / columns;
+            let list = look.song_list();
             let album = if look.album_column() {
                 look.album_width() + space::M
             } else {
@@ -1034,8 +1038,8 @@ mod tests {
             };
             let picture = ROW_COVER + space::M;
             let names = list - picture - album - LENGTH - space::M;
-            assert!(names <= 1_000.0, "{width}px: {names}");
-            assert!(width < 1200 || names <= 660.0, "{width}px: {names}");
+            assert!(names <= 850.0, "{width}px: {names}");
+            assert!(width < 1000 || names <= 600.0, "{width}px: {names}");
         }
     }
 

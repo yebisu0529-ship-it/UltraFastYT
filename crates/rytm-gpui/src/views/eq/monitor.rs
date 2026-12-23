@@ -510,7 +510,7 @@ impl Layout {
             curve,
             side,
             inner,
-            graph_height: (height - if single_row { 610.0 } else { 660.0 }).clamp(164.0, 320.0),
+            graph_height: (height - if single_row { 590.0 } else { 660.0 }).clamp(164.0, 320.0),
             bands_per_row: if single_row { 10 } else { 5 },
         }
     }

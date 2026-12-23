@@ -180,6 +180,13 @@ pub fn render(
         &store.eq_preset_name
     };
     let caption = hearing.curve_caption();
+    let note = || {
+        div()
+            .min_w_0()
+            .text_xs()
+            .text_color(rgb(p.muted_text))
+            .child(store.t(caption.0, caption.1))
+    };
 
     let frame = layout.frame;
     let header = PageHeader::new(store.tr(Text::Eq), &p)
@@ -208,11 +215,21 @@ pub fn render(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(div().font_semibold().child(if layout.compact() {
-                            store.t("Gain (dB)", "ゲイン (dB)")
-                        } else {
-                            store.t("Gain curve", "ゲインカーブ")
-                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .items_baseline()
+                                .gap(px(space::M))
+                                .child(div().flex_none().font_semibold().child(
+                                    if layout.compact() {
+                                        store.t("Gain (dB)", "ゲイン (dB)")
+                                    } else {
+                                        store.t("Gain curve", "ゲインカーブ")
+                                    },
+                                ))
+                                .when(!layout.compact(), |line| line.child(note().truncate())),
+                        )
                         .when_some(curve.selected, |view, band| {
                             view.child(
                                 badge(
@@ -229,12 +246,7 @@ pub fn render(
                             )
                         }),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(p.muted_text))
-                        .child(store.t(caption.0, caption.1)),
-                ),
+                .when(layout.compact(), |view| view.child(note())),
         )
         .child(graph(curve, layout, skin, store.locale, &editor, cx))
         .child(band_controls(gains, layout, app, &editor, cx).mt(px(-space::S)));
@@ -329,10 +341,18 @@ pub fn render(
                 .flex()
                 .items_start()
                 .gap(px(frame.gutter))
-                .child(controls)
-                .child(extras.child(protection)),
+                .child(
+                    div()
+                        .w(px(layout.curve))
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap(px(frame.section))
+                        .child(controls)
+                        .child(panel_row(layout, [loudness, signal])),
+                )
+                .child(extras.child(protection).child(more)),
         )
-        .child(panel_row(layout, [loudness, signal, more]))
     } else {
         page.child(controls)
             .child(extras)
@@ -1356,7 +1376,15 @@ fn band_controls(
                             .size(px(28.0))
                             .compact()
                             .ghost()
-                            .label(if index == 0 { "−" } else { "+" })
+                            .icon(
+                                icon(if index == 0 {
+                                    IconName::Minus
+                                } else {
+                                    IconName::Plus
+                                })
+                                .size(px(14.0))
+                                .text_color(rgb(p.secondary_text)),
+                            )
                             .accessibility_label(format!("{frequency} · {label}"))
                             .disabled(if index == 0 {
                                 gain <= -LIMIT
@@ -1395,7 +1423,13 @@ fn band_controls(
                                     .font_semibold()
                                     .child(format!("{gain:+.1} dB")),
                             )
-                            .child(div().flex().children(buttons))
+                            .child(
+                                div()
+                                    .flex()
+                                    .rounded(px(corners(&p).control))
+                                    .bg(skin.well())
+                                    .children(buttons),
+                            )
                     }))
             }),
     )

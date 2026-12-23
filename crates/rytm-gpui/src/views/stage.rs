@@ -3671,6 +3671,7 @@ fn render_lyrics(
         return lyrics_panel(&p, layout, true, None, toolbar, body, None);
     }
 
+    let scale = scale * words_scale(lyrics_col_w, lyrics_col_h);
     let metrics = LyricRowMetrics::new(scale, lyrics_col_w < LYRICS_TOOLBAR_ROOMY_W);
     let painted_list_h = f32::from(scroll_handle.bounds().size.height);
     let list_h = if painted_list_h > 0.0 {
@@ -4066,6 +4067,12 @@ fn render_lyrics(
     )
 }
 
+/// Words in a large panel grow with it, by a third at most. The size the listener chose comes on
+/// top.
+fn words_scale(width: f32, height: f32) -> f32 {
+    (width / 480.0).min(height / 560.0).clamp(1.0, 4.0 / 3.0)
+}
+
 fn faded_lines(list: Stateful<Div>, p: &RytmThemePalette) -> AnyElement {
     let panel = Hsla::from(rgb(p.panel));
     let clear = panel.opacity(0.0);
@@ -4091,7 +4098,7 @@ fn faded_lines(list: Stateful<Div>, p: &RytmThemePalette) -> AnyElement {
                 .absolute()
                 .bottom_0()
                 .w_full()
-                .h(px(space::XXXL))
+                .h(px(space::XL))
                 .rounded_b(corner)
                 .bg(gradient(180.0, clear, panel)),
         )

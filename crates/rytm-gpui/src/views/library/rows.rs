@@ -481,7 +481,13 @@ fn headings(orders: Orders, layout: RowLayout, app: &UltraFastApp, cx: &AppCx<'_
                 .px(px(space::S))
                 .flex()
                 .child(words_on_the_line(orders.title))
-                .children(beside_title),
+                .when_some(beside_title, |line, artist| {
+                    line.items_center()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("·")
+                        .child(artist)
+                }),
         )
         .children(own_column.map(|artist| column(ARTIST_SHARE).child(words_on_the_line(artist))))
         .child(
@@ -607,8 +613,30 @@ pub(super) fn track_list(
                     .size_full()
                     .track_scroll(&scroll),
                 )
+                .when(scroll.is_scrolled_to_end() == Some(false), |list| {
+                    list.children(fade_to_page(app))
+                })
                 .child(Scrollbar::vertical(&scroll).viewport_from_layout()),
         )
+}
+
+/// The row at the foot of a list fades where the list goes on. Glass and pictures behind the page
+/// have no single colour to fade to.
+fn fade_to_page(app: &UltraFastApp) -> Option<Div> {
+    let plain = crate::glass::glass_mode(app).is_none() && !app.store.config.custom_theme.enabled;
+    plain.then(|| {
+        let page = gpui::Hsla::from(rgb(app.active_palette().canvas));
+        div()
+            .absolute()
+            .bottom_0()
+            .w_full()
+            .h(px(space::XXL))
+            .bg(gpui::linear_gradient(
+                180.0,
+                gpui::linear_color_stop(page.opacity(0.0), 0.0),
+                gpui::linear_color_stop(page, 1.0),
+            ))
+    })
 }
 
 pub(super) fn empty(label: &'static str, cx: &AppCx<'_>) -> Div {

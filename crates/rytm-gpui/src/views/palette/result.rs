@@ -58,18 +58,11 @@ pub(super) fn row(
             SLIM_ROW
         }))
         .rounded_md()
-        .when(selected, |row| row.bg(hover))
-        .hover(move |row| row.bg(hover))
         .map(|frame| {
-            if row.section == Section::Top {
-                let palette = app.active_palette();
-                frame.rounded_lg().border_1().border_color(rgb(if selected {
-                    palette.accent
-                } else {
-                    palette.border
-                }))
+            if selected {
+                frame.bg(rgb(app.active_palette().accent).alpha(0.14))
             } else {
-                frame
+                frame.hover(move |row| row.bg(hover))
             }
         })
         .child(body(app, &row, selected, style, cx));

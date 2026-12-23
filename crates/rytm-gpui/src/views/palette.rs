@@ -1178,7 +1178,11 @@ fn search_view(
                             .rounded_xl()
                             .border_1()
                             .shadow(glass_bevel(mode).to_vec()),
-                        None => header.border_b_1().border_color(border),
+                        None => header.border_b_1().border_color(if inline {
+                            border
+                        } else {
+                            cx.theme().primary.opacity(0.55)
+                        }),
                     })
                     .child(
                         div().flex_1().child(

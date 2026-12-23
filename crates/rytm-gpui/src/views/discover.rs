@@ -299,16 +299,18 @@ fn mix_card(
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
     let palette = style.palette;
-    let accent = rgb(palette.accent);
     let accent2 = rgb(palette.secondary_accent);
     let art = sized_cover_url(&mix.thumbnail_url, width, style.scale);
-    let unheard = mix.unheard_ratio.map(|ratio| {
-        let percent = (ratio * 100.0).clamp(0.0, 100.0);
-        match style.locale {
-            Locale::En => format!("{percent:.0}% new to you"),
-            Locale::Ja => format!("初めての曲 {percent:.0}%"),
-        }
-    });
+    let unheard = mix
+        .unheard_ratio
+        .filter(|ratio| *ratio >= 0.005)
+        .map(|ratio| {
+            let percent = (ratio * 100.0).clamp(0.0, 100.0);
+            match style.locale {
+                Locale::En => format!("{percent:.0}% new to you"),
+                Locale::Ja => format!("初めての曲 {percent:.0}%"),
+            }
+        });
     let mood = mood_name(&mix.mood, style.locale);
     let line = catalog::subtitle(&mix.subtitle);
     let words = caption(
@@ -335,7 +337,11 @@ fn mix_card(
                 .gap(px(space::S))
                 .text_xs()
                 .children(mood.map(|mood| div().text_color(accent2).child(mood)))
-                .children(unheard.map(|unheard| div().text_color(accent).child(unheard))),
+                .children(
+                    unheard.map(|unheard| {
+                        div().text_color(rgb(palette.secondary_text)).child(unheard)
+                    }),
+                ),
         )
     })
 }
