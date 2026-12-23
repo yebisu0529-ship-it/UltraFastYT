@@ -31,7 +31,7 @@ impl Cards {
     /// Between two rows. It is wider than anything inside a card, so the words under a picture do
     /// not seem to belong to the picture that follows.
     pub(super) fn row_gap(&self) -> f32 {
-        self.gutter + space::S
+        self.gutter + space::XS
     }
 
     fn of(frame: &PageFrame) -> Self {
