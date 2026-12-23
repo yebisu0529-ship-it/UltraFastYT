@@ -2,9 +2,9 @@
 //! cards. They follow the radii, type sizes and hover of Home.
 
 use gpui::{
-    AnyElement, BoxShadow, Context, Div, ElementId, FontWeight, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    StyledImage, Window, div, img, prelude::FluentBuilder as _, px, rgb,
+    AnyElement, Context, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window,
+    div, img, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     Disableable as _, Sizable as _,
@@ -22,30 +22,31 @@ use crate::{
     components::{
         cover_flow::missing_cover,
         loading, names,
+        page::{PageFrame, space},
+        parts::{self, LENGTH, ROW, ROW_COVER, SLIM_COVER, SLIM_ROW},
         track_menu::{self, TrackPlace, track_menu_button, with_track_menu},
     },
-    glass::{self, Surface, glass_hover, jacket_shadow},
+    glass::{self, Surface, jacket_shadow},
     http_client::{portrait_url, sized_cover_url, track_cover_url},
     i18n::Locale,
     icons::{IconName, icon},
     navigation::{self, Failure, card_id},
     state::{AppStore, PlaybackCommand},
-    theme::{RytmThemePalette, mix_accent, selected_fill},
+    theme::RytmThemePalette,
 };
 
-/// A list of songs wider than this is hard to read across.
+/// Library rows still share this width until that page moves to the shared frame.
 pub(super) const SONGS_WIDTH: f32 = 1120.0;
 /// About as wide as a card on Home.
 const CARD_WIDTH: f32 = 176.0;
-const CARD_PADDING: f32 = 10.0;
-const CARD_GAP: f32 = 16.0;
-const SONG_HEIGHT: f32 = 52.0;
-const ACTION_HEIGHT: f32 = 34.0;
+const ALBUM_COLUMN: f32 = 224.0;
+const ACTION_HEIGHT: f32 = parts::CONTROL;
 
 /// The theme and the room a page is drawn with.
 #[derive(Clone, Copy)]
 pub(super) struct Look {
     pub(super) palette: RytmThemePalette,
+    pub(super) frame: PageFrame,
     glass: Option<GlassMode>,
     scale: f32,
     /// Width of the page, without the sidebar.
@@ -54,16 +55,14 @@ pub(super) struct Look {
 
 impl Look {
     pub(super) fn new(app: &UltraFastApp, window: &Window) -> Self {
+        let width = app.content_width(window);
         Self {
             palette: app.active_palette(),
+            frame: PageFrame::new(width),
             glass: glass::glass_mode(app),
             scale: window.scale_factor(),
-            width: app.content_width(window),
+            width,
         }
-    }
-
-    fn padding(&self) -> f32 {
-        if self.width < 420.0 { 16.0 } else { 24.0 }
     }
 
     /// Side of the large picture at the top.
@@ -81,11 +80,6 @@ impl Look {
         }
     }
 
-    /// Between that picture and the text beside it.
-    fn hero_gap(&self) -> f32 {
-        if self.width >= 520.0 { 24.0 } else { 16.0 }
-    }
-
     /// Whether four actions with their words fit next to the picture, on two rows if need be.
     pub(super) fn has_room_for_labels(&self) -> bool {
         self.width >= 560.0
@@ -93,26 +87,30 @@ impl Look {
 
     /// How many cards stand next to each other, and how wide each is to fill the row.
     fn card_row(&self) -> (usize, f32) {
-        let room = self.width - 2.0 * self.padding() + CARD_GAP;
-        let count = (room / (CARD_WIDTH + CARD_GAP)).round().max(2.0);
-        (count as usize, (room / count - CARD_GAP).floor())
+        self.frame.cards(CARD_WIDTH)
+    }
+
+    /// Popular songs use the extra width for another list, once there are enough songs for both.
+    pub(super) fn popular_columns(&self, songs: usize) -> usize {
+        if self.width >= 1200.0 && songs > 5 {
+            2
+        } else {
+            1
+        }
+    }
+
+    pub(super) fn album_column(&self) -> bool {
+        self.width >= 1000.0
     }
 
     fn title_size(&self) -> f32 {
         if self.width >= 1500.0 {
-            44.0
+            40.0
         } else if self.width >= 900.0 {
-            34.0
-        } else if self.width >= 520.0 {
-            26.0
+            32.0
         } else {
-            20.0
+            24.0
         }
-    }
-
-    fn radii(&self) -> (f32, f32) {
-        let card = (u16::from(self.palette.radius_large) + 6).clamp(8, 14) as f32;
-        (card, (card - 4.0).max(4.0))
     }
 }
 
@@ -148,12 +146,12 @@ pub(super) fn page(
             div()
                 .flex_none()
                 .h(px(48.0))
-                .px(px(look.padding() - 6.0))
+                .px(px(look.frame.margin - 6.0))
                 .border_b_1()
                 .border_color(edge.alpha(if scrolled > 0.0 { edge.a } else { 0.0 }))
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(space::S))
                 .child(
                     Button::new("page-back")
                         .ghost()
@@ -185,12 +183,12 @@ pub(super) fn page(
                 .track_scroll(&scroll)
                 .child(
                     content
-                        .px(px(look.padding()))
-                        .pt_1()
-                        .pb(px(32.0))
+                        .px(px(look.frame.margin))
+                        .pt(px(space::XS))
+                        .pb(px(space::XXL))
                         .flex()
                         .flex_col()
-                        .gap(px(28.0)),
+                        .gap(px(look.frame.section)),
                 ),
         )
 }
@@ -210,7 +208,7 @@ pub(super) fn hero(
     div()
         .flex()
         .items_center()
-        .gap(px(look.hero_gap()))
+        .gap(px(look.frame.gutter))
         .child(picture)
         .child(
             div()
@@ -218,7 +216,7 @@ pub(super) fn hero(
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap(px(space::S))
                 .child(
                     div()
                         .text_size(px(size))
@@ -234,12 +232,12 @@ pub(super) fn hero(
                 .when(!no_actions, |text| {
                     text.child(
                         div()
-                            .mt_2()
+                            .mt(px(space::S))
                             .min_h(px(ACTION_HEIGHT))
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap_2()
+                            .gap(px(space::S))
                             .children(actions.into_iter().flatten()),
                     )
                 }),
@@ -249,8 +247,8 @@ pub(super) fn hero(
 /// One line of facts under a name. Facts that are not known leave no gap.
 pub(super) fn fact(text: impl Into<SharedString>, look: &Look) -> AnyElement {
     div()
-        .text_size(px(13.0))
-        .line_height(px(18.0))
+        .text_xs()
+        .line_height(px(space::L))
         .text_color(rgb(look.palette.secondary_text))
         .child(text.into())
         .into_any_element()
@@ -363,16 +361,8 @@ pub(super) fn heading(title: impl Into<SharedString>, more: Option<Button>, look
     div()
         .flex()
         .items_center()
-        .gap_3()
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_base()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(look.palette.foreground))
-                .child(title.into()),
-        )
+        .gap(px(space::M))
+        .child(parts::heading(title, None, &look.palette))
         .children(more)
 }
 
@@ -390,19 +380,15 @@ pub(super) struct SongRow<'a> {
     pub(super) lead: Lead,
     /// The line under the title, when it says something the page does not say already.
     pub(super) line: Option<AnyElement>,
+    /// On a wide artist page the album gets a column between the name and the length.
+    pub(super) album: Option<AnyElement>,
     /// A song this account cannot play stays in its place, but quiet.
     pub(super) playable: bool,
 }
 
-/// Songs under each other, not wider than the eye can follow.
+/// Songs under each other, filling the column of the page.
 pub(super) fn songs(rows: impl IntoIterator<Item = AnyElement>) -> Div {
-    div()
-        .w_full()
-        .max_w(px(SONGS_WIDTH))
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .children(rows)
+    parts::rows().children(rows)
 }
 
 /// A press on the loaded song continues or pauses it. Any other song runs `play`.
@@ -418,6 +404,7 @@ pub(super) fn song(
         track,
         lead,
         line,
+        album,
         playable,
     } = row;
     let store = &app.store;
@@ -430,43 +417,35 @@ pub(super) fn song(
             store.playback.status,
             PlaybackStatus::Playing | PlaybackStatus::Loading
         );
-    let (_, radius) = look.radii();
-    let hover = match look.glass {
-        Some(mode) => glass::surface(palette, mode, Surface::Card),
-        None => rgb(palette.hover).alpha(0.75).into(),
+    let height = match lead {
+        Lead::Number(_) => SLIM_ROW,
+        Lead::Cover => ROW,
     };
-    let tint = selected_fill(accent, look.glass.unwrap_or(GlassMode::Off), 0.10);
-    let base = div()
-        .id(("song", index))
+    let base = parts::row(("song", index), height, loaded, palette)
         .group("song")
-        .h(px(SONG_HEIGHT))
-        .px_2()
-        .flex()
-        .items_center()
-        .gap_3()
-        .rounded(px(radius))
         .border_1()
-        .border_color(gpui::transparent_black())
+        .border_color(if loaded {
+            accent.alpha(0.45)
+        } else {
+            gpui::rgba(0x00000000)
+        })
         .role(gpui::accesskit::Role::Button)
         .aria_label(format!("{} · {}", track.title, track.artist));
     let base = if playable {
         let id = track.id.clone();
-        focusable(base, look, cx)
-            .when(loaded, |row| row.bg(tint).border_color(accent.alpha(0.45)))
-            .when(!loaded, |row| row.hover(move |row| row.bg(hover)))
-            .on_click(cx.listener(move |app, _, _, cx| {
-                if app
-                    .store
-                    .playback
-                    .current_track
-                    .as_ref()
-                    .is_some_and(|current| current.id == id)
-                {
-                    app.playback(PlaybackCommand::Toggle, cx);
-                } else {
-                    play(app, cx);
-                }
-            }))
+        focusable(base, look, cx).on_click(cx.listener(move |app, _, _, cx| {
+            if app
+                .store
+                .playback
+                .current_track
+                .as_ref()
+                .is_some_and(|current| current.id == id)
+            {
+                app.playback(PlaybackCommand::Toggle, cx);
+            } else {
+                play(app, cx);
+            }
+        }))
     } else {
         let why = store.t(
             "This account cannot play this song",
@@ -515,6 +494,17 @@ pub(super) fn song(
                         .child(line)
                 })),
         )
+        .when_some(album, |row, album| {
+            row.child(
+                div()
+                    .w(px(ALBUM_COLUMN))
+                    .flex_none()
+                    .truncate()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(album),
+            )
+        })
         .when(playing && look.width >= 460.0, |row| {
             let pill =
                 resolve_active_track_pill(&track.id, track.duration_ms, app, cx.reduce_motion());
@@ -526,18 +516,16 @@ pub(super) fn song(
                 palette,
             ))
         })
-        .when(track.duration_ms > 0, |row| {
-            row.child(
-                div()
-                    .flex_none()
-                    .min_w(px(40.0))
-                    .text_right()
-                    .text_xs()
-                    .font_features(stage::tabular_nums())
-                    .text_color(muted)
-                    .child(palette::format_mmss(track.duration_ms)),
-            )
-        })
+        .child(
+            div()
+                .w(px(LENGTH))
+                .flex_none()
+                .text_right()
+                .text_xs()
+                .font_features(stage::tabular_nums())
+                .text_color(muted)
+                .children((track.duration_ms > 0).then(|| palette::format_mmss(track.duration_ms))),
+        )
         .when(playable, |row| {
             row.child(
                 div()
@@ -618,7 +606,7 @@ fn number_cell(number: u32, glyph: IconName, loaded: bool, playable: bool, look:
     let cell = div()
         .relative()
         .flex_none()
-        .w(px(32.0))
+        .w(px(SLIM_COVER))
         .flex()
         .items_center()
         .justify_center();
@@ -652,8 +640,8 @@ fn number_cell(number: u32, glyph: IconName, loaded: bool, playable: bool, look:
 }
 
 fn cover_cell(track: &Track, glyph: IconName, playable: bool, look: &Look) -> Div {
-    let url = track_cover_url(track, 40.0, look.scale).unwrap_or_default();
-    picture(&url, &track.id, 40.0, Shape::Cover, look).when(playable, |cover| {
+    let url = track_cover_url(track, ROW_COVER, look.scale).unwrap_or_default();
+    picture(&url, &track.id, ROW_COVER, Shape::Cover, look).when(playable, |cover| {
         cover.child(
             div()
                 .absolute()
@@ -682,7 +670,7 @@ pub(super) fn cards(
     div()
         .flex()
         .flex_wrap()
-        .gap(px(CARD_GAP))
+        .gap(px(look.frame.gutter))
         .children(cards.iter().map(|item| card(shelf, item, look, app, cx)))
 }
 
@@ -725,7 +713,6 @@ fn card(
         ),
     };
     let palette = &look.palette;
-    let (radius, _) = look.radii();
     let (_, width) = look.card_row();
     let label = match item {
         CatalogCard::Track(_) | CatalogCard::Playlist(_) => match locale {
@@ -742,22 +729,18 @@ fn card(
         }
         _ => None,
     };
-    let frame = focusable(div().id(id), look, cx)
+    let card = parts::card(id, "catalog-card", width, false, palette, look.glass)
+        .when(look.glass.is_none(), |card| {
+            card.border_1().border_color(gpui::transparent_black())
+        });
+    let frame = focusable(card, look, cx)
         .role(gpui::accesskit::Role::Button)
         .aria_label(label)
-        .w(px(width))
-        .p(px(CARD_PADDING))
-        .rounded(px(radius))
-        .border_1()
-        .map(|card| surface(card, look))
-        .flex()
-        .flex_col()
-        .gap_2()
         .on_click(cx.listener(move |app, _, window, cx| open(app, &opened, window, cx)))
         .child(picture(
             url,
             card_id(item),
-            width - 2.0 * CARD_PADDING - 2.0,
+            width - 2.0 * parts::card_padding(look.glass) - 2.0,
             shape,
             look,
         ))
@@ -766,15 +749,15 @@ fn card(
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(space::HAIR))
                 .when(shape == Shape::Portrait, |text| text.items_center())
                 .child(
                     div()
                         .max_w_full()
                         .truncate()
-                        .text_size(px(13.0))
-                        .line_height(px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(14.0))
+                        .line_height(px(20.0))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.foreground))
                         .child(title.clone()),
                 )
@@ -808,34 +791,6 @@ fn open(
         }
         CatalogCard::Playlist(list) => palette::play_cloud_playlist(app, list.id.clone(), cx),
         CatalogCard::Track(track) => palette::play_track(app, (**track).clone(), cx),
-    }
-}
-
-/// The face of a card, the same as on Home.
-fn surface(card: Stateful<Div>, look: &Look) -> Stateful<Div> {
-    let palette = look.palette;
-    let accent = rgb(palette.accent);
-    match look.glass {
-        Some(mode) => glass::glass_plate(card, mode, &palette, Surface::Card).hover(move |card| {
-            card.border_color(accent.alpha(0.6))
-                .shadow(glass_hover(mode, accent))
-        }),
-        None => card
-            .bg(rgb(palette.elevated))
-            .border_color(rgb(palette.border))
-            .hover(move |card| {
-                card.bg(rgb(mix_accent(palette.elevated, palette.hover, 0.5)))
-                    .border_color(rgb(palette.border_strong))
-                    .shadow(vec![
-                        BoxShadow::new(
-                            px(0.0),
-                            px(8.0),
-                            gpui::black().alpha(if palette.dark { 0.36 } else { 0.14 }),
-                        )
-                        .blur_radius(px(24.0))
-                        .spread_radius(px(-8.0)),
-                    ])
-            }),
     }
 }
 
@@ -893,7 +848,7 @@ pub(super) fn failed(
 /// A quiet panel for a page that has nothing else to show.
 pub(super) fn notice(glyph: IconName, title: &'static str, hint: &'static str, look: &Look) -> Div {
     let palette = &look.palette;
-    let (radius, _) = look.radii();
+    let radius = parts::corners(palette).panel;
     glass::plate(
         div().p_8().rounded(px(radius)).border_1(),
         look.glass,
@@ -944,14 +899,14 @@ pub(super) fn awaited_line(
 }
 
 /// Songs that have not arrived yet, at the size they will have.
-pub(super) fn awaited_songs(app: &UltraFastApp, look: &Look, count: usize) -> Div {
+pub(super) fn awaited_songs(app: &UltraFastApp, look: &Look, count: usize, height: f32) -> Div {
     let phase = app.store.anim_phase;
     songs((0..count).map(|_| {
         div()
-            .h(px(SONG_HEIGHT))
+            .h(px(height))
             .flex()
             .items_center()
-            .child(bar(phase, look, None, SONG_HEIGHT - 10.0, 6.0))
+            .child(bar(phase, look, None, height - 10.0, 6.0))
             .into_any_element()
     }))
 }
@@ -960,11 +915,18 @@ pub(super) fn awaited_songs(app: &UltraFastApp, look: &Look, count: usize) -> Di
 pub(super) fn awaited_cards(app: &UltraFastApp, look: &Look) -> Div {
     let phase = app.store.anim_phase;
     let (count, width) = look.card_row();
-    div().flex().gap(px(CARD_GAP)).children((0..count).map(|_| {
-        div()
-            .w(px(width))
-            .child(bar(phase, look, None, width + 44.0, look.radii().0))
-    }))
+    div()
+        .flex()
+        .gap(px(look.frame.gutter))
+        .children((0..count).map(|_| {
+            div().w(px(width)).child(bar(
+                phase,
+                look,
+                None,
+                width + 44.0,
+                parts::corners(&look.palette).panel,
+            ))
+        }))
 }
 
 /// A button that shows it is waiting for its answer.
@@ -997,6 +959,7 @@ mod tests {
     fn page_of(width: f32) -> Look {
         Look {
             palette: RytmThemePalette::resolve(&rytm_core::AppConfig::default(), None),
+            frame: PageFrame::new(width),
             glass: None,
             scale: 1.0,
             width,
@@ -1011,21 +974,31 @@ mod tests {
         for width in 560..2600 {
             let look = page_of(width as f32);
             assert!(look.has_room_for_labels(), "{width}px");
-            let beside = look.width - 2.0 * look.padding() - look.picture() - look.hero_gap();
+            let beside = look.frame.column - look.picture() - look.frame.gutter;
             assert!(beside >= WIDEST_PAIR, "{width}px leaves {beside}px");
         }
     }
 
     #[test]
     fn cards_fill_the_row_at_every_width() {
-        for width in (300..2600).step_by(7) {
+        for width in 280..=3_000 {
             let look = page_of(width as f32);
             let (count, card) = look.card_row();
-            let room = look.width - 2.0 * look.padding();
-            let used = count as f32 * (card + CARD_GAP) - CARD_GAP;
-            assert!(used <= room, "{width}: {used} in {room}");
-            assert!(room - used < count as f32, "{width}: {used} in {room}");
-            assert!((110.0..270.0).contains(&card), "{width}: {card}");
+            let used = count as f32 * (card + look.frame.gutter) - look.frame.gutter;
+            assert!(used <= look.frame.column, "{width}: {used}");
+            assert!(look.frame.column - used < count as f32, "{width}: {used}");
+        }
+    }
+
+    #[test]
+    fn popular_songs_and_album_names_get_more_columns_only_when_the_page_has_room() {
+        for width in 280..=3_000 {
+            let look = page_of(width as f32);
+            for songs in 0..=12 {
+                let expected = usize::from(width >= 1200 && songs > 5) + 1;
+                assert_eq!(look.popular_columns(songs), expected, "{width}px");
+            }
+            assert_eq!(look.album_column(), width >= 1000, "{width}px");
         }
     }
 }

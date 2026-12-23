@@ -19,7 +19,11 @@ use super::{
 };
 use crate::{
     app::UltraFastApp,
-    components::names::{self, Credit},
+    components::{
+        names::{self, Credit},
+        page::space,
+        parts::ROW,
+    },
     icons::IconName,
     navigation::{self, ArtistVisit, Load},
 };
@@ -67,7 +71,7 @@ pub fn render(
         Load::Loading => content
             .child(section(
                 catalog::heading(popular(app), None, &look),
-                catalog::awaited_songs(app, &look, 5),
+                catalog::awaited_songs(app, &look, 5, ROW),
             ))
             .child(catalog::awaited_cards(app, &look)),
         Load::Failed(failure) => content.child(catalog::failed(
@@ -97,7 +101,12 @@ fn popular(app: &UltraFastApp) -> &'static str {
 }
 
 fn section(heading: impl IntoElement, body: impl IntoElement) -> gpui::Div {
-    div().flex().flex_col().gap_3().child(heading).child(body)
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui::px(space::M))
+        .child(heading)
+        .child(body)
 }
 
 fn actions(
@@ -240,26 +249,42 @@ fn songs(
     app: &UltraFastApp,
     cx: &Context<UltraFastApp>,
 ) -> gpui::Div {
-    let rows = visit
-        .shown_songs()
-        .iter()
-        .enumerate()
-        .map(|(index, track)| {
-            let song = track.clone();
-            catalog::song(
-                SongRow {
-                    index,
-                    track,
-                    lead: Lead::Cover,
-                    line: song_line(track, cx),
-                    playable: true,
-                },
-                look,
-                app,
-                cx,
-                move |app, cx| play_track(app, song.clone(), cx),
-            )
-        });
+    let shown = visit.shown_songs();
+    let columns = look.popular_columns(shown.len());
+    let per_column = shown.len().div_ceil(columns);
+    let rows =
+        div()
+            .flex()
+            .items_start()
+            .gap(gpui::px(look.frame.section))
+            .children(
+                shown
+                    .chunks(per_column)
+                    .enumerate()
+                    .map(|(column, tracks)| {
+                        div().flex_1().min_w_0().child(catalog::songs(
+                            tracks.iter().enumerate().map(|(line, track)| {
+                                let index = column * per_column + line;
+                                let song = track.clone();
+                                let (line, album) = song_lines(track, look.album_column(), cx);
+                                catalog::song(
+                                    SongRow {
+                                        index,
+                                        track,
+                                        lead: Lead::Cover,
+                                        line,
+                                        album,
+                                        playable: true,
+                                    },
+                                    look,
+                                    app,
+                                    cx,
+                                    move |app, cx| play_track(app, song.clone(), cx),
+                                )
+                            }),
+                        ))
+                    }),
+            );
     let reading = matches!(visit.all_songs(), Some(Load::Loading));
     let store = &app.store;
     let more = (visit.has_more_songs() || reading).then(|| {
@@ -285,28 +310,35 @@ fn songs(
             .flex()
             .flex_col()
             .gap_2()
-            .child(catalog::songs(rows))
+            .child(rows)
             .child(div().flex().gap_2().children(more).children(fewer)),
     )
 }
 
-/// The page already says whose song it is, so the line names the album, and the artists only
-/// when there are several.
-fn song_line(track: &Track, cx: &Context<UltraFastApp>) -> Option<AnyElement> {
+/// The page already says whose song it is. A wide page gives the album its own column; a narrow
+/// one keeps it under the title, with the artists only when there are several.
+fn song_lines(
+    track: &Track,
+    album_column: bool,
+    cx: &Context<UltraFastApp>,
+) -> (Option<AnyElement>, Option<AnyElement>) {
     let several = Credit::from(track).doors().len() > 1;
     let album = names::album_name("song-album", track, cx);
+    if album_column {
+        let line = (several || album.is_none())
+            .then(|| names::artist_names("song-artists", track, cx).into_any_element());
+        return (line, album.map(IntoElement::into_any_element));
+    }
     let line = div().flex().min_w_0();
-    Some(
-        match album {
-            Some(album) if several => line
-                .child(names::artist_names("song-artists", track, cx))
-                .child(div().flex_none().child(" · "))
-                .child(album),
-            Some(album) => line.child(album),
-            None => line.child(names::artist_names("song-artists", track, cx)),
-        }
-        .into_any_element(),
-    )
+    let line = match album {
+        Some(album) if several => line
+            .child(names::artist_names("song-artists", track, cx))
+            .child(div().flex_none().child(" · "))
+            .child(album),
+        Some(album) => line.child(album),
+        None => line.child(names::artist_names("song-artists", track, cx)),
+    };
+    (Some(line.into_any_element()), None)
 }
 
 fn shelves(
