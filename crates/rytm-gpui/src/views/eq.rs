@@ -201,7 +201,14 @@ pub fn render(
         .flex_none()
         .gap(px(space::M))
         .child(panels::monitor(&eq, hearing, app))
-        .child(presets(preset_name, recall, app, &editor, cx))
+        .child(presets(
+            preset_name,
+            recall,
+            layout.curve >= 800.0,
+            app,
+            &editor,
+            cx,
+        ))
         .child(
             div()
                 .flex()
@@ -460,6 +467,8 @@ fn hsla_badge(text: impl Into<gpui::SharedString>, color: Hsla, p: RytmThemePale
 fn presets(
     preset_name: &str,
     recall: Option<Recall>,
+    // The way back would start a second row in a narrow window, and that would move the graph.
+    names_the_way_back: bool,
     app: &UltraFastApp,
     editor: &Entity<EqEditor>,
     cx: &Context<UltraFastApp>,
@@ -510,7 +519,10 @@ fn presets(
                         Recall::Before => IconName::Undo2,
                         Recall::After => IconName::Redo2,
                     }))
-                    .label(store.t(label.0, label.1))
+                    .when(names_the_way_back, |button| {
+                        button.label(store.t(label.0, label.1))
+                    })
+                    .accessibility_label(store.t(label.0, label.1))
                     .tooltip(store.t(Recall::HINT.0, Recall::HINT.1))
                     .on_click(cx.listener(move |app, _, _, cx| recall_curve(app, &editor, cx))),
             )

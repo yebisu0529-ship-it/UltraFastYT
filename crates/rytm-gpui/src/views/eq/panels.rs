@@ -17,7 +17,10 @@ use super::{
 };
 use crate::{
     app::UltraFastApp,
-    components::parts::{segment, segments},
+    components::{
+        page::space,
+        parts::{segment, segments},
+    },
     icons::{IconName, icon},
     theme::RytmThemePalette,
 };
@@ -102,29 +105,47 @@ pub(super) fn monitor(eq: &EqSettings, hearing: Hearing, app: &UltraFastApp) -> 
                 ),
         )
         .child(
+            // One line, whatever there is to say. A second one would push the graph down under
+            // the hand that pulls it.
             div()
-                .text_sm()
+                .h(px(space::XL))
+                .flex()
+                .items_center()
+                .gap(px(space::M))
                 .text_color(rgb(p.secondary_text))
-                .child(hearing.detail(eq, store.locale)),
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .child(hearing.detail(eq, store.locale)),
+                )
+                .when_some(note, |line, (weight, wording)| {
+                    let words = say(wording);
+                    line.child(
+                        div()
+                            .id("eq-level-note")
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::XS))
+                            .text_xs()
+                            .when(weight == Weight::Caution, |row| {
+                                row.child(
+                                    icon(IconName::TriangleAlert)
+                                        .small()
+                                        .flex_none()
+                                        .text_color(rgb(p.warning)),
+                                )
+                            })
+                            .child(div().min_w_0().truncate().child(words))
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(words).build(window, cx)
+                            }),
+                    )
+                }),
         )
-        .when_some(note, |view, (weight, wording)| {
-            view.child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(rgb(p.secondary_text))
-                    .when(weight == Weight::Caution, |row| {
-                        row.child(
-                            icon(IconName::TriangleAlert)
-                                .small()
-                                .text_color(rgb(p.warning)),
-                        )
-                    })
-                    .child(div().min_w_0().child(say(wording))),
-            )
-        })
 }
 
 pub(super) fn compare(
