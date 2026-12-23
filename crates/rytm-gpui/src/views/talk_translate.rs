@@ -375,6 +375,9 @@ fn schedule_translations(
     }
 }
 
+/// The pane is this wide. The page of the video shares what it leaves.
+pub(crate) const WIDTH: f32 = 340.0;
+
 pub(crate) fn render(
     app: &UltraFastApp,
     video_id: &str,
@@ -471,13 +474,11 @@ pub(crate) fn render(
                         .items_center()
                         .gap_1p5()
                         .min_w_0()
-                        .child(
-                            div()
-                                .w(px(8.))
-                                .h(px(8.))
-                                .rounded_full()
-                                .bg(rgb(if running { 0x35C759 } else { 0x9CA3AF })),
-                        )
+                        .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(if running {
+                            0x35C759
+                        } else {
+                            0x9CA3AF
+                        })))
                         .child(
                             div()
                                 .text_sm()
@@ -618,7 +619,8 @@ pub(crate) fn render(
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
                             app.store.toast(
                                 "success",
-                                app.store.t("Copied talk transcript", "翻訳トークをコピーしました"),
+                                app.store
+                                    .t("Copied talk transcript", "翻訳トークをコピーしました"),
                             );
                         })),
                 )
@@ -657,7 +659,10 @@ pub(crate) fn render(
                 .text_xs()
                 .text_color(muted_fg)
                 .child(Spinner::new().small())
-                .child(app.store.t("Loading video captions…", "動画の字幕を読み込み中…")),
+                .child(
+                    app.store
+                        .t("Loading video captions…", "動画の字幕を読み込み中…"),
+                ),
         );
     } else if initial_status_loading {
         feed = feed.child(
@@ -701,7 +706,10 @@ pub(crate) fn render(
     } else if paragraphs.is_empty() {
         let msg = captions_error.unwrap_or_else(|| {
             app.store
-                .t("No captions available for this video.", "この動画には利用可能な字幕がありません。")
+                .t(
+                    "No captions available for this video.",
+                    "この動画には利用可能な字幕がありません。",
+                )
                 .to_owned()
         });
         feed = feed.child(
@@ -727,9 +735,9 @@ pub(crate) fn render(
             let orig_idx = p.index;
             let toggle_ui = ui.clone();
 
-            let bubble_texts = bubbles.cloned().unwrap_or_else(|| {
-                vec![err.cloned().unwrap_or_else(|| "…".to_string())]
-            });
+            let bubble_texts = bubbles
+                .cloned()
+                .unwrap_or_else(|| vec![err.cloned().unwrap_or_else(|| "…".to_string())]);
 
             for (b_i, line) in bubble_texts.into_iter().enumerate() {
                 let is_first = b_i == 0;
@@ -819,7 +827,7 @@ pub(crate) fn render(
         .child(icon(IconName::Sparkles).xsmall());
 
     div()
-        .w(px(340.))
+        .w(px(WIDTH))
         .h_full()
         .min_h_0()
         .flex()
