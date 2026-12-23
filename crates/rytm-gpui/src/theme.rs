@@ -1,5 +1,5 @@
-use gpui::{App, BoxShadow, Rgba, SharedString, px, rgb};
-use gpui_component::{Theme, ThemeMode};
+use gpui::{App, BoxShadow, Hsla, Rgba, SharedString, px, rgb};
+use gpui_component::{Theme, ThemeColor, ThemeMode};
 use rytm_core::{AdaptivePalette, AppConfig, GlassMode, i18n::Locale};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -900,6 +900,20 @@ pub const JAPANESE_FONT_STACK: &[&str] = &["Hiragino Sans"];
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub const JAPANESE_FONT_STACK: &[&str] = &["Noto Sans CJK JP", "Noto Sans JP"];
 
+/// What the library fills with the danger colour and what it draws on it. Its own dark set puts
+/// dark red on red, so the close button's cross disappeared under the pointer.
+fn danger_colors(palette: &RytmThemePalette, colors: &mut ThemeColor) {
+    let danger: Hsla = rgb(palette.danger).into();
+    colors.danger = danger;
+    colors.danger_hover = rgb(mix_accent(palette.danger, palette.foreground, 0.12)).into();
+    colors.danger_active = rgb(mix_accent(palette.danger, palette.canvas, 0.12)).into();
+    colors.danger_foreground = rgb(palette.on_accent).into();
+    colors.button_danger = danger.opacity(0.2);
+    colors.button_danger_hover = danger.opacity(0.3);
+    colors.button_danger_active = danger.opacity(0.4);
+    colors.button_danger_foreground = danger;
+}
+
 pub fn sync_gpui_theme(palette: &RytmThemePalette, cx: &mut App) {
     let mode = if palette.dark {
         ThemeMode::Dark
@@ -943,7 +957,7 @@ pub fn sync_gpui_theme(palette: &RytmThemePalette, cx: &mut App) {
         colors.popover = rgb(palette.elevated).into();
         colors.sidebar = rgb(palette.elevated).into();
         colors.link = colors.primary;
-        colors.danger = rgb(palette.danger).into();
+        danger_colors(palette, colors);
         colors.warning = rgb(palette.warning).into();
         colors.success = rgb(palette.secondary_accent).into();
     });
@@ -1085,6 +1099,24 @@ mod tests {
             for fill in [glass.accent, glass.secondary_accent] {
                 assert!(contrast(glass.on_accent, fill) >= 7.0, "{tag} on_accent");
             }
+        }
+    }
+
+    #[test]
+    fn what_lies_on_the_danger_colour_can_be_read_on_every_theme() {
+        let hex = |color: Hsla| u32::from(color.to_rgb()) >> 8;
+        let themes = THEME_REGISTRY.iter().copied();
+        for palette in themes.chain(glass_palettes().map(|(_, glass)| glass)) {
+            let tag = format!("{} dark={}", palette.id, palette.dark);
+            let mut colors = ThemeColor::default();
+            danger_colors(&palette, &mut colors);
+            for fill in [colors.danger, colors.danger_hover, colors.danger_active] {
+                let ratio = contrast(hex(colors.danger_foreground), hex(fill));
+                assert!(ratio >= 4.5, "{tag} {:06x} {ratio}", hex(fill));
+            }
+            let words = hex(colors.button_danger_foreground);
+            let button = mix_accent(palette.elevated, palette.danger, colors.button_danger.a);
+            assert!(contrast(words, button) >= 4.0, "{tag} words {:?}", contrast(words, button));
         }
     }
 
