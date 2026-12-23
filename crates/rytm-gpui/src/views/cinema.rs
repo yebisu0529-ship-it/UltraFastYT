@@ -3523,7 +3523,7 @@ const STAGE_MIN_HEIGHT: f32 = layout::VIDEO_LOWEST;
 const CONTROLS_HEIGHT: f32 = 58.0;
 /// The height of the window's title bar. The page of a video is laid out with it once, for its
 /// first picture. From then on the page knows the height it really has.
-const TITLE_BAR_GUESS: f32 = 44.0;
+const TITLE_BAR_GUESS: f32 = crate::components::titlebar::TITLEBAR_HEIGHT;
 /// What stays in view under the controls in the usual view: the video's name and who made it,
 /// whole, with the air above the name and a little under the maker. The line after them begins
 /// below it, so a low window cuts between two lines and not through one.

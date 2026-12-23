@@ -177,11 +177,14 @@ impl TheaterPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{app::MINI_SIZE, components::sidebar};
+    use crate::{
+        app::MINI_SIZE,
+        components::{sidebar, titlebar::TITLEBAR_HEIGHT},
+    };
 
     /// What stays in view under the video: its controls, its name and who made it.
     const UNDER: f32 = super::super::CONTROLS_HEIGHT + super::super::ABOUT_IN_VIEW;
-    const TITLE_BAR: f32 = 44.0;
+    const TITLE_BAR: f32 = TITLEBAR_HEIGHT;
 
     /// The narrowest page there is: the smallest window, with the sidebar folded to its rail.
     fn narrowest() -> usize {
