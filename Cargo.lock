@@ -7045,7 +7045,7 @@ checksum = "3255d1fe9772031f725ddb6207044332972ce62ec16f838fc41eeace8983fba8"
 
 [[package]]
 name = "rytm-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "chrono",
@@ -7076,7 +7076,7 @@ dependencies = [
 
 [[package]]
 name = "rytm-audio"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cpal",
  "parking_lot",
@@ -7094,7 +7094,7 @@ dependencies = [
 
 [[package]]
 name = "rytm-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dirs 7.0.0",
  "icu_normalizer",
@@ -7108,7 +7108,7 @@ dependencies = [
 
 [[package]]
 name = "rytm-db"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -7125,7 +7125,7 @@ dependencies = [
 
 [[package]]
 name = "rytm-gpui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -7161,7 +7161,7 @@ dependencies = [
 
 [[package]]
 name = "rytm-innertube"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -7179,7 +7179,7 @@ dependencies = [
 
 [[package]]
 name = "rytm-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "bytes",
@@ -7202,7 +7202,7 @@ dependencies = [
 
 [[package]]
 name = "rytm-services"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "reqwest",
  "rytm-core",
@@ -7218,7 +7218,7 @@ dependencies = [
 
 [[package]]
 name = "rytm-win"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dirs 7.0.0",
  "global-hotkey",
