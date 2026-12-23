@@ -317,6 +317,26 @@ test("bars run four to a line, break on a new section and carry Japanese or Engl
   assert.deepEqual(page.lines(), [["Bメロ", 1], ["間奏", 1], ["Coda", 1]]);
 });
 
+test("a chart that counts every other beat is written with the tempo that is heard, whichever comes first", async () => {
+  const halved = { ...CHART, meter_label: "2/4", bpm: 60.2 };
+  const heard = { sections: [], peaks: [], bpm: 119.8 };
+  const written = (page) => page.host.querySelector(".chord-meta").textContent;
+
+  const page = await openPanel({ bundle: instrumental(), chart: halved });
+  assert.equal(written(page), "E♭ major · 2/4 · 60 BPM");
+  page.stage.applyWaveformMap("song", heard);
+  assert.equal(written(page), "E♭ major · 4/4 · 120 BPM");
+
+  const late = await openPanel({ bundle: instrumental() });
+  late.stage.applyWaveformMap("song", heard);
+  late.stage.setChordChart({ track_id: "song", stage: "ready", chart: halved });
+  assert.equal(written(late), "E♭ major · 4/4 · 120 BPM");
+
+  const agreed = await openPanel({ bundle: instrumental(), chart: halved });
+  agreed.stage.applyWaveformMap("song", { ...heard, bpm: 60 });
+  assert.equal(written(agreed), "E♭ major · 2/4 · 60 BPM");
+});
+
 test("a bar with three chords or a long run of names is marked dense", async () => {
   const page = await openPanel({ bundle: instrumental(), chart: CHART });
   assert.deepEqual(page.with("[data-chord-bar]", "is-dense").map((bar) => bar.dataset.chordBar), ["4", "6"]);

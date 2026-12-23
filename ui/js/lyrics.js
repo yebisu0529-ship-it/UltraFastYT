@@ -540,6 +540,9 @@
       this.waveformTrackId = trackId;
       this.waveformEpoch = incomingEpoch ?? prevEpoch;
       this.syncWaveformUi(this.lastPositionMs);
+      const meta = this.container?.querySelector(".chord-meta");
+      const chart = this.chartUpdate()?.chart;
+      if (meta && chart) meta.textContent = this.chartMeta(chart);
       return true;
     }
 
@@ -1101,6 +1104,15 @@
       this.syncWaveformUi(this.lastPositionMs);
     }
 
+    // Key, meter and tempo. The transcriber often hears every other beat only: its 2/4 at 60 is the same
+    // bar as 4/4 at 120, and 120 is what the rest of the page says about the song.
+    chartMeta({ key_label: key, meter_label: meter, bpm }) {
+      const heard = this.waveformTrackId === this.currentTrackId ? this.waveformMap?.bpm : null;
+      const halved = meter === "2/4" && bpm > 0 && heard > 0 && Math.abs(heard / bpm - 2) < 0.08;
+      const [bar, tempo] = halved ? ["4/4", heard] : [meter, bpm];
+      return [key, bar, tempo ? `${Math.round(tempo)} BPM` : ""].filter(Boolean).join(" · ");
+    }
+
     renderChordChart(scroller) {
       scroller.classList.add("lyrics-chords");
       scroller.setAttribute("role", "group");
@@ -1112,8 +1124,7 @@
         return;
       }
       const sheet = createEl("div", "chord-chart");
-      const { key_label: key, meter_label: meter, bpm } = update.chart;
-      const meta = [key, meter, bpm ? `${Math.round(bpm)} BPM` : ""].filter(Boolean).join(" · ");
+      const meta = this.chartMeta(update.chart);
       if (meta) sheet.appendChild(createEl("span", "tag-pill chord-meta", meta));
       lines.forEach((line, lineIndex) => {
         const row = createEl("div", "chord-line");

@@ -1116,7 +1116,11 @@ mod tests {
             }
             let words = hex(colors.button_danger_foreground);
             let button = mix_accent(palette.elevated, palette.danger, colors.button_danger.a);
-            assert!(contrast(words, button) >= 4.0, "{tag} words {:?}", contrast(words, button));
+            assert!(
+                contrast(words, button) >= 4.0,
+                "{tag} words {:?}",
+                contrast(words, button)
+            );
         }
     }
 

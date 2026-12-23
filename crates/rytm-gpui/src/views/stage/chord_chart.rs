@@ -99,9 +99,22 @@ fn current_update(store: &AppStore) -> Option<&ChordChartUpdate> {
         .filter(|update| update.track_id == track.id)
 }
 
+/// Meter and tempo as a player counts them. The transcriber often hears every other beat only: its
+/// 2/4 at 60 is the same bar as 4/4 at 120, and 120 is what the rest of the window says about the song.
+fn counted(chart: &TrackChordChart, heard_bpm: Option<f32>) -> (Option<&str>, Option<f32>) {
+    let meter = chart.meter_label.as_deref();
+    match (meter, chart.bpm, heard_bpm) {
+        (Some("2/4"), Some(bpm), Some(heard)) if (heard / bpm - 2.0).abs() < 0.08 => {
+            (Some("4/4"), Some(heard))
+        }
+        _ => (meter, chart.bpm),
+    }
+}
+
 /// Key, meter and tempo of the chart on screen, such as `E♭ major · 4/4 · 75 BPM`. The compact
 /// form writes it the way a chart does, `E♭ · 75 BPM`, naming the meter only when it is not 4/4.
-fn chart_summary(chart: &TrackChordChart, compact: bool) -> Option<String> {
+fn chart_summary(chart: &TrackChordChart, heard_bpm: Option<f32>, compact: bool) -> Option<String> {
+    let (meter, bpm) = counted(chart, heard_bpm);
     let key = chart
         .key_label
         .as_deref()
@@ -111,11 +124,10 @@ fn chart_summary(chart: &TrackChordChart, compact: bool) -> Option<String> {
             Some((root, "minor")) if compact => format!("{root}m"),
             _ => key,
         });
-    let meter = chart
-        .meter_label
-        .clone()
-        .filter(|meter| !(compact && meter == "4/4"));
-    let tempo = chart.bpm.map(|bpm| format!("{} BPM", bpm.round()));
+    let meter = meter
+        .filter(|meter| !(compact && *meter == "4/4"))
+        .map(str::to_owned);
+    let tempo = bpm.map(|bpm| format!("{} BPM", bpm.round()));
     let parts: Vec<String> = [key, meter, tempo]
         .into_iter()
         .flatten()
@@ -150,11 +162,17 @@ pub(super) fn summary_pill(
     p: &RytmThemePalette,
     compact: bool,
 ) -> Option<AnyElement> {
-    let chart = current_update(store)?.chart.as_ref()?;
-    let shown = chart_summary(chart, compact)?;
+    let update = current_update(store)?;
+    let chart = update.chart.as_ref()?;
+    let heard_bpm = store
+        .waveform
+        .as_ref()
+        .filter(|waveform| waveform.track_id == update.track_id)
+        .and_then(|waveform| waveform.map.bpm);
+    let shown = chart_summary(chart, heard_bpm, compact)?;
     let tip = SharedString::from(format!(
         "{}\n{SHEETSAGE_ENGINE_LABEL} · {SHEETSAGE_LICENSE_LABEL}",
-        chart_summary(chart, false)?
+        chart_summary(chart, heard_bpm, false)?
     ));
     let pill = div()
         .id("stage-chord-summary")
@@ -954,7 +972,7 @@ mod tests {
             bpm: Some(74.6),
             ..TrackChordChart::default()
         };
-        let summary = |chart: &TrackChordChart, compact| chart_summary(chart, compact);
+        let summary = |chart: &TrackChordChart, compact| chart_summary(chart, None, compact);
         assert_eq!(
             summary(&chart, false).as_deref(),
             Some("E♭ major · 4/4 · 75 BPM")
@@ -968,6 +986,28 @@ mod tests {
         assert_eq!(summary(&chart, false).as_deref(), Some("75 BPM"));
         chart.bpm = None;
         assert_eq!(summary(&chart, false), None);
+    }
+
+    #[test]
+    fn a_chart_that_counts_every_other_beat_is_written_with_the_tempo_that_is_heard() {
+        let mut chart = TrackChordChart {
+            meter_label: Some("2/4".into()),
+            bpm: Some(60.2),
+            ..TrackChordChart::default()
+        };
+        let summary = |chart: &TrackChordChart, heard| chart_summary(chart, heard, false);
+        assert_eq!(
+            summary(&chart, Some(119.8)).as_deref(),
+            Some("4/4 · 120 BPM")
+        );
+        for heard in [None, Some(60.0), Some(90.0), Some(240.0)] {
+            assert_eq!(summary(&chart, heard).as_deref(), Some("2/4 · 60 BPM"));
+        }
+        chart.meter_label = Some("3/4".into());
+        assert_eq!(
+            summary(&chart, Some(120.4)).as_deref(),
+            Some("3/4 · 60 BPM")
+        );
     }
 
     #[test]
