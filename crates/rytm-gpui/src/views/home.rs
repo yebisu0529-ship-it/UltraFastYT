@@ -1121,7 +1121,6 @@ pub fn render(
     let glass = glass_mode(app);
     let overlay = glass.map(|mode| glass::surface(&palette, mode, Surface::Overlay));
     let accent = rgb(palette.accent);
-    let accent2 = rgb(palette.secondary_accent);
     let on_accent = rgb(palette.on_accent);
     let bg_elevated = rgb(palette.elevated);
     let bg_panel = rgb(palette.panel);
@@ -1845,7 +1844,7 @@ pub fn render(
                                             .child(
                                                 icon(IconName::Mic)
                                                     .size(px(12.0))
-                                                    .text_color(accent2),
+                                                    .text_color(fg_sec),
                                             )
                                             .child(stage_label),
                                     )

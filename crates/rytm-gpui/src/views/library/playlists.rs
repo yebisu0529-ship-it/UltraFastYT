@@ -25,7 +25,7 @@ use crate::{
     app::UltraFastApp,
     components::{
         cover_flow::missing_cover,
-        page::{PageFrame, space},
+        page::space,
         parts::{OUTSET, corners},
     },
     http_client::{sized_cover_url, track_cover_url},
@@ -36,6 +36,9 @@ use crate::{
 
 /// Narrower than this, the playlists and the open playlist take turns on the page.
 pub(super) const PLAYLIST_SPLIT_WIDTH: f32 = 740.0;
+/// Between the playlists and the open one. The surface under the open one reaches beyond its
+/// list, and this keeps it off the songs.
+pub(super) const PLAYLIST_GAP: f32 = space::XXL;
 const PICKER_GROUP: &str = "library-playlist";
 const PICTURE: f32 = 132.0;
 const SMALL_PICTURE: f32 = 88.0;
@@ -406,8 +409,7 @@ fn back_button(id: &'static str, app: &UltraFastApp) -> Button {
 fn page(content: f32, picker: impl IntoElement, open: Option<Div>, hint: Div) -> Div {
     let gap = px(space::M);
     let detail = |body: Div| body.flex_1().min_w_0().min_h_0().flex().flex_col().gap(gap);
-    let gutter = PageFrame::new(content).gutter;
-    let page = div().flex().flex_1().min_h_0().gap(px(gutter));
+    let page = div().flex().flex_1().min_h_0().gap(px(PLAYLIST_GAP));
     match (content >= PLAYLIST_SPLIT_WIDTH, open) {
         (true, open) => page.child(picker).child(detail(open.unwrap_or(hint))),
         (false, Some(open)) => page.child(detail(open)),

@@ -1318,12 +1318,12 @@ fn energy_synergy_strip(
                     .when_some(bpm, |row, value| {
                         row.child(badge(
                             format!("{:.0} BPM", value.round()),
-                            p.secondary_accent,
+                            p.secondary_text,
                             p,
                         ))
                     })
                     .when_some(dynamic_range, |row, value| {
-                        row.child(badge(format!("DR {value:.1} dB"), p.accent, p))
+                        row.child(badge(format!("DR {value:.1} dB"), p.secondary_text, p))
                     })
                     .when_some(section, |row, kind| {
                         row.child(hsla_badge(

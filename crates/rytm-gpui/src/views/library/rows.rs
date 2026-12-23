@@ -18,7 +18,7 @@ use rytm_core::{PlaylistPlace, Track};
 use super::{
     AppCx, LibraryUi, Start, like_pending,
     listing::{self, Listing, Order, Orders},
-    playlists::{PLAYLIST_SPLIT_WIDTH, picker_width},
+    playlists::{PLAYLIST_GAP, PLAYLIST_SPLIT_WIDTH, picker_width},
     render_active_waveform_pill, resolve_active_track_pill, set_liked,
 };
 use crate::{
@@ -118,7 +118,7 @@ impl RowLayout {
     fn new(list: TrackList, content: f32, scale: f32) -> Self {
         let frame = PageFrame::new(content);
         let width = if list.is_playlist() && content >= PLAYLIST_SPLIT_WIDTH {
-            frame.column - picker_width(content) - frame.gutter
+            frame.column - picker_width(content) - PLAYLIST_GAP
         } else {
             frame.column
         };
@@ -817,7 +817,7 @@ mod tests {
                 if row.has_columns() {
                     let frame = PageFrame::new(content);
                     let picker = if list.is_playlist() {
-                        picker_width(content) + frame.gutter
+                        picker_width(content) + PLAYLIST_GAP
                     } else {
                         0.0
                     };

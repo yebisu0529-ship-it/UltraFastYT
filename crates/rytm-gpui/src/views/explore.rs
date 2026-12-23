@@ -191,7 +191,6 @@ pub fn render(
 
     let palette = current_palette(app);
     let accent = rgb(palette.accent);
-    let accent2 = rgb(palette.secondary_accent);
     let on_accent = rgb(palette.on_accent);
     let bg_elevated = rgb(palette.elevated);
     let bg_panel = rgb(palette.panel);
@@ -496,11 +495,7 @@ pub fn render(
             let is_cur = current_id.as_deref() == Some(track.id.as_str());
             let art = sized_cover_url(&track.thumbnail_url, ROW_COVER, scale);
             let t_play = track.clone();
-            let rank_color = match rank {
-                1 => accent,
-                2 | 3 => accent2,
-                _ => fg_muted,
-            };
+            let rank_color = if rank <= 3 { fg } else { fg_muted };
             let queue_action = |id: (&'static str, usize), action: QueueAction| {
                 let track = track.clone();
                 div()
@@ -673,9 +668,7 @@ pub fn render(
                                     .items_center()
                                     .gap(px(space::S))
                                     .text_xs()
-                                    .children(
-                                        mood.map(|mood| div().text_color(accent2).child(mood)),
-                                    )
+                                    .children(mood.map(|mood| div().text_color(fg_sec).child(mood)))
                                     .children(
                                         songs.map(|songs| div().text_color(fg_muted).child(songs)),
                                     ),

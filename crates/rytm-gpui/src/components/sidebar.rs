@@ -788,6 +788,8 @@ pub fn render(
         pb.current_track.as_ref().map(|t| t.id.as_str()),
         app.store.waveform.as_deref(),
     );
+    // The player shows the tempo and the part of the song itself.
+    let on_stage = axis == AppAxis::Music && app.store.music_view == MusicView::Stage;
     let tempo_badge = resolve_tempo_badge(
         active_waveform,
         &app.store.waveform_frame,
@@ -795,7 +797,8 @@ pub fn render(
         app.store.locale,
         app.store.climax_seek_end_ms(),
         &palette,
-    );
+    )
+    .filter(|_| !on_stage);
 
     let tempo_badge_row = tempo_badge.map(|badge| {
         let can_jump = badge.jump_label.is_some();

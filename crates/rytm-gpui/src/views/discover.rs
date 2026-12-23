@@ -299,7 +299,7 @@ fn mix_card(
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
     let palette = style.palette;
-    let accent2 = rgb(palette.secondary_accent);
+    let quiet = rgb(palette.secondary_text);
     let art = sized_cover_url(&mix.thumbnail_url, width, style.scale);
     let unheard = mix
         .unheard_ratio
@@ -336,7 +336,7 @@ fn mix_card(
                 .items_center()
                 .gap(px(space::S))
                 .text_xs()
-                .children(mood.map(|mood| div().text_color(accent2).child(mood)))
+                .children(mood.map(|mood| div().text_color(quiet).child(mood)))
                 .children(
                     unheard.map(|unheard| {
                         div().text_color(rgb(palette.secondary_text)).child(unheard)
@@ -360,7 +360,6 @@ pub fn render(
 
     let palette = current_palette(app);
     let accent = rgb(palette.accent);
-    let accent2 = rgb(palette.secondary_accent);
     let on_accent = rgb(palette.on_accent);
     let bg_elevated = rgb(palette.elevated);
     let bg_panel = rgb(palette.panel);
@@ -409,9 +408,9 @@ pub fn render(
                 .px_2()
                 .py(px(2.0))
                 .rounded_full()
-                .bg(accent2.alpha(0.16))
+                .bg(rgb(palette.elevated))
                 .text_xs()
-                .text_color(accent2)
+                .text_color(rgb(palette.secondary_text))
                 .child(note)
         }))
         .line(Some(app.store.t(
@@ -479,7 +478,7 @@ pub fn render(
                 ("discover-mood", i),
                 app.store.t(en, ja),
                 active_mood.as_deref() == *mood_key,
-                accent2,
+                accent,
                 &palette,
             )
             .on_click(cx.listener(move |app, _, _, cx| {
