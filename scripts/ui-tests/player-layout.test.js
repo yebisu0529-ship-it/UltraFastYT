@@ -34,16 +34,20 @@ async function openBrowser() {
     try { fs.rmSync(profile, { recursive: true, force: true }); } catch (_) {}
   };
   try {
-    let port = null;
-    for (let i = 0; i < 100 && !port; i++) {
-      try { port = fs.readFileSync(path.join(profile, "DevToolsActivePort"), "utf8").split("\n")[0].trim(); } catch (_) {}
-      if (!port) await sleep(100);
-    }
-    let target = null;
-    for (let i = 0; i < 50 && !target; i++) {
-      try { target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === "page"); } catch (_) {}
-      if (!target) await sleep(100);
-    }
+    // A crowded machine has needed more than ten seconds to start Chrome.
+    const until = async (seconds, what, read) => {
+      const end = Date.now() + seconds * 1000;
+      for (;;) {
+        try {
+          const found = await read();
+          if (found) return found;
+        } catch (_) {}
+        if (Date.now() > end) throw new Error(`Chrome gave no ${what} within ${seconds} seconds`);
+        await sleep(100);
+      }
+    };
+    const port = await until(60, "port", () => fs.readFileSync(path.join(profile, "DevToolsActivePort"), "utf8").split("\n")[0].trim());
+    const target = await until(30, "page", async () => (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === "page"));
     const ws = new WebSocket(target.webSocketDebuggerUrl);
     await new Promise((resolve, reject) => {
       ws.addEventListener("open", resolve, { once: true });
