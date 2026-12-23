@@ -660,6 +660,8 @@ mod tests {
 
     #[tokio::test]
     async fn idle_sidecar_stays_alive_during_requests_and_reaps_after_timeout() {
+        // A cold macOS machine needed more than six seconds to start this small server.
+        const PATIENCE: Duration = Duration::from_secs(40);
         struct TempDir(PathBuf);
         impl Drop for TempDir {
             fn drop(&mut self) {
@@ -739,7 +741,7 @@ ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), 
         manager.set_idle_unload_secs(1);
         drop(listener);
         let start = tokio::time::timeout(
-            Duration::from_secs(6),
+            PATIENCE,
             manager.start_with_install(&config, Some(&install)),
         )
         .await
@@ -753,7 +755,7 @@ ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), 
             ..config
         };
         let restarted = tokio::time::timeout(
-            Duration::from_secs(6),
+            PATIENCE,
             manager.start_with_install(&config, Some(&install)),
         )
         .await
@@ -768,7 +770,7 @@ ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), 
             assert_eq!(*threads, 2);
         }
 
-        let chart = tokio::time::timeout(Duration::from_secs(6), async {
+        let chart = tokio::time::timeout(PATIENCE, async {
             let transcribe = manager.transcribe_bytes(&config, vec![1], "audio/wav");
             let verify_busy = async {
                 while !root.0.join("request_started").exists() {
@@ -785,7 +787,7 @@ ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), 
         .unwrap();
         assert_eq!(chart.duration_ms, 100);
         assert!(manager.managed_alive());
-        tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::time::timeout(PATIENCE, async {
             loop {
                 if manager.process.managed_child.lock().unwrap().is_none() {
                     break;
