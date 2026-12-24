@@ -9,7 +9,7 @@
     releasesUrl: 'https://github.com/yebisu0529-ship-it/UltraFastYT/releases',
     issuesUrl: 'https://github.com/yebisu0529-ship-it/UltraFastYT/issues',
     releasesApi: 'https://api.github.com/repos/yebisu0529-ship-it/UltraFastYT/releases?per_page=1',
-    fallbackVersion: 'v0.2.1',
+    fallbackVersion: 'v0.2.2',
     fallbackCover: 'assets/cover.png',
     storageLangKey: 'ultrafastyt_docs_lang',
   });
