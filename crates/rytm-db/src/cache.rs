@@ -160,14 +160,15 @@ impl AudioCacheManager {
         Some((path, entry.mime_type))
     }
 
-    /// Drops one entry together with its file, for a download that turned out broken.
+    /// Drops one entry together with its file, for a download that turned out broken. The entry
+    /// goes first: the waveform may still be reading the file, and then Windows keeps it.
     pub fn evict(&self, id: &str) -> Result<()> {
         let _guard = self.lock.lock();
         if let Some(entry) = self.db.cache_entry(id)? {
+            self.db.cache_remove(id)?;
             if is_safe_cache_filename(&entry.file_name) {
                 remove_cache_file(&self.cache_dir.join(&entry.file_name))?;
             }
-            self.db.cache_remove(id)?;
         }
         Ok(())
     }
@@ -1316,6 +1317,20 @@ mod tests {
             .get_cached_file("same-track")
             .expect("entry present after second commit");
         assert_eq!(indexed_path, second);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_broken_file_that_is_still_being_read_is_not_offered_again() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempdir()?;
+        let cache = manager(dir.path(), 1);
+        let path = cache.write_cached_bytes("broken", "wav", "audio/wav", b"no audio")?;
+        let _reader = fs::File::options().read(true).share_mode(1).open(&path)?;
+        assert!(cache.evict("broken").is_err());
+        assert!(cache.get_cached_file("broken").is_none());
         Ok(())
     }
 
