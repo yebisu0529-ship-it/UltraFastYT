@@ -367,6 +367,20 @@ enum CinemaStart {
     Reopen { session: u64, repeat: bool },
 }
 
+/// A video that has the player and waits for its audio.
+struct CinemaTurn {
+    video: VideoItem,
+    start_paused: bool,
+    seq: u64,
+    generation: u64,
+}
+
+/// What got the player once more after its end.
+enum Again {
+    Song((Turn, u64)),
+    Video(CinemaTurn),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredVocalEnvelope {
     hop_ms: u32,
@@ -2987,19 +3001,37 @@ impl LiveBackend {
         }
     }
 
-    /// The engine is at the end of `play_gen`, nobody has noticed yet, and the listener has just
-    /// gone back. So the song, or the video of this `session`, goes on from there.
-    async fn go_on_after_the_end(&self, play_gen: u64, session: u64) {
+    /// Gives the player once more to what is over in the engine, if the listener has just gone
+    /// back and nobody has noticed the end yet. Belongs under the same player lock as the new
+    /// position. In between, the end could take the step back away, or a pause could be lost.
+    fn give_player_again(&self, player: &mut PlayerEngineState) -> Option<Again> {
+        let engine = self.inner.audio.snapshot_metrics();
+        let snap = &player.snapshot;
+        // Some files hold more audio than they state, and a jump to the stated end is no step back.
+        let end_ms = match snap.duration_ms {
+            0 => engine.raw_position_ms,
+            stated => stated.min(engine.raw_position_ms),
+        };
+        let goes_back = engine.status == PlaybackStatus::Stopped
+            && snap.position_ms < end_ms
+            && matches!(
+                snap.status,
+                PlaybackStatus::Playing | PlaybackStatus::Loading
+            );
+        if !goes_back {
+            return None;
+        }
         let synced = *self.inner.video_mode.read() == Some(CinemaVideoMode::SyncedNative);
-        let video = self.inner.player.read().snapshot.current_video.clone();
-        if let Some(video) = video.filter(|_| synced) {
+        if let Some(video) = snap.current_video.clone().filter(|_| synced) {
             let start = CinemaStart::Reopen {
-                session,
+                session: self.inner.active_video_seq.load(Ordering::Acquire),
                 repeat: false,
             };
-            self.start_youtube_synced_audio(video, None, false, start);
+            let turn = self.give_player_to_video(player, video, None, false, start)?;
+            Some(Again::Video(turn))
         } else {
-            self.load_again(play_gen, false).await;
+            let turn = Turn::Start(snap.current_track.clone()?, snap.position_ms);
+            Some(Again::Song(self.give_player(player, turn, true, false)))
         }
     }
 
@@ -5066,81 +5098,114 @@ impl LiveBackend {
         start_paused: bool,
         start: CinemaStart,
     ) {
-        let video_id = video.id.clone();
-        let duration_ms = video.duration_ms;
-        let (title, artist) = (video.title.clone(), video.channel.clone());
-        let (seq, generation) = {
-            let mut player = self.inner.player.write();
-            let seq = match start {
-                CinemaStart::Reopen { session, repeat } => {
-                    if player
-                        .snapshot
-                        .current_video
-                        .as_ref()
-                        .is_none_or(|v| v.id != video_id)
-                        || *self.inner.video_mode.read() != Some(CinemaVideoMode::SyncedNative)
-                        || (repeat
-                            && (player.snapshot.ab_loop.is_none()
-                                || player.snapshot.status != PlaybackStatus::Stopped))
-                        || self
-                            .inner
-                            .active_video_seq
-                            .compare_exchange(
-                                session,
-                                session + 1,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            )
-                            .is_err()
-                    {
-                        return;
-                    }
-                    if repeat
-                        || (player.snapshot.status == PlaybackStatus::Stopped
-                            && player.snapshot.duration_ms > 0
-                            && player.snapshot.position_ms >= player.snapshot.duration_ms)
-                    {
-                        let start_ms = player.snapshot.ab_loop.map_or(0, |(a, _)| a);
-                        player.seek(start_ms);
-                    }
-                    session + 1
+        let turn = self.give_player_to_video(
+            &mut self.inner.player.write(),
+            video,
+            start_pos_ms,
+            start_paused,
+            start,
+        );
+        if let Some(turn) = turn {
+            self.load_video(turn);
+        }
+    }
+
+    /// Gives the player to `video` and stops what had it before, unless a `Reopen` comes too
+    /// late. [`Self::load_video`] does the rest, once the player lock is free again.
+    fn give_player_to_video(
+        &self,
+        player: &mut PlayerEngineState,
+        video: VideoItem,
+        start_pos_ms: Option<u64>,
+        start_paused: bool,
+        start: CinemaStart,
+    ) -> Option<CinemaTurn> {
+        let seq = match start {
+            CinemaStart::Reopen { session, repeat } => {
+                if player
+                    .snapshot
+                    .current_video
+                    .as_ref()
+                    .is_none_or(|v| v.id != video.id)
+                    || *self.inner.video_mode.read() != Some(CinemaVideoMode::SyncedNative)
+                    || (repeat
+                        && (player.snapshot.ab_loop.is_none()
+                            || player.snapshot.status != PlaybackStatus::Stopped))
+                    || self
+                        .inner
+                        .active_video_seq
+                        .compare_exchange(
+                            session,
+                            session + 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_err()
+                {
+                    return None;
                 }
-                CinemaStart::Select | CinemaStart::Handoff => {
-                    play_cinema_handoff(
-                        &mut player,
-                        video,
-                        start_pos_ms.unwrap_or(0),
-                        matches!(start, CinemaStart::Handoff),
-                    );
-                    // A pause that was waiting for the previous media to load is not for this
-                    // video. `start_paused` says how this one starts.
-                    self.inner
-                        .pending_pause_while_loading
-                        .store(false, Ordering::Release);
-                    self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel) + 1
+                if repeat
+                    || (player.snapshot.status == PlaybackStatus::Stopped
+                        && player.snapshot.duration_ms > 0
+                        && player.snapshot.position_ms >= player.snapshot.duration_ms)
+                {
+                    let start_ms = player.snapshot.ab_loop.map_or(0, |(a, _)| a);
+                    player.seek(start_ms);
                 }
-            };
-            let generation = self.inner.play_generation.fetch_add(1, Ordering::AcqRel) + 1;
-            self.inner.audio.set_sleep_fade_gain(1.0);
-            self.inner.audio.stop();
-            *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
-            self.inner.audio.set_active_media_id(Some(video_id.clone()));
-            *self.inner.audio_media_id.write() = Some(video_id.clone());
-            *self.inner.video_mode.write() = Some(CinemaVideoMode::SyncedNative);
-            self.bump_sync_epoch();
-            player.snapshot.cache_hit = false;
-            player.snapshot.codec_info = "Resolving Cinema Audio...".to_string();
-            player.set_status(if start_paused {
-                PlaybackStatus::Paused
-            } else {
-                PlaybackStatus::Loading
-            });
-            (seq, generation)
+                session + 1
+            }
+            CinemaStart::Select | CinemaStart::Handoff => {
+                play_cinema_handoff(
+                    player,
+                    video.clone(),
+                    start_pos_ms.unwrap_or(0),
+                    matches!(start, CinemaStart::Handoff),
+                );
+                // A pause that was waiting for the previous media to load is not for this
+                // video. `start_paused` says how this one starts.
+                self.inner
+                    .pending_pause_while_loading
+                    .store(false, Ordering::Release);
+                self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel) + 1
+            }
         };
+        let generation = self.inner.play_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.inner.audio.set_sleep_fade_gain(1.0);
+        self.inner.audio.stop();
+        *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+        self.inner.audio.set_active_media_id(Some(video.id.clone()));
+        *self.inner.audio_media_id.write() = Some(video.id.clone());
+        *self.inner.video_mode.write() = Some(CinemaVideoMode::SyncedNative);
+        self.bump_sync_epoch();
+        player.snapshot.cache_hit = false;
+        player.snapshot.codec_info = "Resolving Cinema Audio...".to_string();
+        player.set_status(if start_paused {
+            PlaybackStatus::Paused
+        } else {
+            PlaybackStatus::Loading
+        });
+        Some(CinemaTurn {
+            video,
+            start_paused,
+            seq,
+            generation,
+        })
+    }
+
+    /// Gets the audio of the video that has the player, and plays it.
+    fn load_video(&self, turn: CinemaTurn) {
+        let CinemaTurn {
+            video,
+            start_paused,
+            seq,
+            generation,
+        } = turn;
+        let video_id = video.id;
+        let duration_ms = video.duration_ms;
         self.invalidate_gapless_standby_if_play_gen(generation);
         self.announce(generation, || {
             self.start_waveform_pipeline(&video_id, duration_ms, None, WaveformCaptureMode::Fresh);
-            self.check_current_chart(video_id.clone(), title, artist, duration_ms);
+            self.check_current_chart(video_id.clone(), video.title, video.channel, duration_ms);
         });
 
         let bg = self.clone();
@@ -7943,7 +8008,7 @@ impl RytmBackend for LiveBackend {
                 let player = self.inner.player.read();
                 player.snapshot.current_track.as_ref().map(|track| track.id.clone())
             };
-            let (effective_ms, generation, session, over) = {
+            let (effective_ms, generation, again) = {
                 let mut gapless = self.inner.gapless_state.lock();
                 self.inner.audio.cancel_next();
                 let shown = song();
@@ -7956,18 +8021,12 @@ impl RytmBackend for LiveBackend {
                 let mut player = self.inner.player.write();
                 let effective_ms = player.seek_effective(position_ms);
                 let axis = player.snapshot.axis;
-                let mut over = false;
+                let mut again = None;
                 if native && self.native_audio_carries(axis) {
                     self.inner.gapless_generation.fetch_add(1, Ordering::AcqRel);
                     gapless.reset();
                     if self.inner.audio.seek_ms(effective_ms) == MediaSeekResult::Stopped {
-                        let end = self.inner.audio.snapshot_metrics();
-                        over = end.status == PlaybackStatus::Stopped
-                            && effective_ms < end.raw_position_ms
-                            && matches!(
-                                player.snapshot.status,
-                                PlaybackStatus::Playing | PlaybackStatus::Loading
-                            );
+                        again = self.give_player_again(&mut player);
                     }
                 } else if axis == AppAxis::Music {
                     self.bump_sync_epoch();
@@ -7975,13 +8034,15 @@ impl RytmBackend for LiveBackend {
                 (
                     effective_ms,
                     self.inner.play_generation.load(Ordering::Acquire),
-                    self.inner.active_video_seq.load(Ordering::Acquire),
-                    over,
+                    again,
                 )
             };
             self.on_music_seek(effective_ms);
-            if over {
-                self.go_on_after_the_end(generation, session).await;
+            if let Some(again) = again {
+                match again {
+                    Again::Song(turn) => self.go_on(turn).await,
+                    Again::Video(turn) => self.load_video(turn),
+                }
                 return Ok(self.publish_state());
             }
             self.checkpoint_playback(Checkpoint::Seek {

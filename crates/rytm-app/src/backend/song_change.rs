@@ -431,15 +431,10 @@ impl LiveBackend {
         self.publish_state();
     }
 
-    /// Loads the song that has the player once more, because its audio broke off.
+    /// Loads the song that has the player once more, because its audio broke off. It goes on at
+    /// the position that the player shows, unless the listener paused it or picked something
+    /// else in the meantime.
     pub(super) fn reload_song(&self, play_gen: u64) -> BoxedFut<'_, ()> {
-        self.load_again(play_gen, true)
-    }
-
-    /// Loads the song that has the player once more. It goes on at the position that the player
-    /// shows, unless the listener paused it or picked something else in the meantime. A `broken`
-    /// stream is not asked again.
-    pub(super) fn load_again(&self, play_gen: u64, broken: bool) -> BoxedFut<'_, ()> {
         Box::pin(async move {
             let turn = self.take_turn(By::Playback(play_gen), |player| {
                 let snap = &player.snapshot;
@@ -450,23 +445,31 @@ impl LiveBackend {
                 let track = snap.current_track.clone().filter(|_| wanted)?;
                 Some(Turn::Start(track, snap.position_ms))
             });
-            let Some((Turn::Start(mut track, position_ms), play_gen)) = turn else {
-                return;
-            };
-            self.inner.stall_watchdog.lock().last_progress_at = Instant::now();
-            if broken && track.source != MediaSource::Local {
+            let Some(turn) = turn else { return };
+            if let Turn::Start(track, _) = &turn.0
+                && track.source != MediaSource::Local
+            {
                 self.innertube()
                     .invalidate_stream(&self.audio_id(&track.id));
             }
-            self.hydrate_track(&mut track);
-            tracing::info!(track_id = %track.id, position_ms, "song goes on");
-            let announced = self.announce(play_gen, || {
-                self.start_song_waveform(&track, WaveformCaptureMode::Fresh);
-            });
-            if announced {
-                self.load_song(track, play_gen).await;
-            }
+            self.go_on(turn).await;
         })
+    }
+
+    /// Like [`Self::follow`], for a song that got the player once more: the same listen goes on.
+    pub(super) async fn go_on(&self, (turn, play_gen): (Turn, u64)) {
+        let Turn::Start(mut track, position_ms) = turn else {
+            return;
+        };
+        self.inner.stall_watchdog.lock().last_progress_at = Instant::now();
+        self.hydrate_track(&mut track);
+        tracing::info!(track_id = %track.id, position_ms, "song goes on");
+        let announced = self.announce(play_gen, || {
+            self.start_song_waveform(&track, WaveformCaptureMode::Fresh);
+        });
+        if announced {
+            self.load_song(track, play_gen).await;
+        }
     }
 
     /// The song of the playback `ended` is over. `silent_from` says from where on it had no
@@ -751,25 +754,29 @@ mod tests {
         assert_eq!(bench.toasts(), [] as [String; 0]);
     }
 
+    /// The engine comes to the end, and nobody looks at it in between.
+    async fn end(backend: &LiveBackend) {
+        let audio = &backend.inner.audio;
+        while audio.snapshot_metrics().raw_position_ms < 2_900
+            || audio.snapshot_metrics().status != PlaybackStatus::Stopped
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    fn goes_on(snap: &PlaybackSnapshot) -> bool {
+        plays(snap) && snap.position_ms > 500
+    }
+
     #[tokio::test]
     async fn a_step_back_in_the_instant_after_the_end_still_counts() {
         let bench = open_bench();
         let backend = &bench.backend;
         bench.stream(SILENCE.to_vec());
-        // The engine comes to the end, and nobody looks at it in between.
-        let end = async || {
-            let audio = &backend.inner.audio;
-            while audio.snapshot_metrics().raw_position_ms < 2_900
-                || audio.snapshot_metrics().status != PlaybackStatus::Stopped
-            {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        };
-        let goes_on = |snap: &PlaybackSnapshot| plays(snap) && snap.position_ms > 500;
         backend.enqueue(list(&["one", "two", "three"])).await.unwrap();
         bench.until("the song plays", plays).await;
         backend.seek(u64::MAX).await.unwrap();
-        end().await;
+        end(backend).await;
         backend.seek(500).await.unwrap();
         bench.until("the song goes on", goes_on).await;
         assert_eq!(on_screen(backend), "one");
@@ -778,21 +785,21 @@ mod tests {
         // The rest of the song was over before anybody saw it play.
         let one = backend.current_snapshot().current_track.unwrap();
         backend.start_now(one, 2_950).await;
-        end().await;
+        end(backend).await;
         backend.seek(500).await.unwrap();
         bench.until("the song goes on again", goes_on).await;
         assert_eq!(on_screen(backend), "one");
 
         // Another step forward changes nothing about the end.
         backend.seek(u64::MAX).await.unwrap();
-        end().await;
+        end(backend).await;
         let before = bench.youtube.asked_for("audio one");
         backend.seek(u64::MAX).await.unwrap();
         bench.until("the next song plays", |snap| plays(snap) && on_screen(backend) == "two").await;
         assert_eq!(bench.youtube.asked_for("audio one"), before);
         backend.set_sleep_timer("end_of_track".into(), None).await.unwrap();
         backend.seek(u64::MAX).await.unwrap();
-        end().await;
+        end(backend).await;
         backend.seek(u64::MAX).await.unwrap();
         let sleeps = |snap: &PlaybackSnapshot| snap.status == PlaybackStatus::Paused;
         bench.until("the music sleeps", sleeps).await;
@@ -802,10 +809,105 @@ mod tests {
         backend.start_youtube_synced_audio(video, None, false, CinemaStart::Select);
         bench.until("the video plays", plays).await;
         backend.seek(u64::MAX).await.unwrap();
-        end().await;
+        end(backend).await;
         backend.seek(500).await.unwrap();
         bench.until("the video goes on", goes_on).await;
         assert!(backend.current_snapshot().position_ms < 2_000);
+    }
+
+    /// The listener goes back to 500 ms after the end. That step is held up right after it has
+    /// let go of the player, and `meanwhile` happens there.
+    async fn step_back<T>(backend: &LiveBackend, meanwhile: impl FnOnce() -> T) -> T {
+        let held_up = backend.inner.stall_watchdog.lock();
+        let bg = backend.clone();
+        let step = tokio::spawn(async move { bg.seek(500).await });
+        wait_for(|| backend.current_snapshot().position_ms == 500);
+        let result = meanwhile();
+        drop(held_up);
+        step.await.unwrap().unwrap();
+        result
+    }
+
+    /// Waits on this thread, because the lock that holds the step up belongs to it.
+    fn wait_for(done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(10), "never happened");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nothing_gets_in_between_the_end_and_a_step_back() {
+        let bench = open_bench();
+        let backend = &bench.backend;
+        bench.stream(SILENCE.to_vec());
+        backend.enqueue(list(&["one", "two"])).await.unwrap();
+        bench.until("the song plays", plays).await;
+        backend.seek(u64::MAX).await.unwrap();
+        end(backend).await;
+        let ended = backend.inner.play_generation.load(Ordering::Acquire);
+        let next = step_back(backend, || {
+            backend.take_turn(By::Playback(ended), |player| {
+                let advance = player.next();
+                Some(Turn::after(advance, player))
+            })
+        })
+        .await;
+        assert!(next.is_none(), "the next song has the player");
+        bench.until("the song goes on", goes_on).await;
+        assert_eq!(on_screen(backend), "one");
+
+        let video = quiet_video("video");
+        backend.start_youtube_synced_audio(video, None, false, CinemaStart::Select);
+        bench.until("the video plays", plays).await;
+        backend.seek(u64::MAX).await.unwrap();
+        end(backend).await;
+        let session = backend.inner.active_video_seq.load(Ordering::Acquire);
+        let over = step_back(backend, || {
+            backend.finish_native_video("video", session, backend.current_sync_epoch())
+        })
+        .await;
+        assert!(!over, "the video is over");
+        bench.until("the video goes on", goes_on).await;
+
+        // Pause, right after the step.
+        backend.seek(u64::MAX).await.unwrap();
+        end(backend).await;
+        let pause = step_back(backend, || {
+            let bg = backend.clone();
+            let pause = tokio::spawn(async move { bg.pause().await });
+            wait_for(|| backend.current_snapshot().status == PlaybackStatus::Paused);
+            pause
+        })
+        .await;
+        pause.await.unwrap().unwrap();
+        let waits = |snap: &PlaybackSnapshot| {
+            snap.status == PlaybackStatus::Paused
+                && backend.inner.audio.snapshot_metrics().status == PlaybackStatus::Paused
+        };
+        bench.until("the video waits", waits).await;
+        assert_eq!(backend.current_snapshot().position_ms, 500);
+    }
+
+    #[tokio::test]
+    async fn a_jump_to_the_end_after_the_end_plays_nothing_again() {
+        let bench = open_bench();
+        let backend = &bench.backend;
+        // This file holds three seconds and says two and a half.
+        let mut song = SILENCE.to_vec();
+        let length = song.windows(3).position(|id| id == [0x44, 0x89, 0x88]).unwrap() + 3;
+        song[length..length + 8].copy_from_slice(&2_500_f64.to_be_bytes());
+        bench.stream(song);
+        backend.enqueue(list(&["one", "two"])).await.unwrap();
+        bench.until("the song plays", plays).await;
+        backend.seek(u64::MAX).await.unwrap();
+        assert_eq!(backend.current_snapshot().position_ms, 2_500);
+        end(backend).await;
+        let before = bench.youtube.asked_for("audio one");
+        backend.seek(u64::MAX).await.unwrap();
+        bench.until("the next song plays", |snap| plays(snap) && on_screen(backend) == "two").await;
+        assert_eq!(bench.youtube.asked_for("audio one"), before);
     }
 
     #[tokio::test]
