@@ -243,6 +243,7 @@ bash install.sh --archive ./UltraFastYT-v0.2.1-x86_64-unknown-linux-gnu.tar.gz
 
 - `--local` はリポジトリの `target/release` を使用。ビルド先や展開済みパッケージは `--local DIR` で指定できます。
 - OS と CPU に合うアーカイブを選んでください。ダウンロードしたファイルは `SHA256SUMS.txt` で検証します。
+- Linux では glibc 2.35 以降が必要です（Ubuntu 22.04 や Debian 12 以降）。ライブラリが足りないときは、インストーラーが知らせます。Debian / Ubuntu では、たいてい `sudo apt install libwebkit2gtk-4.1-0 libxkbcommon-x11-0` でそろいます。トレイアイコンには `libayatana-appindicator3-1` も必要です。
 - その他のオプションは `--version`、`--install-dir`、`--musiconly`、`--no-startup`、`--no-path`。
 - macOS は `~/Applications`、Linux はアプリケーションメニューから起動できます。CLI の起動用スクリプトは既定で `~/.local/bin` に入ります（`rytm` と、両軸版の `ryt`）。
 

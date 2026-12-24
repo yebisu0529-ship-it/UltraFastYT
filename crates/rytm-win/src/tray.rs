@@ -173,6 +173,21 @@ fn label_of(labels: &TrayLabels, action: TrayAction) -> &'static str {
 #[cfg(feature = "desktop")]
 const TRAY_ICON_ID: &str = "kodama-tray";
 
+/// `tray-icon` draws through one of these libraries and panics where neither is installed.
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+fn load_indicator_library() -> WinResult<()> {
+    let names = ["libayatana-appindicator3.so.1", "libappindicator3.so.1"];
+    let mut found = names.into_iter().filter_map(|name| {
+        // SAFETY: `tray-icon` loads the same library, whose start-up code has no conditions.
+        unsafe { libloading::Library::new(name) }.ok()
+    });
+    let library = found
+        .next()
+        .ok_or_else(|| WinError::Tray(format!("{} is not installed", names.join(" or "))))?;
+    std::mem::forget(library);
+    Ok(())
+}
+
 /// Owns the tray icon, its context menu, and the id → action mapping.
 ///
 /// Thread-bound by design (muda menus are `Rc`-based): keep the controller
@@ -197,6 +212,8 @@ impl TrayController {
     }
 
     fn build(locale: TrayLocale, tooltip: Option<&str>) -> WinResult<Self> {
+        #[cfg(target_os = "linux")]
+        load_indicator_library()?;
         let (rgba, width, height) = generate_tray_rgba_icon();
         let icon = tray_icon::Icon::from_rgba(rgba, width, height)
             .map_err(|e| WinError::Tray(format!("generated tray icon rgba rejected: {e}")))?;

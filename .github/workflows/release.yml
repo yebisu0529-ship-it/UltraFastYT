@@ -26,7 +26,8 @@ jobs:
             target: aarch64-apple-darwin
           - os: macos-latest
             target: x86_64-apple-darwin
-          - os: ubuntu-latest
+          # A program runs on the system that built it and on newer ones, so this is not the latest.
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
     env:
       RELEASE_TAG: ${{ github.ref_name }}
@@ -86,6 +87,22 @@ jobs:
         run: |
           bash scripts/package-unix.sh --version "$RELEASE_TAG" --target "$RUST_TARGET"
           bash scripts/package-unix.sh --version "$RELEASE_TAG" --target "$RUST_TARGET" --musiconly
+
+      - name: Check that the Linux programs need no newer glibc than the README says
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          stated=2.35
+          for archive in dist/UltraFastYT-v*.tar.gz; do
+            tar -xzOf "$archive" ./bin/UltraFastYT > program
+            needed=$(readelf --version-info program |
+              sed -n 's/.*Name: GLIBC_\([^ ]*\) *Flags: none.*/\1/p' | sort -Vu | tail -n 1)
+            echo "$archive needs glibc ${needed:?unknown}."
+            if [[ $(printf '%s\n' "$needed" "$stated" | sort -V | tail -n 1) != "$stated" ]]; then
+              echo "::error::$archive needs glibc $needed, and the README says $stated."
+              exit 1
+            fi
+          done
 
       - uses: actions/upload-artifact@v4
         with:

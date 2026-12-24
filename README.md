@@ -243,6 +243,7 @@ bash install.sh --archive ./UltraFastYT-v0.2.1-x86_64-unknown-linux-gnu.tar.gz
 
 - `--local` uses the repository's `target/release`. Use `--local DIR` for a different build or extracted package directory.
 - Pick an archive for your OS and CPU. The installer verifies downloads against `SHA256SUMS.txt`.
+- Linux needs glibc 2.35 or later, as in Ubuntu 22.04 and Debian 12. The installer tells you if a library is missing. On Debian and Ubuntu, `sudo apt install libwebkit2gtk-4.1-0 libxkbcommon-x11-0` adds the usual ones. The tray icon also needs `libayatana-appindicator3-1`.
 - Other installer flags include `--version`, `--install-dir`, `--musiconly`, `--no-startup`, and `--no-path`.
 - Open the app from `~/Applications` on macOS or the applications menu on Linux. CLI shims go in `~/.local/bin` by default (`rytm` and, in the full build, `ryt`).
 

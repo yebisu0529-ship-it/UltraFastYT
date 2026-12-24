@@ -7222,6 +7222,7 @@ version = "0.2.1"
 dependencies = [
  "dirs 7.0.0",
  "global-hotkey",
+ "libloading 0.9.1",
  "reqwest",
  "rytm-core",
  "serde",

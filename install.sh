@@ -29,6 +29,7 @@ startup=1
 add_path=1
 music_only=0
 uninstall=0
+libraries=
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --local)
@@ -278,6 +279,9 @@ DESKTOP
     fi
     update-desktop-database "$(dirname -- "$desktop")" 2>/dev/null || true
     gtk-update-icon-cache -f -t "$icons" 2>/dev/null || true
+
+    # Started from the menu, a program that lacks a library ends without a word.
+    libraries=$(LC_ALL=C ldd "$bin_dir/UltraFastYT" 2>&1 || true)
 fi
 
 install -m 755 -- "$shim_dir/rytm" "$bin_dir/rytm"
@@ -311,3 +315,10 @@ if [[ $add_path == 1 && :$PATH: != *":$bin_dir:"* ]]; then
 fi
 
 printf 'UltraFastYT installed. Commands: %s\nUninstaller: %s\n' "$bin_dir" "$support_dir/uninstall.sh"
+if [[ $libraries == *': version `GLIBC_'* ]]; then
+    printf '%s\n' 'It cannot start here: this system is older than Ubuntu 22.04 or Debian 12 (glibc 2.35).' >&2
+elif [[ $libraries == *' => not found'* ]]; then
+    printf 'It cannot start yet, because these libraries are missing: %s\n%s\n' \
+        "$(awk '/ => not found/ { print $1 }' <<< "$libraries" | sort -u | tr '\n' ' ')" \
+        'On Debian and Ubuntu, this usually helps: sudo apt install libwebkit2gtk-4.1-0 libxkbcommon-x11-0' >&2
+fi

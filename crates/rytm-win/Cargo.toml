@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["desktop"]
-desktop = ["dep:tray-icon", "dep:global-hotkey", "dep:souvlaki"]
+desktop = ["dep:tray-icon", "dep:global-hotkey", "dep:souvlaki", "dep:libloading"]
 
 [dependencies]
 rytm-core.workspace = true
@@ -25,6 +25,9 @@ sha2.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
 windows-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = { version = "0.9", optional = true }
 
 [lints]
 workspace = true
