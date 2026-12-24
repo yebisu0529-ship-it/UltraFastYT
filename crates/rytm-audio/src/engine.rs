@@ -4531,7 +4531,7 @@ mod tests {
 
     #[test]
     fn engine_gapless_prepare_next_and_drain_promotions_seamlessly() {
-        let engine = AudioEngine::new();
+        let engine = manually_clocked_engine();
         let rate = engine.output_sample_rate();
         let path_a = temp_wav("engine_gapless_a.wav");
         let path_b = temp_wav("engine_gapless_b.wav");
@@ -4552,24 +4552,12 @@ mod tests {
             )
             .expect("prepare_next");
 
-        let deadline = Instant::now() + Duration::from_secs(10);
         let mut promoted = Vec::new();
-        while Instant::now() < deadline {
+        render_until(&engine, || {
             promoted.extend(engine.drain_promotions());
-            if !promoted.is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        assert_eq!(
-            promoted.len(),
-            1,
-            "expected gapless promotion to fire: metrics={:?}, standby={:?}, headless={}, stream_error={:?}",
-            engine.snapshot_metrics(),
-            engine.standby_health(),
-            engine.is_headless(),
-            engine.take_stream_error()
-        );
+            !promoted.is_empty()
+        });
+        assert_eq!(promoted.len(), 1);
         assert_eq!(promoted[0].media_id.as_deref(), Some("media-b"));
         assert_eq!(promoted[0].track_lkfs, Some(-16.0));
         assert!(engine.is_carrying("media-b"));
