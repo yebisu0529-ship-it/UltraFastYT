@@ -4121,7 +4121,7 @@
                         ? `<img class="rytm-ai-proposal-thumb" src="${escapeAttr(cover)}" alt="" loading="lazy" />`
                         : `<span class="rytm-ai-proposal-thumb placeholder">♪</span>`;
                       const rmBtn = canRemove
-                        ? `<button type="button" class="rytm-ai-proposal-rm" data-ai-proposal-remove="${escapeAttr(prop.proposal_id)}" data-track-index="${index}" data-track-id="${escapeAttr(t.id)}" aria-label="${escapeAttr((isJa ? "候補から外す " : "Remove from draft ") + (t.title || ""))}">×</button>`
+                        ? `<button type="button" class="rytm-ai-proposal-rm" data-ai-proposal-remove="${escapeAttr(prop.proposal_id)}" data-track-index="${index}" data-track-id="${escapeAttr(t.id)}" aria-label="${escapeAttr((isJa ? "候補から外す " : "Remove from draft ") + (t.title || ""))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>`
                         : "";
                       return `
                         <div class="rytm-ai-proposal-track">

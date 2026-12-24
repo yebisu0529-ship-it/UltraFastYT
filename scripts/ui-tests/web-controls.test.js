@@ -322,6 +322,17 @@ function createPalettePage() {
   return { page, palette, opener, input, results, flush };
 }
 
+for (const [locale, liked] of [["ja", "高評価"], ["en", "Liked"]]) {
+  test(`the palette says in words that a song is liked (${locale})`, () => {
+    const { page, palette, results } = createPalettePage();
+    page.rytm.i18n.setLocale(locale);
+    palette.init({ getLocalLibrary: () => [{ id: "a", title: "Song", artist: "Singer", is_liked: true }] });
+    palette.open();
+    assert.ok(results.innerHTML.includes(`Singer · ${liked}`), results.innerHTML);
+    assert.doesNotMatch(results.innerHTML, /♥/);
+  });
+}
+
 test("Escape restores palette focus before an immediate Ctrl+F can be mistaken for typing", () => {
   const { page, palette, opener, input, flush } = createPalettePage();
   page.makeElement("queueDrawer");
@@ -531,6 +542,18 @@ test("an empty home opens search and clears stale track controls in Japanese", (
 
 test("an empty home opens search and clears stale track controls in English", () => {
   checkEmptyHome("en", "Search", "Select a track", "Ready");
+});
+
+test("a text with only an English fallback is in both dictionaries", () => {
+  const page = createPage();
+  const files = Array.from(readUi("index.html").matchAll(/\bjs\/[\w-]+\.js\b/g), ([file]) => file);
+  const keys = files.flatMap((file) =>
+    Array.from(readUi(file).matchAll(/\btr\(\s*"([a-z][\w.]*)"\s*,\s*"/g), ([, key]) => key));
+  assert.ok(keys.length > 100);
+  for (const locale of ["en", "ja"]) {
+    page.rytm.i18n.setLocale(locale);
+    assert.deepEqual(keys.filter((key) => page.rytm.i18n.t(key) === key), [], locale);
+  }
 });
 
 test("both dictionaries cover translated Web template attributes and literal player labels", () => {

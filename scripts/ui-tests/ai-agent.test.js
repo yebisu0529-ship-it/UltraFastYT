@@ -662,6 +662,7 @@ test("remove one occurrence before queueing, keep order and reject synthetic or 
   for (const action of ["approve", "save", "queue", "remove", "dismiss"]) controls(action)[0].dispatch("click", { isTrusted: false });
   assert.match(ui.feedHtml(), /3曲 · 9:40/);
   assert.match(ui.feedHtml(), /3:20/);
+  assert.match(ui.feedHtml(), /data-ai-proposal-remove="prop-1"[^>]*><svg [^>]*aria-hidden="true"/);
   controls("remove")[0].dispatch("click", { isTrusted: true });
   assert.match(ui.feedHtml(), /2曲 · 6:20/);
   assert.match(ui.feedHtml(), /Duplicate/);

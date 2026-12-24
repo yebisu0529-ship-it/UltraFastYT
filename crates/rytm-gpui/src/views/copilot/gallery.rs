@@ -168,20 +168,21 @@ fn resolve_playback(
     decision: OfferDecision,
 ) -> Option<LocalizedSample> {
     let item = playback_choice(step, locale)?;
+    let undecided = step["accepted"].is_null();
+    let rejected = matches!(
+        playback_execution(step),
+        Some(PlaybackExecution::Rejected(_))
+    );
     match decision {
-        OfferDecision::Apply if step["accepted"].is_null() => {
+        OfferDecision::Apply if undecided => {
             step["accepted"] = true.into();
         }
-        OfferDecision::Dismiss if step["accepted"].is_null() => {
+        OfferDecision::Dismiss if undecided || rejected => {
             step["accepted"] = false.into();
+            step["execution"] = Value::Null;
             return None;
         }
-        OfferDecision::Retry
-            if step["accepted"] == true
-                && matches!(
-                    playback_execution(step),
-                    Some(PlaybackExecution::Rejected(_))
-                ) => {}
+        OfferDecision::Retry if rejected => {}
         _ => return None,
     }
     step["execution"] = json!(PlaybackExecution::Applying);
@@ -198,6 +199,22 @@ fn settle_playback(step: &mut Value, result: BackendResult<ActionReply>) {
         Err(error) => PlaybackExecution::Unconfirmed(super::action_error(error)),
     };
     step["execution"] = json!(outcome);
+}
+
+/// The line under the title of a card, in English and Japanese. Once the action has been sent,
+/// its result speaks instead.
+fn offer_note(step: &Value) -> Option<(&'static str, &'static str)> {
+    if playback_execution(step).is_some() {
+        return None;
+    }
+    Some(match step["accepted"].as_bool() {
+        Some(true) => ("Approved", "承認済み"),
+        Some(false) => ("Dismissed", "見送りました"),
+        None => (
+            "Applies to playback when you select Apply.",
+            "「適用」を押した時点の再生に反映します。",
+        ),
+    })
 }
 
 fn local_busy(store: &AppStore) -> bool {
@@ -228,18 +245,10 @@ pub(super) fn playback_offer(
     let step = msg.step.as_ref()?;
     let item = playback_choice(step, app.store.locale)?;
     let id = step["id"].as_str()?.to_owned();
-    let dismiss = id.clone();
     let p = app.active_palette();
     let busy = local_busy(&app.store);
-    let decision = step["accepted"].as_bool();
-    let hint = match decision {
-        Some(true) => app.store.t("Approved", "承認済み"),
-        Some(false) => app.store.t("Dismissed", "見送りました"),
-        None => app.store.t(
-            "Applies to playback when you select Apply.",
-            "「適用」を押した時点の再生に反映します。",
-        ),
-    };
+    let undecided = step["accepted"].is_null();
+    let note = offer_note(step).map(|(en, ja)| app.store.t(en, ja));
     let execution = playback_execution(step);
     let retry = matches!(execution, Some(PlaybackExecution::Rejected(_)));
     let follow_up = matches!(execution, Some(PlaybackExecution::Applied(_)))
@@ -264,6 +273,16 @@ pub(super) fn playback_offer(
         )),
         None => None,
     };
+    let dismiss = || {
+        let id = id.clone();
+        Button::new(("dismiss-playback-offer", index))
+            .small()
+            .ghost()
+            .label(app.store.t("Dismiss", "見送る"))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                decide_playback(app, &id, OfferDecision::Dismiss, cx);
+            }))
+    };
     Some(
         div()
             .flex()
@@ -283,12 +302,14 @@ pub(super) fn playback_offer(
                     .child(icon(glyph(item)).small())
                     .child(item.title),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(p.secondary_text))
-                    .child(hint),
-            )
+            .when_some(note, |card, note| {
+                card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.secondary_text))
+                        .child(note),
+                )
+            })
             .when_some(status, |card, (label, details)| {
                 card.child(
                     div()
@@ -305,15 +326,20 @@ pub(super) fn playback_offer(
             .when(retry, |card| {
                 let id = id.clone();
                 card.child(
-                    div().flex().flex_wrap().child(
-                        Button::new(("retry-playback-offer", index))
-                            .small()
-                            .label(app.store.t("Retry this action", "この操作を再試行"))
-                            .disabled(busy)
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                decide_playback(app, &id, OfferDecision::Retry, cx);
-                            })),
-                    ),
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            Button::new(("retry-playback-offer", index))
+                                .small()
+                                .label(app.store.t("Retry this action", "この操作を再試行"))
+                                .disabled(busy)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    decide_playback(app, &id, OfferDecision::Retry, cx);
+                                })),
+                        )
+                        .child(dismiss()),
                 )
             })
             .when_some(follow_up, |card, action| {
@@ -327,7 +353,8 @@ pub(super) fn playback_offer(
                     ),
                 )
             })
-            .when(decision.is_none(), |card| {
+            .when(undecided, |card| {
+                let id = id.clone();
                 card.child(
                     div()
                         .flex()
@@ -343,15 +370,7 @@ pub(super) fn playback_offer(
                                     decide_playback(app, &id, OfferDecision::Apply, cx);
                                 })),
                         )
-                        .child(
-                            Button::new(("dismiss-playback-offer", index))
-                                .small()
-                                .ghost()
-                                .label(app.store.t("Dismiss", "見送る"))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    decide_playback(app, &dismiss, OfferDecision::Dismiss, cx);
-                                })),
-                        ),
+                        .child(dismiss()),
                 )
             }),
     )
@@ -998,6 +1017,22 @@ mod tests {
             playback_execution(&step),
             Some(PlaybackExecution::Applied(reply)) if reply == "Timer set"
         ));
+        assert!(resolve_playback(&mut step, Locale::En, OfferDecision::Retry).is_none());
+    }
+
+    #[test]
+    fn a_failed_playback_card_is_not_called_approved_and_can_be_dismissed() {
+        let note = |step: &Value| offer_note(step).map(|(en, _)| en);
+        let mut step = json!({"kind":"playback_offer","id":"offer","action":"sleep_25"});
+        assert!(note(&step).is_some_and(|note| note.contains("select Apply")));
+        resolve_playback(&mut step, Locale::En, OfferDecision::Apply).unwrap();
+        assert_eq!(note(&step), None);
+        settle_playback(&mut step, Err(BackendError::bad_request("precondition")));
+        assert_eq!(note(&step), None);
+
+        assert!(resolve_playback(&mut step, Locale::En, OfferDecision::Dismiss).is_none());
+        assert_eq!(note(&step), Some("Dismissed"));
+        assert!(playback_execution(&step).is_none());
         assert!(resolve_playback(&mut step, Locale::En, OfferDecision::Retry).is_none());
     }
 

@@ -749,7 +749,15 @@ impl NativeVideoEngine for HybridVideoEngine {
     }
 
     fn set_speed(&mut self, speed: f32) {
-        self.speed = rytm_core::state::clamp_playback_rate(speed);
+        let speed = rytm_core::state::clamp_playback_rate(speed);
+        if speed != self.speed
+            && let Some(ffmpeg) = &mut self.ffmpeg
+        {
+            // The picture may be small because the decoder could not keep up with the old speed.
+            ffmpeg.downscale_fallback = false;
+            ffmpeg.consecutive_reseeks = 0;
+        }
+        self.speed = speed;
     }
 
     fn set_viewport_rect(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
@@ -3175,6 +3183,26 @@ mod tests {
             assert_eq!(backend.target_dimensions(dimensions), target);
         }
         Ok(())
+    }
+
+    #[test]
+    fn another_speed_gives_the_picture_its_full_size_back() {
+        let dimensions = (1920, 1080);
+        let mut engine = test_engine();
+        engine.ffmpeg = Some(FfmpegFrameBackend::new(PathBuf::new()));
+        engine.set_speed(2.0);
+        for _ in 0..2 {
+            let ffmpeg = engine.ffmpeg.as_mut().unwrap();
+            ffmpeg.reseek_dimensions(dimensions, Instant::now());
+        }
+        let size = |engine: &HybridVideoEngine| {
+            let ffmpeg = engine.ffmpeg.as_ref().unwrap();
+            ffmpeg.target_dimensions(dimensions)
+        };
+        engine.set_speed(2.0);
+        assert_eq!(size(&engine), (1280, 720));
+        engine.set_speed(1.0);
+        assert_eq!(size(&engine), dimensions);
     }
 
     #[test]

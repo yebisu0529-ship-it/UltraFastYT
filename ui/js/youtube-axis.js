@@ -5334,7 +5334,7 @@
       const loadMoreHtml = this.homeContinuation ? `
         <div id="ytHomeLoadMoreWrap" style="display:flex;justify-content:center;padding:18px 0 8px">
           <button class="btn btn-sm" id="ytHomeLoadMoreBtn" type="button"${this.homeLoadingMore ? " disabled" : ""}>
-            ${escapeHtml(this.homeLoadingMore ? tr("yt_loading", "Loading...") : tr("yt_load_more", "Load more"))}
+            ${escapeHtml(this.homeLoadingMore ? tr("yt_loading_more", "Loading more...") : tr("yt_load_more", "Load more"))}
           </button>
         </div>
       ` : "";
@@ -5587,7 +5587,7 @@
       const btn = this.root?.querySelector("#ytHomeLoadMoreBtn");
       if (btn) {
         btn.disabled = true;
-        btn.textContent = tr("yt_loading", "Loading...");
+        btn.textContent = tr("yt_loading_more", "Loading more...");
       }
       try {
         const res = await RYTM.api.getYoutubeHome(this.hideShorts, prevToken);

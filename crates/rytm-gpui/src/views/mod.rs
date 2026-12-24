@@ -109,7 +109,7 @@ pub fn shortcuts(
                 store.t("Double-click", "ダブルクリック"),
             ),
             (
-                store.t("Player menu", "プレーヤーメニュー"),
+                store.t("Player menu", "プレイヤーメニュー"),
                 store.t("Right-click", "右クリック"),
             ),
             (store.t("Captions", "字幕"), "C"),

@@ -1046,14 +1046,7 @@ pub fn render(
         .as_ref()
         .map(|t| t.title.clone())
         .or_else(|| current_video.as_ref().map(|v| v.title.clone()))
-        .unwrap_or_else(|| {
-            if stacked {
-                app.store.t("Ready", "再生待機中")
-            } else {
-                app.store.tr(Text::NothingPlaying)
-            }
-            .to_string()
-        });
+        .unwrap_or_else(|| app.store.t("Ready", "再生待機中").to_string());
     let media_sub = current_track
         .as_ref()
         .map(|t| t.artist.clone())

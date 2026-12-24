@@ -398,7 +398,7 @@
             label: tr("cmd_group_library", "Local Library"),
             items: localTracks.map((trItem) => ({
               title: trItem.title,
-              meta: formatMetaParts(trItem.artist, trItem.is_liked ? "♥" : ""),
+              meta: formatMetaParts(trItem.artist, trItem.is_liked ? tr("cmd_meta_liked", "Liked") : ""),
               run: () => this.hooks.playTrack && this.hooks.playTrack(trItem)
             }))
           });
