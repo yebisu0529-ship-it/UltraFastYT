@@ -564,7 +564,7 @@ mod tests {
     use rytm_server::{EnqueueRequest, PlayRequest, RytmBackend};
 
     use super::super::youtube::{bench, bench::song, fake::FakeYouTube};
-    use super::super::{CinemaStart, fallback_video};
+    use super::super::{CinemaStart, CinemaVideoMode, fallback_video};
     use super::*;
 
     /// Three seconds in the format of YouTube. Like YouTube's files, it states a length that
@@ -1035,6 +1035,17 @@ mod tests {
         backend.handoff(AppAxis::Music, None, None).await.unwrap();
         settle().await;
         assert_eq!(on_screen(backend), "video");
+        assert_eq!(backend.current_snapshot().status, PlaybackStatus::Paused);
+
+        // The audio of a video is not to be had, and the browser gets the video instead.
+        *bench.youtube.streams_hang.lock() = true;
+        let video = quiet_video("gone");
+        backend.start_youtube_synced_audio(video, None, false, CinemaStart::Select);
+        backend.pause().await.unwrap();
+        *bench.youtube.streams_hang.lock() = false;
+        let in_the_browser =
+            |snap: &PlaybackSnapshot| snap.video_mode == Some(CinemaVideoMode::MuxedBrowser);
+        bench.until("the browser has the video", in_the_browser).await;
         assert_eq!(backend.current_snapshot().status, PlaybackStatus::Paused);
     }
 

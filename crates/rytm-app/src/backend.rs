@@ -370,7 +370,6 @@ enum CinemaStart {
 /// A video that has the player and waits for its audio.
 struct CinemaTurn {
     video: VideoItem,
-    start_paused: bool,
     seq: u64,
     generation: u64,
 }
@@ -1928,7 +1927,7 @@ impl LiveBackend {
             }
 
             if let Some(vid) = cinema_fallback_id {
-                self.fallback_cinema_to_muxed(&vid, false, video_session);
+                self.fallback_cinema_to_muxed(&vid, video_session);
                 return;
             }
 
@@ -4971,7 +4970,7 @@ impl LiveBackend {
         } else {
             CinemaVideoMode::MuxedBrowser
         };
-        let (video, paused, session) = {
+        let (video, session) = {
             let player = self.inner.player.read();
             let snap = &player.snapshot;
             if snap.axis != AppAxis::YouTube {
@@ -4995,11 +4994,7 @@ impl LiveBackend {
             let Some(video) = snap.current_video.clone() else {
                 return;
             };
-            (
-                video,
-                paused,
-                self.inner.active_video_seq.load(Ordering::Acquire),
-            )
+            (video, self.inner.active_video_seq.load(Ordering::Acquire))
         };
         if synced {
             self.start_youtube_synced_audio(
@@ -5012,11 +5007,11 @@ impl LiveBackend {
                 },
             );
         } else {
-            self.fallback_cinema_to_muxed(&video.id, paused, session);
+            self.fallback_cinema_to_muxed(&video.id, session);
         }
     }
 
-    fn fallback_cinema_to_muxed(&self, video_id: &str, start_paused: bool, session: u64) {
+    fn fallback_cinema_to_muxed(&self, video_id: &str, session: u64) {
         let native_only = self.inner.native_gpui_shell.load(Ordering::Acquire);
         let message = "Native Cinema audio stream could not start.";
         {
@@ -5040,11 +5035,9 @@ impl LiveBackend {
                 player.set_status(PlaybackStatus::Error(message.to_owned()));
             } else {
                 *self.inner.video_mode.write() = Some(CinemaVideoMode::MuxedBrowser);
-                player.set_status(if start_paused {
-                    PlaybackStatus::Paused
-                } else {
-                    PlaybackStatus::Playing
-                });
+                if player.snapshot.status != PlaybackStatus::Paused {
+                    player.set_status(PlaybackStatus::Playing);
+                }
                 player.snapshot.codec_info = "Cinema Video".to_owned();
             }
         }
@@ -5186,7 +5179,6 @@ impl LiveBackend {
         });
         Some(CinemaTurn {
             video,
-            start_paused,
             seq,
             generation,
         })
@@ -5196,7 +5188,6 @@ impl LiveBackend {
     fn load_video(&self, turn: CinemaTurn) {
         let CinemaTurn {
             video,
-            start_paused,
             seq,
             generation,
         } = turn;
@@ -5252,7 +5243,7 @@ impl LiveBackend {
                 true,
             ) {
                 tracing::warn!(%video_id, %err, "cached cinema audio failed");
-                self.fallback_cinema_to_muxed(&video_id, start_paused, seq);
+                self.fallback_cinema_to_muxed(&video_id, seq);
             }
             return;
         }
@@ -5269,7 +5260,7 @@ impl LiveBackend {
                     let input = bg.url_input_with_refresh(&video_id, stream.url, stream.user_agent);
                     if let Err(err) = install(input, codec, stream.loudness_lkfs, false) {
                         tracing::warn!(%video_id, %err, "cinema native play_source failed");
-                        bg.fallback_cinema_to_muxed(&video_id, start_paused, seq);
+                        bg.fallback_cinema_to_muxed(&video_id, seq);
                         return;
                     }
                     let snap = bg.current_snapshot();
@@ -5279,7 +5270,7 @@ impl LiveBackend {
                 }
                 Err(err) => {
                     tracing::warn!(%video_id, %err, "cinema audio resolution failed");
-                    bg.fallback_cinema_to_muxed(&video_id, start_paused, seq);
+                    bg.fallback_cinema_to_muxed(&video_id, seq);
                 }
             }
         });
@@ -15799,11 +15790,8 @@ mod tests {
             Some(CinemaVideoMode::SyncedNative)
         );
 
-        backend.fallback_cinema_to_muxed(
-            "vid123",
-            false,
-            backend.inner.active_video_seq.load(Ordering::Acquire),
-        );
+        let session = backend.inner.active_video_seq.load(Ordering::Acquire);
+        backend.fallback_cinema_to_muxed("vid123", session);
         assert_eq!(
             *backend.inner.video_mode.read(),
             Some(CinemaVideoMode::SyncedNative)
