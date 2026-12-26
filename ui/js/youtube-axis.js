@@ -898,6 +898,7 @@
 
       this.volumeState = { volume: 0.85, muted: false };
       this.latestSnapshot = null;
+      this.acceptedStateSeq = 0;
 
       this.stream = {
         catalog: null,
@@ -970,6 +971,7 @@
       this.channelPage = { id: null, name: "", items: [], loading: false };
       this.cornerMiniActive = false;
       this.cornerMiniSlot = null;
+      this.deactivated = false;
       this.videoElRef = null;
       this.companionAudioEl = null;
       this.companionVideoId = null;
@@ -1241,6 +1243,8 @@
       if (!this.root) return;
       if (opts.notifyBackend === false && initialVideoId && this.backendPlay?.seq === this.loadSeq &&
           initialVideoId !== this.currentVideo?.id) return;
+      if (this.deactivated) this.lastMirroredMuxedState = null;
+      this.deactivated = false;
       this.bindApiEventsOnce();
       if (!this.root.querySelector(".yt-axis")) {
         this.renderShell();
@@ -1284,7 +1288,7 @@
             this.resolveAndBindVideo(initialVideoId, startPositionMs, this.loadSeq);
           } else if (typeof startPositionMs === "number" && Math.abs(this.getCurrentPositionMs() - startPositionMs) > 350) {
             this.seekToMs(startPositionMs, { notifyBackend: false });
-          } else if (!RYTM.api.previewMode && videoEl && videoEl.paused && this.isBackendOrLocalPlaying()) {
+          } else if (!opts.deferPlayback && !RYTM.api.previewMode && videoEl && videoEl.paused && this.isBackendOrLocalPlaying()) {
             videoEl.play().catch(() => {});
           }
         } else {
@@ -1319,6 +1323,7 @@
       this.previewPlaying = false;
       clearInterval(this.previewTick);
       if (!this.cornerMiniActive) {
+        this.deactivated = true;
         this.releaseBackend();
         if (this.recovery.retryTimer !== null && videoEl) this.releaseMediaSource(videoEl);
         this.clearStreamRecovery();
@@ -1338,6 +1343,7 @@
       const slot = containerEl?.querySelector?.("#cornerMiniVideoSlot") || containerEl;
       const videoEl = this.getVideoEl();
       if (!slot || !videoEl || !this.currentVideo) return false;
+      this.deactivated = false;
       if (this.cornerMiniSlot === slot && videoEl.parentElement === slot) {
         this.cornerMiniActive = true;
         return true;
@@ -1405,11 +1411,12 @@
     }
 
     syncNativeElement() {
-      const videoEl = this.getVideoEl();
-      if (!this.isSyncedNative() || !this.isCurrentMedia(videoEl) || this.stream.audioOnly || this.recovery.retryTimer !== null) return;
+      if (!this.isSyncedNative() || !this.currentVideo || this.stream.audioOnly || this.recovery.retryTimer !== null) return;
       const run = this.nativeElementShouldRun();
       // Latched, so media load events start the element as soon as data is available.
       this.stream.pendingAutoplay = run;
+      const videoEl = this.getVideoEl();
+      if (this.deactivated || !this.isCurrentMedia(videoEl)) return;
       if (run && videoEl.paused) {
         if (videoEl.readyState >= 1) videoEl.play().catch(() => {});
       } else if (!run && !videoEl.paused) {
@@ -1583,6 +1590,7 @@
     }
 
     async loadVideoById(id, startPositionMs = null, { notifyBackend = true, videoHint = null, abLoop = null, fromHistory = false } = {}) {
+      this.deactivated = false;
       // Picking a video while the miniplayer shows (from the home feed behind it) expands it, as on YouTube.
       if (this.cornerMiniActive) this.hooks.setMiniplayer?.(false);
       this.resetGestures();
@@ -1697,10 +1705,11 @@
 
       if (notifyBackend) {
         const command = { video: seed, video_id: id, axis: "youtube", position_ms: Math.round(initialPosMs) };
+        const stateSeq = this.acceptedStateSeq;
         const promise = (this.backendPlay?.promise ?? Promise.resolve()).then(async () => {
           if (seq !== this.loadSeq) return;
           const snap = await RYTM.api.play(command);
-          if (seq === this.loadSeq && snap) this.onBackendState(snap);
+          if (seq === this.loadSeq && stateSeq === this.acceptedStateSeq && snap) this.onBackendState(snap);
         }).catch(() => {}).finally(() => {
           if (this.backendPlay?.seq === seq) this.backendPlay = null;
         });
@@ -1820,7 +1829,7 @@
         this.stream.activeFormat = ranked[0]?.format || null;
         this.bindPreviewStream(position);
       } else {
-        this.bindCandidateAt(0, position, seq);
+        this.bindCandidateAt(0, position, seq, this.stream.pendingAutoplay);
       }
     }
 
@@ -1839,7 +1848,7 @@
       this.setOverlayState({ loading: false, error: null });
 
       this.previewPosMs = typeof startPositionMs === "number" ? Math.max(0, startPositionMs) : 0;
-      this.previewPlaying = true;
+      this.previewPlaying = Boolean(this.stream.pendingAutoplay);
       this.syncPlayPauseUi();
       this.syncVolumeUi();
       this.syncQualityUi();
@@ -2291,13 +2300,22 @@
     }
 
     // `answer`: the snapshot answers this player's own play or pause request, so it cannot predate it.
-    onBackendState(snap, { answer = false } = {}) {
+    onBackendState(snap, { answer = false, resync = false } = {}) {
       if (!snap) return;
+      if (resync && (snap.sync_epoch || 0) < this.sync.syncEpoch) {
+        this.releaseBackend();
+        this.sync.syncEpoch = 0;
+        this.sync.anchor = null;
+        this.sync.driftStreak = 0;
+        this.sync.endedReportedEpoch = null;
+        this.lastMirroredMuxedState = null;
+      }
       const axis = RYTM.api.normalizeAxis(snap.axis);
       if (axis === "youtube" && this.currentVideo && snap.current_video?.id !== this.currentVideo.id) return;
       if (snap.sync_epoch && snap.sync_epoch < this.sync.syncEpoch) return;
       if (!answer && axis === "youtube" && this.currentVideo &&
           this.reportPredatesRequests(isPlayingState(snap), this.nativeStoppedAtEnd(snap))) return;
+      this.acceptedStateSeq++;
       this.latestSnapshot = snap;
 
       if (typeof snap.volume === "number") {
@@ -2349,26 +2367,29 @@
         }
 
         const videoEl = this.getVideoEl();
-        if (videoEl && !RYTM.api.previewMode) {
-          this.applyAudioOwnershipToElement(videoEl);
-          const canPlay = this.isCurrentMedia(videoEl) && !this.stream.audioOnly && this.recovery.retryTimer === null;
+        if (!RYTM.api.previewMode) {
+          if (videoEl) this.applyAudioOwnershipToElement(videoEl);
+          const readyForStream = !this.stream.audioOnly && this.recovery.retryTimer === null;
+          const canPlay = !this.deactivated && Boolean(videoEl) && this.isCurrentMedia(videoEl) && readyForStream;
           if (this.isSyncedNative()) {
+            this.lastMirroredMuxedState = null;
             this.syncNativeElement();
-          } else if (canPlay) {
+          } else if (!this.stream.audioOnly && nextMode !== "audio_only") {
             const snapState = normalizeSnapState(snap);
             if (snapState && snapState !== this.lastMirroredMuxedState) {
               this.lastMirroredMuxedState = snapState;
               if (snapState === "paused" || snapState === "stopped") {
                 this.stream.pendingAutoplay = false;
-                if (!videoEl.paused) videoEl.pause();
+                if (canPlay && !videoEl.paused) videoEl.pause();
               } else if (isPlayingState(snap)) {
                 this.stream.pendingAutoplay = true;
-                if (videoEl.readyState >= 2) this.maybeAutoplayVideo(videoEl);
+                if (canPlay && videoEl.readyState >= 2) this.maybeAutoplayVideo(videoEl);
               }
             }
           }
           if (modeChanged && nextMode === "audio_only") {
             this.stream.audioOnly = true;
+            this.stream.pendingAutoplay = false;
             this.setOverlayState({
               loading: false,
               error: tr("yt_audio_only_synced", "Audio-only fallback active — Native Rust audio playing.")
@@ -2378,13 +2399,12 @@
             const qualitySeq = this.qualitySeq;
             const curItag = this.stream.activeFormat?.itag;
             const resumeMs = this.getCurrentPositionMs();
-            const playing = isPlayingState(snap);
             rankStreamCandidates(this.stream.catalog.formats, this.stream.preferredQuality, nextMode).then((ranked) => {
               if (seq !== this.loadSeq || qualitySeq !== this.qualitySeq || !ranked.length ||
-                  !this.isCurrentMedia(videoEl) || this.recovery.retryTimer !== null) return;
+                  !videoEl || !this.isCurrentMedia(videoEl) || this.recovery.retryTimer !== null) return;
               this.stream.candidates = ranked;
               if (ranked[0]?.format?.itag && ranked[0].format.itag !== curItag) {
-                this.bindCandidateAt(0, resumeMs, seq, playing);
+                this.bindCandidateAt(0, resumeMs, seq, this.stream.pendingAutoplay);
               } else {
                 this.stream.candidateIdx = 0;
                 this.syncCompanionAudioForFormat(videoEl, resumeMs);
@@ -5115,7 +5135,7 @@
     }
 
     maybeAutoplayVideo(videoEl) {
-      if (!this.isCurrentMedia(videoEl) || this.stream.audioOnly || this.recovery.retryTimer !== null ||
+      if (this.deactivated || !this.isCurrentMedia(videoEl) || this.stream.audioOnly || this.recovery.retryTimer !== null ||
           !this.stream.pendingAutoplay || !videoEl.paused || videoEl.readyState < 2) return;
       if (this.isSyncedNative() && !this.nativeElementShouldRun()) return;
       if (this.shouldUseCompanionAudio() && !(this.companionAudioEl?.readyState >= 2)) return;

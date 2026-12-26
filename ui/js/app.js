@@ -44,6 +44,8 @@
     signalPath: null,
     loudness: null,
     axis: "music",
+    axisMoves: 0,
+    axisSeen: 0,
     view: "home",
     chartsCountry: "JP",
     chartsGenre: null,
@@ -141,6 +143,7 @@
   let transportQueue = Promise.resolve();
   let transportSeq = 0;
   let snapshotSeq = 0;
+  let pendingResync = null;
   let seekSeq = 0;
   let lyricsRequest = null;
   let chordTranscribeFor = null;
@@ -637,6 +640,21 @@
     }
   }
 
+  function normalizeAxisRevision(raw) {
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+  }
+
+  function beginAxisMove(axis = null) {
+    if (axis !== null) setAxisUI(axis);
+    state.axisMoves += 1;
+  }
+
+  function finishAxisMove(revision = 0) {
+    state.axisMoves = Math.max(0, state.axisMoves - 1);
+    const rev = normalizeAxisRevision(revision);
+    if (rev > state.axisSeen) state.axisSeen = rev;
+  }
+
   function setAxisUI(axis) {
     const norm = RYTM.api.normalizeAxis(axis);
     if (norm === "youtube" && !isYoutubeEnabled()) return;
@@ -744,7 +762,14 @@
       setAxisUI("youtube");
       RYTM.youtubeAxis.setTab("cinema");
       if (!handoff) {
-        RYTM.api.switchAxis("youtube").catch(() => null);
+        beginAxisMove();
+        RYTM.api.switchAxis("youtube").then(
+          (resSnap) => {
+            finishAxisMove(resSnap?.axis_revision);
+            if (resSnap) applySnapshot(resSnap, { skipVideoActivate: true });
+          },
+          () => finishAxisMove()
+        );
       }
       return;
     }
@@ -764,13 +789,21 @@
     // without unintended forced playback handoff.
     if (!handoff && !mediaId) {
       const hadActiveVideo = Boolean(RYTM.youtubeAxis?.currentVideo);
-      setAxisUI(norm);
-      if (norm === "youtube" && !hadActiveVideo) {
-        await RYTM.youtubeAxis.activate(null, null, { notifyBackend: false });
+      beginAxisMove(norm);
+      let resSnap = null;
+      try {
+        if (norm === "youtube" && !hadActiveVideo) {
+          await RYTM.youtubeAxis.activate(null, null, { notifyBackend: false });
+        }
+        resSnap = await RYTM.api.switchAxis(norm).catch(() => null);
+      } finally {
+        finishAxisMove(resSnap?.axis_revision);
       }
-      const resSnap = await RYTM.api.switchAxis(norm).catch(() => null);
       if (resSnap) {
-        applySnapshot(resSnap, { skipVideoActivate: norm === "youtube" && !hadActiveVideo });
+        applySnapshot(resSnap, {
+          skipVideoActivate: norm === "youtube" && !hadActiveVideo,
+          confirmedVideoReturn: norm === "youtube" && state.axis === norm && hadActiveVideo
+        });
       }
       return;
     }
@@ -805,18 +838,19 @@
     let nextSnap = snapBefore;
     if (id) {
       state.pendingHandoffId = id;
+      beginAxisMove();
+      let resSnap = null;
       try {
-        const resSnap = await RYTM.api.handoff(norm, id, handoffPos);
+        resSnap = await RYTM.api.handoff(norm, id, handoffPos);
         handoffSent = true;
-        if (resSnap) {
-          nextSnap = resSnap;
-          applySnapshot(resSnap);
-        }
+        if (resSnap) nextSnap = resSnap;
       } catch (err) {
         showToast("error", err.message || "Handoff failed");
       } finally {
+        finishAxisMove(resSnap?.axis_revision);
         if (state.pendingHandoffId === id) state.pendingHandoffId = null;
       }
+      if (resSnap) applySnapshot(resSnap);
     }
 
     if (norm === "music" && handoff) {
@@ -1144,8 +1178,10 @@
   }
 
   function syncMiniPlayerFromSnapshot(snap) {
-    if (!snap || !RYTM.miniPlayer) return;
-    const axis = RYTM.api.normalizeAxis(snap.axis || state.axis);
+    if (!snap || typeof RYTM.miniPlayer?.sync !== "function") return;
+    const axis = RYTM.youtubeAxis?.cornerMiniActive
+      ? RYTM.api.normalizeAxis(snap.axis || state.axis)
+      : RYTM.api.normalizeAxis(state.axis || snap.axis);
     const vid = snap.current_video || (axis === "youtube" ? RYTM.youtubeAxis?.currentVideo : null) || null;
     if (axis === "youtube" && vid) {
       const liked = Boolean(vid.is_liked || isTrackLiked(vid.id));
@@ -1282,7 +1318,7 @@
     updatePlaybackInfoPanel();
   }
 
-  function applySnapshot(snap, { skipVideoActivate = false } = {}) {
+  function applySnapshot(snap, { skipVideoActivate = false, resync = false, confirmedVideoReturn = false } = {}) {
     if (!snap) return;
 
     if (Date.now() < (state.repeatOptimisticUntil || 0) && state.repeatOptimisticValue && snap.queue) {
@@ -1298,41 +1334,69 @@
     }
 
     const activeEpoch = state.snapshot?.sync_epoch;
-    if (snap.sync_epoch && activeEpoch && snap.sync_epoch < activeEpoch) return;
+    if (!resync && snap.sync_epoch && activeEpoch && snap.sync_epoch < activeEpoch) return;
     snapshotSeq++;
     state.snapshot = snap;
     state.lastSyncedPosMs = snap.position_ms ?? 0;
     state.lastPosSyncAt = Date.now();
     if (snap.eq) RYTM.eqStudio.setEq(snap.eq, state.view === "eq");
-    syncAudioElement(snap);
+
+    const snapAxis = RYTM.api.normalizeAxis(snap.axis);
+    const axisRev = normalizeAxisRevision(snap.axis_revision);
+    const prevAxisSeen = state.axisSeen;
+    let followAxis = false;
+    if (state.axisMoves === 0) {
+      if (resync) {
+        state.axisSeen = axisRev;
+        followAxis = true;
+      } else if (axisRev > state.axisSeen) {
+        state.axisSeen = axisRev;
+        followAxis = true;
+      }
+    } else if (snapAxis === state.axis && axisRev > state.axisSeen) {
+      state.axisSeen = axisRev;
+    }
+
+    const effectiveAxisSnap = !followAxis && snapAxis !== state.axis
+      ? { ...snap, axis: state.axis }
+      : snap;
+    const cornerMiniActive = Boolean(RYTM.youtubeAxis?.cornerMiniActive);
+    syncAudioElement(cornerMiniActive ? snap : effectiveAxisSnap);
     if (snap.signal_path) state.signalPath = snap.signal_path;
     if (snap.loudness) state.loudness = snap.loudness;
 
-    const playing = isPlayingSnapshot(snap);
+    const playing = isPlayingSnapshot(effectiveAxisSnap);
     document.body.classList.toggle("is-playing", playing);
     RYTM.aiAgent?.onPlaybackState?.(snap.status);
 
-    const snapAxis = RYTM.api.normalizeAxis(snap.axis);
-    const cornerMiniActive = Boolean(RYTM.youtubeAxis?.cornerMiniActive);
     if (snapAxis === "youtube" && isYoutubeEnabled()) {
-      if (state.axis !== "youtube" && !cornerMiniActive) setAxisUI("youtube");
+      if (followAxis && state.axis !== "youtube" && !cornerMiniActive) setAxisUI("youtube");
       const vid = snap.current_video?.id || null;
-      if (!skipVideoActivate && vid && RYTM.youtubeAxis.currentVideo?.id !== vid && RYTM.youtubeAxis.loadingVideoId !== vid) {
+      const legacySameAxisVideo = state.axis === "youtube" && state.axisSeen === 0 && axisRev === 0;
+      const videoAdvanced = axisRev > prevAxisSeen;
+      const returningToVideo = (followAxis || (confirmedVideoReturn && axisRev === state.axisSeen)) &&
+        !cornerMiniActive && RYTM.youtubeAxis.deactivated;
+      const needsCinema = RYTM.youtubeAxis.loadingVideoId !== vid && (
+        ((followAxis || legacySameAxisVideo) && RYTM.youtubeAxis.currentVideo?.id !== vid) ||
+        (followAxis && videoAdvanced && RYTM.youtubeAxis.activeTab !== "cinema" && !cornerMiniActive)
+      );
+      if (!skipVideoActivate && vid && (returningToVideo || needsCinema)) {
         RYTM.youtubeAxis.activate(vid, snap.position_ms || 0, {
           notifyBackend: false,
+          deferPlayback: true,
           videoHint: snap.current_video || buildSeedVideoFromSnapshot(vid),
           abLoop: snap.ab_loop
         });
       }
-      if (cornerMiniActive && snap.current_video?.title) {
+      if ((followAxis || legacySameAxisVideo) && cornerMiniActive && snap.current_video?.title) {
         const cmTitle = document.getElementById("cornerMiniTitle");
         if (cmTitle) cmTitle.textContent = snap.current_video.title;
       }
-    } else if (snapAxis === "music" && state.axis === "youtube") {
+    } else if (followAxis && snapAxis === "music" && state.axis === "youtube") {
       setAxisUI("music");
     }
 
-    RYTM.youtubeAxis?.onBackendState?.(snap);
+    RYTM.youtubeAxis?.onBackendState?.(effectiveAxisSnap, { resync });
 
     const ramMb = typeof snap.ram_mb === "number" && snap.ram_mb > 0
       ? snap.ram_mb
@@ -7811,22 +7875,27 @@
   }
 
   async function startMusic(first, openLyrics, start) {
+    let snap = null;
+    let moved = false;
     try {
       hideAndDetachCornerMini({ pauseIfPlaying: true });
-      setAxisUI("music");
+      beginAxisMove("music");
+      moved = true;
       if (openLyrics) {
         openLyricsPlayerForTrack(first);
       }
-      const snap = await changeMusicTrack(start);
-      if (snap) applySnapshot(snap);
-      if (openLyrics && snap?.current_track) {
-        loadTrackLyrics(snap.current_track);
-      }
-      return snap;
+      snap = await changeMusicTrack(start);
     } catch (err) {
       showToast("error", err?.message || RYTM.i18n.t("err_playback"));
       return null;
+    } finally {
+      if (moved) finishAxisMove(snap?.axis_revision);
     }
+    if (snap) applySnapshot(snap);
+    if (openLyrics && snap?.current_track) {
+      loadTrackLyrics(snap.current_track);
+    }
+    return snap;
   }
 
   async function playTrack(track, { openLyrics = true, queueIndex, revision } = {}) {
@@ -7837,16 +7906,21 @@
       return;
     }
     hideAndDetachCornerMini({ pauseIfPlaying: true });
-    setAxisUI("music");
+    beginAxisMove("music");
     if (openLyrics && !jump) openLyricsPlayerForTrack(track);
-    const snap = await changeMusicTrack(() => jump
-      ? RYTM.api.playQueueIndex(queueIndex, revision)
-      : RYTM.api.play({ track, axis: "music" })
-    ).catch((err) => {
-      if (jump) reportQueueEditError(err);
-      else showToast("error", err.message || RYTM.i18n.t("err_playback"));
-      return null;
-    });
+    let snap = null;
+    try {
+      snap = await changeMusicTrack(() => jump
+        ? RYTM.api.playQueueIndex(queueIndex, revision)
+        : RYTM.api.play({ track, axis: "music" })
+      ).catch((err) => {
+        if (jump) reportQueueEditError(err);
+        else showToast("error", err.message || RYTM.i18n.t("err_playback"));
+        return null;
+      });
+    } finally {
+      finishAxisMove(snap?.axis_revision);
+    }
     if (openLyrics && jump && snap?.current_track) openLyricsPlayerForTrack(snap.current_track);
     if (snap) applySnapshot(snap);
     if (openLyrics && snap?.current_track) {
@@ -8874,11 +8948,16 @@
       if (audioFile) {
         if (typeof audioFile.path === "string" && audioFile.path.trim()) {
           hideAndDetachCornerMini({ pauseIfPlaying: true });
-          setAxisUI("music");
-          const snap = await RYTM.api.playLocalFile(audioFile.path.trim()).catch((err) => {
-            showToast("error", err?.message || RYTM.i18n.t("err_play_local_file"));
-            return null;
-          });
+          beginAxisMove("music");
+          let snap = null;
+          try {
+            snap = await RYTM.api.playLocalFile(audioFile.path.trim()).catch((err) => {
+              showToast("error", err?.message || RYTM.i18n.t("err_play_local_file"));
+              return null;
+            });
+          } finally {
+            finishAxisMove(snap?.axis_revision);
+          }
           if (snap) applySnapshot(snap);
         } else {
           showToast("info", `${audioFile.name}: ${RYTM.i18n.t("drop_hint")}`);
@@ -9429,6 +9508,7 @@
     });
 
     RYTM.api.on("connection", ({ mode }) => {
+      pendingResync = null;
       state.connectionMode = mode;
       const dot = document.getElementById("connDot");
       if (!dot) return;
@@ -9436,7 +9516,13 @@
       syncConnDotTitle();
     });
 
-    RYTM.api.on("state", (snap) => applySnapshot(snap));
+    const acceptServerState = (snap) => {
+      if (!snap) return;
+      const resync = pendingResync !== null;
+      pendingResync = null;
+      applySnapshot(snap, { resync });
+    };
+    RYTM.api.on("state", acceptServerState);
     RYTM.api.on("waveform_updated", (payload) => handleWaveformUpdated(payload));
     RYTM.api.on("lyrics_updated", applyLyricsBundle);
     RYTM.api.on("chord_chart_updated", onChordChartUpdated);
@@ -9448,12 +9534,12 @@
     RYTM.api.on("recommendations_invalidated", resyncRecommendations);
     RYTM.api.on("ws_reconnected", async () => {
       resyncRecommendations();
-      const receivedSeq = snapshotSeq;
+      const request = pendingResync = {};
       try {
         const snap = await RYTM.api.getPlayerState();
-        if (snap && receivedSeq === snapshotSeq) {
-          if (!snap.queue) snap.queue = await RYTM.api.getQueue();
-          if (receivedSeq === snapshotSeq) applySnapshot(snap);
+        if (snap && pendingResync === request) {
+          if (!snap.queue && typeof RYTM.api.getQueue === "function") snap.queue = await RYTM.api.getQueue();
+          if (pendingResync === request) acceptServerState(snap);
         }
         if (state.lastTrackId) {
           fetchTrackWaveform(state.lastTrackId);
@@ -9574,9 +9660,14 @@
       cycleRepeat: () => cycleRepeatMode(),
       playVideo: async (v) => {
         hideAndDetachCornerMini({ pauseIfPlaying: false });
-        const snap = await RYTM.api.play({ video: v, axis: "youtube" }).catch(() => null);
-        if (snap) applySnapshot(snap);
-        setAxisUI("youtube");
+        beginAxisMove("youtube");
+        let snap = null;
+        try {
+          snap = await RYTM.api.play({ video: v, axis: "youtube" }).catch(() => null);
+        } finally {
+          finishAxisMove(snap?.axis_revision);
+        }
+        if (snap) applySnapshot(snap, { skipVideoActivate: true });
         await RYTM.youtubeAxis.activate(v.id, 0, { notifyBackend: false, videoHint: v });
       },
       playUrlId: (id, axis, startPositionMs = 0) => playUrlById(id, axis, startPositionMs),

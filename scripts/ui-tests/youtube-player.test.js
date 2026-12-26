@@ -1568,3 +1568,270 @@ test("during a Space hold the speed panel steps from the chosen rate, so + at 1.
   page.keyup(" ");
   assert.equal(video.playbackRate, 1.3);
 });
+
+const readyStream = async (page, video = VIDEO) => {
+  await settle(8);
+  const el = page.video();
+  Object.assign(el, { duration: video.duration_ms / 1000, readyState: 4, videoWidth: 1280, videoHeight: 720 });
+  page.fire(el, "loadedmetadata");
+  page.fire(el, "loadeddata");
+  page.fire(el, "canplay");
+  await settle();
+  return el;
+};
+
+const muxedState = (extra = {}) => ({
+  axis: "youtube", current_video: VIDEO, video_mode: "muxed_browser", sync_epoch: 7,
+  axis_revision: 10, status: "playing", position_ms: 0, duration_ms: VIDEO.duration_ms, ...extra
+});
+
+test("a late play answer cannot undo a websocket pause in the same epoch", async () => {
+  const page = openPage();
+  const play = page.gate("play");
+  const streams = page.gate("getYoutubeStreams");
+  page.app.setAxisUI("youtube");
+  await page.player.activate(VIDEO.id, 0, { videoHint: VIDEO });
+  await settle();
+  page.emit("state", muxedState({ status: "paused" }));
+  play.resolve(muxedState());
+  await settle();
+  streams.resolve({ formats: [] });
+  await readyStream(page);
+  assert.equal(playing(page), false);
+});
+
+test("Music takes over before canplay and keeps the hidden video silent", async () => {
+  const page = await bootPage({ axis: "youtube" });
+  const streams = page.gate("getYoutubeStreams");
+  page.emit("state", muxedState());
+  page.emit("state", { axis: "music", axis_revision: 11, status: "playing" });
+  assert.equal(page.player.deactivated, true);
+  streams.resolve({ formats: [] });
+  const el = await readyStream(page);
+  assert.equal(el.dataset.videoId, VIDEO.id);
+  assert.equal(playing(page), false);
+});
+
+test("a pause during stream retry survives the replacement source becoming ready", async () => {
+  const page = await bootPage({ axis: "youtube" });
+  page.emit("state", muxedState());
+  const el = await readyStream(page);
+  assert.equal(playing(page), true);
+  page.fire(el, "error");
+  assert.notEqual(page.player.recovery.retryTimer, null);
+  page.emit("state", muxedState({ status: "paused" }));
+  page.advance(250);
+  await readyStream(page);
+  assert.equal(playing(page), false);
+  page.emit("state", muxedState());
+  assert.equal(playing(page), true);
+});
+
+test("a new axis revision returns from Music to the same video at the server position", async () => {
+  const page = await bootPage({ axis: "youtube" });
+  page.emit("state", muxedState());
+  await readyStream(page);
+  page.emit("state", { axis: "music", axis_revision: 11, status: "playing" });
+  assert.equal(playing(page), false);
+  page.emit("state", muxedState({ axis_revision: 12, position_ms: 9000 }));
+  await settle();
+  assert.equal(page.player.deactivated, false);
+  assert.equal(playing(page), true);
+  assert.equal(page.video().currentTime, 9);
+});
+
+test("top bar restores the same deactivated video at the confirmed position", async () => {
+  const page = await bootPage({ axis: "youtube" });
+  page.emit("state", muxedState({ status: "paused" }));
+  await readyStream(page);
+  const music = page.gate("switchAxis");
+  page.$("axisMusicBtn").click();
+  music.resolve({ axis: "music", axis_revision: 11, sync_epoch: 7, status: "paused" });
+  await settle(8);
+  assert.equal(page.player.deactivated, true);
+  const video = page.gate("switchAxis");
+  page.$("axisYoutubeBtn").click();
+  video.resolve(muxedState({ axis_revision: 12, position_ms: 9000 }));
+  await settle(8);
+  assert.equal(page.player.deactivated, false);
+  assert.equal(playing(page), true);
+  assert.equal(page.video().currentTime, 9);
+});
+
+for (const first of ["ws", "http"]) {
+  test(`reconnect accepts the restarted Music revision once (${first} first)`, async () => {
+    const page = await bootPage({ axis: "youtube" });
+    page.emit("state", muxedState());
+    await readyStream(page);
+    const old = page.gate("getPlayerState");
+    page.emit("ws_reconnected", {});
+    const current = page.gate("getPlayerState");
+    page.emit("ws_reconnected", {});
+    old.resolve(muxedState({ axis_revision: 20, queue: { items: [] } }));
+    await settle(8);
+    assert.equal(page.app.state.axisSeen, 10);
+    const music = { axis: "music", axis_revision: 1, sync_epoch: 7, status: "paused", queue: { items: [] } };
+    if (first === "ws") page.emit("state", music);
+    else current.resolve(music);
+    await settle(8);
+    assert.equal(page.app.state.axis, "music");
+    assert.equal(page.app.state.axisSeen, 1);
+    assert.equal(playing(page), false);
+    const late = muxedState({ axis_revision: 1, queue: { items: [] } });
+    if (first === "ws") current.resolve(late);
+    else page.emit("state", late);
+    await settle(8);
+    assert.equal(page.app.state.axis, "music");
+    page.emit("state", { ...music, axis_revision: 2, sync_epoch: 8 });
+    assert.equal(page.app.state.axisSeen, 2);
+    assert.equal(page.app.state.axis, "music");
+  });
+}
+
+test("only a reconnect resync can move video playback back to an earlier epoch", async () => {
+  const page = await bootPage({ axis: "youtube" });
+  page.emit("state", muxedState());
+  await readyStream(page);
+  const restarted = muxedState({ axis_revision: 1, sync_epoch: 1, status: "paused", queue: { items: [] } });
+  page.emit("state", restarted);
+  assert.equal(playing(page), true);
+  const state = page.gate("getPlayerState");
+  page.emit("ws_reconnected", {});
+  state.resolve(restarted);
+  await settle(8);
+  assert.equal(page.app.state.snapshot.sync_epoch, 1);
+  assert.equal(page.player.sync.syncEpoch, 1);
+  assert.equal(page.player.sync.anchor.sync_epoch, 1);
+  assert.equal(playing(page), false);
+  page.emit("state", muxedState({ axis_revision: 1, sync_epoch: 1 }));
+  assert.equal(playing(page), true);
+  page.emit("state", muxedState({ axis_revision: 1, sync_epoch: 2, status: "paused" }));
+  page.emit("state", muxedState({ axis_revision: 1, sync_epoch: 1 }));
+  assert.equal(page.player.sync.syncEpoch, 2);
+  assert.equal(playing(page), false);
+});
+
+test("playback intent arriving before stream bind survives into canplay, across pause, resume, and video switches", async () => {
+  for (const status of ["paused", "stopped"]) {
+    const page = openPage();
+    const streams = page.gate("getYoutubeStreams");
+    page.app.setAxisUI("youtube");
+    await page.player.activate(VIDEO.id, 0, { notifyBackend: false, videoHint: VIDEO });
+    assert.equal(page.player.isCurrentMedia(page.video()), false, `unbound before streams resolve (${status})`);
+    page.emit("state", { axis: "youtube", video_mode: "synced_native", current_video: VIDEO, status: "playing", position_ms: 0, duration_ms: 120_000, sync_epoch: 6 });
+    page.emit("state", { axis: "youtube", video_mode: "muxed_browser", current_video: VIDEO, status, position_ms: 0, duration_ms: 120_000, sync_epoch: 7 });
+    streams.resolve({ formats: [] });
+    await readyStream(page, VIDEO);
+    assert.equal(playing(page), false, `${status} before stream bind keeps the bound video paused`);
+    page.emit("state", { axis: "youtube", video_mode: "muxed_browser", current_video: VIDEO, status: "playing", position_ms: 0, duration_ms: 120_000, sync_epoch: 7 });
+    await settle();
+    assert.equal(playing(page), true, `a later playing state after ${status} starts playback`);
+  }
+
+  const resumed = openPage();
+  const resumedStreams = resumed.gate("getYoutubeStreams");
+  resumed.app.setAxisUI("youtube");
+  await resumed.player.activate(VIDEO.id, 0, { notifyBackend: false, videoHint: VIDEO });
+  resumed.emit("state", { axis: "youtube", video_mode: "synced_native", current_video: VIDEO, status: "playing", position_ms: 0, duration_ms: 120_000, sync_epoch: 6 });
+  resumed.emit("state", { axis: "youtube", video_mode: "muxed_browser", current_video: VIDEO, status: "paused", position_ms: 0, duration_ms: 120_000, sync_epoch: 7 });
+  resumed.emit("state", { axis: "youtube", video_mode: "muxed_browser", current_video: VIDEO, status: "playing", position_ms: 0, duration_ms: 120_000, sync_epoch: 7 });
+  resumedStreams.resolve({ formats: [] });
+  await readyStream(resumed, VIDEO);
+  assert.equal(playing(resumed), true, "paused then playing before stream bind autoplays once ready");
+
+  const switched = openPage();
+  const firstStreams = switched.gate("getYoutubeStreams");
+  const secondStreams = switched.gate("getYoutubeStreams");
+  switched.app.setAxisUI("youtube");
+  await switched.player.activate(VIDEO.id, 0, { notifyBackend: false, videoHint: VIDEO });
+  switched.emit("state", { axis: "youtube", video_mode: "synced_native", current_video: VIDEO, status: "playing", position_ms: 0, duration_ms: 120_000, sync_epoch: 6 });
+  switched.emit("state", { axis: "youtube", video_mode: "muxed_browser", current_video: VIDEO, status: "paused", position_ms: 0, duration_ms: 120_000, sync_epoch: 7 });
+  await switched.player.activate(B.id, 0, { notifyBackend: false, videoHint: B });
+  switched.emit("state", { axis: "youtube", video_mode: "muxed_browser", current_video: VIDEO, status: "stopped", position_ms: 0, duration_ms: 120_000, sync_epoch: 8 });
+  switched.emit("state", { axis: "youtube", video_mode: "muxed_browser", current_video: B, status: "playing", position_ms: 0, duration_ms: 200_000, sync_epoch: 8 });
+  switched.emit("state", { axis: "youtube", video_mode: "muxed_browser", current_video: B, status: "paused", position_ms: 0, duration_ms: 200_000, sync_epoch: 7 });
+  firstStreams.resolve({ formats: [] });
+  await settle(8);
+  assert.equal(switched.player.isCurrentMedia(switched.video()), false, "a late stream list for the previous video binds nothing");
+  secondStreams.resolve({ formats: [] });
+  const secondEl = await readyStream(switched, B);
+  assert.equal(secondEl.dataset.videoId, B.id);
+  assert.equal(playing(switched), true, "the newly selected video plays despite the previous video's pause and late replies");
+});
+
+test("axis revisions keep late or unnumbered snapshots from rewinding the screen while updating playback, optimistic moves, reconnects, and new videos", async () => {
+  const openBooted = async () => {
+    const page = await bootPage({ axis: "youtube" });
+    const synced = [];
+    page.rytm.miniPlayer.sync = (snap) => synced.push(snap);
+    page.rytm.app.navigateView("library");
+    return { page, synced };
+  };
+
+  const { page, synced } = await openBooted();
+  page.emit("state", { axis: "music", axis_revision: 0, sync_epoch: 7, current_video: null, status: "paused", volume: 0.9 });
+  assert.equal(page.app.state.axis, "youtube", "initial revision 0 does not pull a YouTube boot to Music");
+  assert.equal(page.app.state.snapshot.volume, 0.9, "initial revision 0 still updates playback fields");
+
+  page.emit("state", { axis: "music", sync_epoch: 7, current_video: null, status: "paused", volume: 0.85 });
+  assert.equal(page.app.state.axis, "youtube", "an omitted axis_revision does not switch axes");
+  assert.equal(page.app.state.snapshot.volume, 0.85, "an omitted axis_revision still updates playback fields");
+
+  page.emit("state", { axis: "youtube", axis_revision: 12, sync_epoch: 7, current_video: null, status: "paused", volume: 0.7 });
+  page.emit("state", { axis: "music", axis_revision: 11, sync_epoch: 7, current_video: null, status: "playing", position_ms: 4200, volume: 0.4, muted: true });
+  assert.equal(page.app.state.axis, "youtube", "Music rev 11 after YouTube rev 12 keeps YouTube on screen");
+  assert.equal(page.hidden("youtubeAxisRoot"), false);
+  assert.equal(page.app.state.snapshot.volume, 0.4, "older axis_revision still updates volume");
+  assert.equal(page.app.state.snapshot.muted, true, "older axis_revision still updates mute");
+  assert.equal(page.app.state.snapshot.position_ms, 4200, "older axis_revision still updates position");
+  assert.equal(page.doc.body.classList.contains("is-playing"), true, "older axis_revision still updates playing status");
+  assert.ok(synced.length >= 4, "miniPlayer receives every snapshot update");
+
+  page.emit("state", { axis: "music", axis_revision: 12, sync_epoch: 7, current_video: null, status: "paused", volume: 0.55, muted: false });
+  assert.equal(page.app.state.axis, "youtube", "an equal axis_revision does not switch axes");
+  assert.equal(page.app.state.snapshot.volume, 0.55, "equal axis_revision still updates playback state");
+
+  const reverse = await openBooted();
+  reverse.page.emit("state", { axis: "music", axis_revision: 12, sync_epoch: 7, current_video: null, status: "paused", volume: 0.6 });
+  assert.equal(reverse.page.app.state.axis, "music", "Music rev 12 switches to Music");
+  assert.equal(reverse.page.app.state.view, "library", "the selected Music view stays intact");
+  reverse.page.emit("state", { axis: "youtube", axis_revision: 11, sync_epoch: 7, current_video: VIDEO, status: "playing", volume: 0.3 });
+  assert.equal(reverse.page.app.state.axis, "music", "YouTube rev 11 after Music rev 12 does not rewind to YouTube");
+  assert.equal(reverse.page.hidden("musicViews"), false);
+  assert.equal(reverse.page.player.currentVideo, null, "stale YouTube rev 11 does not activate a video");
+  assert.equal(reverse.page.app.state.snapshot.volume, 0.3, "stale YouTube rev 11 still updates playback level");
+
+  const move = reverse.page.gate("switchAxis");
+  reverse.page.$("axisYoutubeBtn").click();
+  await settle();
+  assert.equal(reverse.page.app.state.axis, "youtube", "clicking YouTube switches optimistically at once");
+  reverse.page.emit("state", { axis: "music", axis_revision: 13, sync_epoch: 7, current_video: null, status: "paused", volume: 0.25 });
+  assert.equal(reverse.page.app.state.axis, "youtube", "an in-flight optimistic axis switch ignores competing snapshots");
+  assert.equal(reverse.page.app.state.snapshot.volume, 0.25, "playback state still updates during an optimistic move");
+  move.resolve({ axis: "youtube", axis_revision: 14, sync_epoch: 7, current_video: null, status: "paused", volume: 0.25 });
+  await settle(8);
+  reverse.page.emit("state", { axis: "music", axis_revision: 13, sync_epoch: 7, current_video: null, status: "paused", volume: 0.2 });
+  assert.equal(reverse.page.app.state.axis, "youtube", "stale Music rev 13 after switchAxis rev 14 cannot rewind");
+
+  const failedMove = reverse.page.gate("switchAxis");
+  reverse.page.$("axisMusicBtn").click();
+  await settle();
+  assert.equal(reverse.page.app.state.axis, "music", "offline click moves optimistically to Music");
+  failedMove.reject(new Error("offline"));
+  await settle(8);
+  const reconnectState = reverse.page.gate("getPlayerState");
+  reverse.page.emit("ws_reconnected", { mode: "live" });
+  reconnectState.resolve({ axis: "youtube", axis_revision: 14, sync_epoch: 7, current_video: null, status: "paused", volume: 0.5, queue: { items: [] } });
+  await settle(8);
+  assert.equal(reverse.page.app.state.axis, "youtube", "ws_reconnected resyncs the axis with the server state");
+  assert.equal(reverse.page.app.state.snapshot.volume, 0.5);
+
+  reverse.page.$("axisMusicBtn").click();
+  await settle(8);
+  assert.equal(reverse.page.app.state.axis, "music");
+  reverse.page.emit("state", { axis: "youtube", axis_revision: 15, sync_epoch: 8, current_video: VIDEO, status: "playing", position_ms: 0, duration_ms: 120_000 });
+  await settle(8);
+  assert.equal(reverse.page.app.state.axis, "youtube", "a new video with a higher axis_revision switches to YouTube");
+  assert.equal(reverse.page.player.currentVideo?.id, VIDEO.id, "the new video activates in Cinema");
+  assert.equal(reverse.page.player.activeTab, "cinema");
+});
