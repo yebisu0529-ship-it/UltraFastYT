@@ -184,6 +184,228 @@ function New-AppShortcut {
     Write-Host "Shortcut created: $ShortcutPath"
 }
 
+function Assert-UpdateDirectory([string]$Path) {
+    $dir = Get-Item -LiteralPath $Path -Force
+    if (-not $dir.PSIsContainer -or $dir.FullName -ine [IO.Path]::GetFullPath($Path) -or
+        ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Unsafe update directory: $Path"
+    }
+}
+
+function Test-UpdateFile([string]$Root, [string]$Path) {
+    Assert-UpdateDirectory $Root
+    $parent = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))
+    if ($parent -ine $Root) {
+        if ($parent -ine (Join-Path $Root 'bin')) { throw "Unexpected update path: $Path" }
+        Assert-UpdateDirectory $parent
+    }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Ignore
+    if (-not $item) {
+        if ([IO.Directory]::GetFileSystemEntries($parent, [IO.Path]::GetFileName($Path)).Length) {
+            throw "Cannot inspect update file: $Path"
+        }
+        return $false
+    }
+    if ($item.PSIsContainer -or $item.FullName -ine $Path -or $item.LinkType -eq 'HardLink' -or
+        ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Unsafe update file: $Path"
+    }
+    return $true
+}
+
+function Assert-UpdateStage([string]$InstallDir, [string]$Stage) {
+    Assert-UpdateDirectory $InstallDir
+    if ([IO.Path]::GetDirectoryName($Stage) -ine $InstallDir -or
+        [IO.Path]::GetFileName($Stage) -notmatch '^\.staging-[a-f0-9]{32}$') {
+        throw "Unexpected staging path: $Stage"
+    }
+    Assert-UpdateDirectory $Stage
+}
+
+function Get-ShortcutDirectory([string]$Name) {
+    [Environment]::GetFolderPath($Name)
+}
+
+function Register-Installation([string]$destBin) {
+    if (-not $NoPath) {
+        $userPath = Get-UserPathValue
+        if (-not $userPath) { $userPath = '' }
+        $entries = @($userPath -split ';' | Where-Object { $_ -and $_.Trim() })
+        $alreadyListed = @($entries | Where-Object { $_.TrimEnd('\') -ieq $destBin.TrimEnd('\') })
+        if ($alreadyListed.Count -eq 0) {
+            Set-UserPathValue -NewPath (($entries + $destBin) -join ';')
+            Send-EnvironmentChangeNotification
+            Write-Host "Added $destBin to the user PATH. Open a new terminal to use the rytm command."
+        } else {
+            Write-Host "$destBin is already on the user PATH."
+        }
+    } else {
+        Write-Host 'Skipping the user PATH edit (-NoPath).'
+    }
+
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $ultrafastytExe = Join-Path $destBin 'UltraFastYT.exe'
+    if (-not (Test-Path -LiteralPath $ultrafastytExe)) {
+        throw "UltraFastYT.exe was not found at $ultrafastytExe"
+    }
+
+    if (-not $NoStartup) {
+        if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
+        Set-ItemProperty -Path $runKey -Name $RunKeyName -Value ('"{0}"' -f $ultrafastytExe)
+        Write-Host 'Startup registry entry created for UltraFastYT.exe.'
+    } else {
+        Remove-ItemProperty -LiteralPath $runKey -Name $RunKeyName -ErrorAction SilentlyContinue
+    }
+
+    $desktopDir = Get-ShortcutDirectory 'Desktop'
+    if ($desktopDir -and -not $NoDesktop) {
+        New-AppShortcut -ShortcutPath (Join-Path $desktopDir 'UltraFastYT.lnk') -TargetPath $ultrafastytExe -WorkingDirectory $destBin
+    } elseif (-not $NoDesktop) {
+        Write-Warning 'Desktop folder could not be resolved, desktop shortcut skipped.'
+    }
+
+    $programsDir = Get-ShortcutDirectory 'Programs'
+    if (-not $programsDir -and $env:APPDATA) {
+        $programsDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+    }
+    if ($programsDir) {
+        New-Item -ItemType Directory -Path $programsDir -Force | Out-Null
+        New-AppShortcut -ShortcutPath (Join-Path $programsDir 'UltraFastYT.lnk') -TargetPath $ultrafastytExe -WorkingDirectory $destBin
+        $legacyDir = Join-Path $programsDir 'RustYouTubeMusic'
+        Remove-Item -LiteralPath (Join-Path $legacyDir 'UltraFastYT.lnk') -Force -ErrorAction SilentlyContinue
+        if ((Test-Path -LiteralPath $legacyDir -PathType Container) -and
+            -not (Get-ChildItem -LiteralPath $legacyDir -Force | Select-Object -First 1)) {
+            Remove-Item -LiteralPath $legacyDir -Force
+        }
+    }
+
+    $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustYouTubeMusic'
+    if (-not (Test-Path -LiteralPath $uninstallKey)) { New-Item -Path $uninstallKey -Force | Out-Null }
+    $registration = @{
+        DisplayName = 'UltraFastYT'
+        DisplayVersion = $Version
+        Publisher = 'yebisu'
+        DisplayIcon = "$ultrafastytExe,0"
+        InstallLocation = $InstallDir
+        UninstallString = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}" -InstallDir "{1}"' -f (Join-Path $InstallDir 'uninstall.ps1'), $InstallDir
+    }
+    foreach ($name in $registration.Keys) {
+        New-ItemProperty -LiteralPath $uninstallKey -Name $name -Value $registration[$name] -PropertyType String -Force | Out-Null
+    }
+    foreach ($name in @('NoModify', 'NoRepair')) {
+        New-ItemProperty -LiteralPath $uninstallKey -Name $name -Value 1 -PropertyType DWord -Force | Out-Null
+    }
+}
+
+function Invoke-StagedUpdate([string]$InstallDir, [string]$Stage, [ref]$KeepStage) {
+    Assert-UpdateStage $InstallDir $Stage
+    $bin = Join-Path $InstallDir 'bin'
+    if (-not (Test-Path -LiteralPath $bin)) { New-Item -ItemType Directory -Path $bin | Out-Null }
+    Assert-UpdateDirectory $bin
+    $backup = Join-Path $Stage 'rollback'
+    New-Item -ItemType Directory -Path $backup | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $backup 'bin') | Out-Null
+    $files = @('bin\UltraFastYT.exe', 'bin\rytm.cmd', 'bin\ryt.cmd', 'bin\rytm.exe', 'bin\ryt.exe',
+               'uninstall.ps1', 'README.md', 'README.ja.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md')
+    $plan = foreach ($name in $files) {
+        $source = Join-Path $Stage $name
+        $target = Join-Path $InstallDir $name
+        $saved = Join-Path $backup $name
+        $copy = $name -notin @('bin\rytm.exe', 'bin\ryt.exe') -and (Test-UpdateFile $Stage $source)
+        if (-not $copy) {
+            if ($name -in @('bin\UltraFastYT.exe', 'bin\rytm.cmd', 'uninstall.ps1')) { throw "Missing staged file: $name" }
+            if ($name -notin @('bin\rytm.exe', 'bin\ryt.exe', 'bin\ryt.cmd')) { continue }
+        }
+        $exists = Test-UpdateFile $InstallDir $target
+        if ($exists) {
+            Copy-Item -LiteralPath $target -Destination $saved -Force
+        } elseif (-not $copy) { continue }
+        [pscustomobject]@{ Source = $source; Target = $target; Saved = $saved; Exists = $exists
+                           Copy = $copy; Binary = $name.StartsWith('bin\') }
+    }
+
+    Stop-RunningAppProcesses
+    $attempted = [Collections.Stack]::new()
+    $registering = $false
+    try {
+        foreach ($file in $plan) {
+            $limit = if ($file.Binary -and $file.Copy) { 3 } else { 1 }
+            for ($attempt = 1; $attempt -le $limit; $attempt++) {
+                $present = Test-UpdateFile $InstallDir $file.Target
+                if ($attempt -eq 1) {
+                    if ($present -ne $file.Exists) { throw "File changed during update: $($file.Target)" }
+                    $attempted.Push($file)
+                }
+                try {
+                    if ($file.Copy) {
+                        Copy-Item -LiteralPath $file.Source -Destination $file.Target -Force
+                    } else {
+                        Remove-Item -LiteralPath $file.Target -Force
+                    }
+                    break
+                } catch {
+                    if ($attempt -eq $limit) { throw }
+                    Stop-RunningAppProcesses
+                    Start-Sleep -Milliseconds 750
+                }
+            }
+        }
+        $registering = $true
+        Register-Installation $bin
+    } catch {
+        $failure = $_
+        $notice = if ($registering) { ' PATH, shortcuts and registry entries may be partially updated. Check them before retrying.' }
+        $KeepStage.Value = $true
+        $errors = foreach ($file in $attempted) {
+            try {
+                $present = Test-UpdateFile $InstallDir $file.Target
+                if ($file.Exists) {
+                    Assert-UpdateDirectory $Stage
+                    if (-not (Test-UpdateFile $backup $file.Saved)) { throw "Missing backup: $($file.Saved)" }
+                    Copy-Item -LiteralPath $file.Saved -Destination $file.Target -Force
+                } elseif ($present) {
+                    Remove-Item -LiteralPath $file.Target -Force
+                }
+            } catch {
+                $reason = $_.Exception.Message
+                $action = if ($file.Exists) {
+                    $available = try {
+                        Assert-UpdateStage $InstallDir $Stage
+                        Test-UpdateFile $backup $file.Saved
+                    } catch { $false }
+                    if ($available) {
+                        "verify and copy '$($file.Saved)' to '$($file.Target)'"
+                    } else {
+                        "backup missing or unsafe at '$($file.Saved)', restore '$($file.Target)' from a trusted previous release"
+                    }
+                } else {
+                    "verify and remove the newly added '$($file.Target)'"
+                }
+                "$reason (after closing UltraFastYT, $action)"
+            }
+        }
+        if ($errors) {
+            throw "Update failed: $failure. Rollback incomplete: $($errors -join '; '). Check remaining backups in $backup.$notice"
+        }
+        $KeepStage.Value = $false
+        if ($registering) { throw "Registration failed: $failure. File changes rolled back.$notice" }
+        throw
+    }
+}
+
+function Remove-UpdateStage([string]$InstallDir, [string]$Stage) {
+    Assert-UpdateStage $InstallDir $Stage
+    $pending = [Collections.Stack]::new()
+    $pending.Push($Stage)
+    while ($pending.Count) {
+        foreach ($child in Get-ChildItem -LiteralPath $pending.Pop() -Force) {
+            if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unsafe staging entry: $child" }
+            if ($child.PSIsContainer) { $pending.Push($child.FullName) }
+        }
+    }
+    Remove-Item -LiteralPath $Stage -Recurse -Force
+}
+
 $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
 if ($InstallDir -eq ([IO.Path]::GetPathRoot("$InstallDir\")).TrimEnd('\')) {
@@ -232,6 +454,8 @@ foreach ($candidate in $repoCandidates) {
 }
 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+Assert-UpdateDirectory $InstallDir
+$keepStage = $false
 $stage = Join-Path $InstallDir ('.staging-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stage | Out-Null
 $destBin = Join-Path $InstallDir 'bin'
@@ -321,98 +545,11 @@ try {
         }
     }
 
-    New-Item -ItemType Directory -Path $destBin -Force | Out-Null
-    Stop-RunningAppProcesses
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
-        try {
-            Copy-Item -Path (Join-Path $stagedBin '*') -Destination $destBin -Force
-            break
-        } catch {
-            if ($attempt -eq 3) { throw }
-            Stop-RunningAppProcesses
-            Start-Sleep -Milliseconds 750
-        }
-    }
-    foreach ($legacy in @('rytm.exe', 'ryt.exe', 'ryt.cmd')) {
-        $old = Join-Path $destBin $legacy
-        if ((Test-Path -LiteralPath $old -PathType Leaf) -and -not (Test-Path -LiteralPath (Join-Path $stagedBin $legacy))) {
-            Remove-Item -LiteralPath $old -Force
-        }
-    }
-    Get-ChildItem -LiteralPath $stage -File | Where-Object {
-        $_.Name -in @('uninstall.ps1', 'README.md', 'README.ja.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md')
-    } | Copy-Item -Destination $InstallDir -Force
+    Invoke-StagedUpdate $InstallDir $stage ([ref]$keepStage)
 } finally {
-    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-}
-
-if (-not $NoPath) {
-    $userPath = Get-UserPathValue
-    if (-not $userPath) { $userPath = '' }
-    $entries = @($userPath -split ';' | Where-Object { $_ -and $_.Trim() })
-    $alreadyListed = @($entries | Where-Object { $_.TrimEnd('\') -ieq $destBin.TrimEnd('\') })
-    if ($alreadyListed.Count -eq 0) {
-        Set-UserPathValue -NewPath (($entries + $destBin) -join ';')
-        Send-EnvironmentChangeNotification
-        Write-Host "Added $destBin to the user PATH. Open a new terminal to use the rytm command."
-    } else {
-        Write-Host "$destBin is already on the user PATH."
+    if (-not $keepStage) {
+        try { Remove-UpdateStage $InstallDir $stage } catch { Write-Warning "Could not clean up $stage. $_" }
     }
-} else {
-    Write-Host 'Skipping the user PATH edit (-NoPath).'
-}
-
-$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$ultrafastytExe = Join-Path $destBin 'UltraFastYT.exe'
-if (-not (Test-Path -LiteralPath $ultrafastytExe)) {
-    throw "UltraFastYT.exe was not found at $ultrafastytExe"
-}
-
-if (-not $NoStartup) {
-    if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
-    Set-ItemProperty -Path $runKey -Name $RunKeyName -Value ('"{0}"' -f $ultrafastytExe)
-    Write-Host 'Startup registry entry created for UltraFastYT.exe.'
-} else {
-    Remove-ItemProperty -LiteralPath $runKey -Name $RunKeyName -ErrorAction SilentlyContinue
-}
-
-$desktopDir = [Environment]::GetFolderPath('Desktop')
-if ($desktopDir -and -not $NoDesktop) {
-    New-AppShortcut -ShortcutPath (Join-Path $desktopDir 'UltraFastYT.lnk') -TargetPath $ultrafastytExe -WorkingDirectory $destBin
-} elseif (-not $NoDesktop) {
-    Write-Warning 'Desktop folder could not be resolved, desktop shortcut skipped.'
-}
-
-$programsDir = [Environment]::GetFolderPath('Programs')
-if (-not $programsDir -and $env:APPDATA) {
-    $programsDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
-}
-if ($programsDir) {
-    New-Item -ItemType Directory -Path $programsDir -Force | Out-Null
-    New-AppShortcut -ShortcutPath (Join-Path $programsDir 'UltraFastYT.lnk') -TargetPath $ultrafastytExe -WorkingDirectory $destBin
-    $legacyDir = Join-Path $programsDir 'RustYouTubeMusic'
-    Remove-Item -LiteralPath (Join-Path $legacyDir 'UltraFastYT.lnk') -Force -ErrorAction SilentlyContinue
-    if ((Test-Path -LiteralPath $legacyDir -PathType Container) -and
-        -not (Get-ChildItem -LiteralPath $legacyDir -Force | Select-Object -First 1)) {
-        Remove-Item -LiteralPath $legacyDir -Force
-    }
-}
-
-$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustYouTubeMusic'
-if (-not (Test-Path -LiteralPath $uninstallKey)) { New-Item -Path $uninstallKey -Force | Out-Null }
-$registration = @{
-    DisplayName = 'UltraFastYT'
-    DisplayVersion = $Version
-    Publisher = 'yebisu'
-    DisplayIcon = "$ultrafastytExe,0"
-    InstallLocation = $InstallDir
-    UninstallString = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}" -InstallDir "{1}"' -f (Join-Path $InstallDir 'uninstall.ps1'), $InstallDir
-}
-foreach ($name in $registration.Keys) {
-    New-ItemProperty -LiteralPath $uninstallKey -Name $name -Value $registration[$name] -PropertyType String -Force | Out-Null
-}
-foreach ($name in @('NoModify', 'NoRepair')) {
-    New-ItemProperty -LiteralPath $uninstallKey -Name $name -Value 1 -PropertyType DWord -Force | Out-Null
 }
 
 Write-Host "UltraFastYT v$Version installed in $destBin."

@@ -197,20 +197,27 @@ if ($userPath) {
 }
 
 if (Test-Path -LiteralPath $InstallDir -PathType Container) {
-    Push-Location -LiteralPath $root
-    try {
-        for ($attempt = 1; $attempt -le 3; $attempt++) {
-            try {
-                Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction Stop
-                break
-            } catch {
-                if ($attempt -eq 3) { throw }
-                Stop-RunningAppProcesses
-                Start-Sleep -Milliseconds 500
-            }
+    $parentDir = [IO.Path]::GetDirectoryName($InstallDir)
+    $comparison = [StringComparison]::OrdinalIgnoreCase
+    $processDir = [Environment]::CurrentDirectory
+    if ($PWD.Provider.Name -eq 'FileSystem' -and
+        ($PWD.ProviderPath.Equals($InstallDir, $comparison) -or
+         $PWD.ProviderPath.StartsWith("$InstallDir\", $comparison))) {
+        Set-Location -LiteralPath $parentDir -ErrorAction Stop
+    }
+    if ($processDir.Equals($InstallDir, $comparison) -or
+        $processDir.StartsWith("$InstallDir\", $comparison)) {
+        [Environment]::CurrentDirectory = $parentDir
+    }
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction Stop
+            break
+        } catch {
+            if ($attempt -eq 3) { throw }
+            Stop-RunningAppProcesses
+            Start-Sleep -Milliseconds 500
         }
-    } finally {
-        Pop-Location
     }
     Write-Host "Removed $InstallDir."
 }
