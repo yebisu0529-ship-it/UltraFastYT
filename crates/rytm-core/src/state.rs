@@ -193,7 +193,13 @@ impl PlayerEngineState {
             .and_then(|index| self.snapshot.queue.items.get_mut(index))
             .filter(|item| same_id(item))
         {
+            let searchable_changed = item.title != track.title
+                || item.artist != track.artist
+                || item.album != track.album;
             *item = track;
+            if searchable_changed {
+                self.snapshot.queue.revision = self.snapshot.queue.revision.wrapping_add(1);
+            }
             return false;
         }
         self.drop_upcoming_radio();
@@ -2680,5 +2686,40 @@ mod tests {
 
         state.enqueue(track("r2", 10_000));
         assert_eq!(ids(&state), "a a-copy [r1] r1 r2");
+    }
+
+    #[test]
+    fn focus_picked_advances_queue_revision_only_when_searchable_metadata_changes() {
+        let mut state = PlayerEngineState::new(92);
+        let base = Track {
+            id: "same".into(),
+            title: "Original".into(),
+            artist: "Artist A".into(),
+            album: Some("Album 1".into()),
+            duration_ms: 10_000,
+            ..Default::default()
+        };
+        state.play_track(base.clone());
+        let initial_rev = state.snapshot.queue.revision;
+
+        let mut duration_only = base.clone();
+        duration_only.duration_ms = 20_000;
+        assert!(!state.focus_picked(duration_only));
+        assert_eq!(state.snapshot.queue.revision, initial_rev);
+
+        let mut retitled = base.clone();
+        retitled.title = "Updated Title".into();
+        assert!(!state.focus_picked(retitled.clone()));
+        assert_eq!(state.snapshot.queue.revision, initial_rev.wrapping_add(1));
+
+        let mut reartisted = retitled.clone();
+        reartisted.artist = "Artist B".into();
+        assert!(!state.focus_picked(reartisted.clone()));
+        assert_eq!(state.snapshot.queue.revision, initial_rev.wrapping_add(2));
+
+        let mut realbumed = reartisted;
+        realbumed.album = Some("Album 2".into());
+        assert!(!state.focus_picked(realbumed));
+        assert_eq!(state.snapshot.queue.revision, initial_rev.wrapping_add(3));
     }
 }

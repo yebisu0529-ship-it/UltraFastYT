@@ -1035,6 +1035,7 @@ impl StreamResolver {
             }
             req
         };
+        let mut tail_416 = false;
         if let Some(total) = content_length.filter(|&len| len > 65_536) {
             let tail = total - 1;
             let tail_range = format!("bytes={tail}-{tail}");
@@ -1046,6 +1047,7 @@ impl StreamResolver {
             if tail_status != reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
                 return Ok(false);
             }
+            tail_416 = true;
         }
         let resp = build_req("bytes=0-0").send().await?;
         let status = resp.status();
@@ -1058,16 +1060,28 @@ impl StreamResolver {
                 .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_content_range_total);
-            // Keyless device clients without PO tokens often serve the first
-            // 512 KiB-1 MiB with HTTP 206 and return 403 for any later range.
-            if let Some(total) = total.filter(|&len| len > 65_536 && Some(len) != content_length) {
+            if tail_416 {
+                let Some(total) = total.filter(|&len| len > 0 && Some(len) != content_length)
+                else {
+                    return Ok(false);
+                };
+                if total > 65_536 {
+                    let tail = total - 1;
+                    let tail_range = format!("bytes={tail}-{tail}");
+                    let tail_resp = build_req(&tail_range).send().await?;
+                    return Ok(tail_resp.status().is_success());
+                }
+                return Ok(true);
+            }
+            if let Some(total) = total.filter(|&len| len > 65_536) {
                 let tail = total - 1;
                 let tail_range = format!("bytes={tail}-{tail}");
                 let tail_resp = build_req(&tail_range).send().await?;
                 return Ok(tail_resp.status().is_success());
             }
+            return Ok(true);
         }
-        Ok(true)
+        Ok(!tail_416)
     }
 
     /// Probe one direct HTTP(S) candidate before caching a client's catalog so
@@ -4070,6 +4084,67 @@ mod tests {
         );
         assert_eq!(hits.load(Ordering::SeqCst), 6);
 
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn probe_url_reachable_rejects_416_when_fallback_repeats_total_or_omits_length() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let resp = if req.contains("range: bytes=5270356-5270356") {
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nContent-Range: bytes */5270357\r\nConnection: close\r\n\r\n"
+                } else if req.contains("/same-total") {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/5270357\r\nConnection: close\r\n\r\na"
+                } else {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/*\r\nConnection: close\r\n\r\na"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let resolver = StreamResolver::new(ResolverConfig {
+            loopback_only: true,
+            ..ResolverConfig::default()
+        });
+
+        assert!(
+            !resolver
+                .probe_url_reachable(
+                    &format!("http://127.0.0.1:{port}/same-total"),
+                    None,
+                    Some(5_270_357),
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !resolver
+                .probe_url_reachable(
+                    &format!("http://127.0.0.1:{port}/unknown-total"),
+                    None,
+                    Some(5_270_357),
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
         server.await.expect("server");
     }
 

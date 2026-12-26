@@ -815,15 +815,10 @@ impl MusicClient {
             }
             let page = self.post_continuation(&token, visitor.as_deref()).await?;
             let (page_items, cont) = parse_library_playlists_page(&page);
-            let mut added = 0usize;
             for pl in page_items {
                 if seen_ids.insert(pl.id.clone()) {
                     playlists.push(pl);
-                    added += 1;
                 }
-            }
-            if added == 0 {
-                break;
             }
             next_token = cont;
         }
@@ -3924,8 +3919,8 @@ mod tests {
             "continuationContents": { "gridContinuation": {
                 "items": [
                     { "musicTwoRowItemRenderer": {
-                        "title": { "runs": [{ "text": "Playlist Two" }] },
-                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL2" } }
+                        "title": { "runs": [{ "text": "Playlist One Again" }] },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL1" } }
                     } },
                     { "continuationItemRenderer": {
                         "continuationEndpoint": { "continuationCommand": { "token": "tok-3" } }
@@ -3937,15 +3932,15 @@ mod tests {
             "continuationContents": { "gridContinuation": {
                 "items": [
                     { "musicTwoRowItemRenderer": {
-                        "title": { "runs": [{ "text": "Playlist One Again" }] },
-                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL1" } }
-                    } },
-                    { "musicTwoRowItemRenderer": {
-                        "title": { "runs": [{ "text": "Playlist Two Again" }] },
+                        "title": { "runs": [{ "text": "Playlist Two" }] },
                         "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL2" } }
                     } },
+                    { "musicTwoRowItemRenderer": {
+                        "title": { "runs": [{ "text": "Playlist Three" }] },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL3" } }
+                    } },
                     { "continuationItemRenderer": {
-                        "continuationEndpoint": { "continuationCommand": { "token": "tok-4" } }
+                        "continuationEndpoint": { "continuationCommand": { "token": "tok-2" } }
                     } }
                 ]
             } }
@@ -4014,6 +4009,6 @@ mod tests {
             );
         }
         let ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, vec!["VLPL1", "VLPL2"]);
+        assert_eq!(ids, vec!["VLPL1", "VLPL2", "VLPL3"]);
     }
 }

@@ -1065,7 +1065,10 @@
         this.controlsPointerDown = false;
       }, true);
       window.addEventListener("blur", () => this.endHolds());
-      document.addEventListener("visibilitychange", () => this.endHolds());
+      document.addEventListener("visibilitychange", () => {
+        this.endHolds();
+        this.syncAmbientMode();
+      });
       this.reducedMotion?.addEventListener?.("change", () => this.syncAmbientMode());
       RYTM.themes?.onChange?.(() => this.syncAmbientMode());
 
@@ -5794,6 +5797,13 @@
         !this.cornerMiniActive && !this.reducedMotion?.matches && this.isDarkTheme());
       ambient?.classList.toggle("hidden", !active);
       if (!active) {
+        if (this.glowRaf !== null) {
+          cancelAnimationFrame(this.glowRaf);
+          this.glowRaf = null;
+        }
+        return;
+      }
+      if (document.hidden) {
         if (this.glowRaf !== null) {
           cancelAnimationFrame(this.glowRaf);
           this.glowRaf = null;

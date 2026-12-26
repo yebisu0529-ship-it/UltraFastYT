@@ -818,42 +818,61 @@ fn input(
     input
 }
 
-fn should_load_local(store: &AppStore) -> bool {
+fn plan_local_load(store: &AppStore) -> rows::LocalLoadPlan {
     store
         .playlist_search_keys
         .begin_local_load(!store.liked.is_empty() && !store.playlists.is_empty())
 }
 
 fn load_local(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
-    if !should_load_local(&app.store) {
+    let plan = plan_local_load(&app.store);
+    if plan.is_empty() {
         return;
     }
     app.run_backend_with_err(
-        |backend| async move {
-            Ok(tokio::join!(
-                backend.list_liked(),
-                backend.list_playlists(),
-                backend.history()
-            ))
+        move |backend| async move {
+            let library_fut = async {
+                if plan.library {
+                    Some(tokio::join!(backend.list_liked(), backend.list_playlists()))
+                } else {
+                    None
+                }
+            };
+            let history_fut = async {
+                if plan.history {
+                    Some(backend.history().await)
+                } else {
+                    None
+                }
+            };
+            Ok(tokio::join!(library_fut, history_fut))
         },
-        |app, (liked, playlists, history), _| {
-            let all_ok = liked.is_ok() && playlists.is_ok() && history.is_ok();
-            if let Ok(liked) = liked {
-                app.store.liked = liked;
-            }
-            if let Ok(playlists) = playlists {
-                app.store.playlists = playlists;
-            }
-            if let Ok(history) = history {
+        move |app, (library, history), _| {
+            let library_ok = match library {
+                Some((liked, playlists)) => {
+                    let ok = liked.is_ok() && playlists.is_ok();
+                    if let Ok(liked) = liked {
+                        app.store.liked = liked;
+                    }
+                    if let Ok(playlists) = playlists {
+                        app.store.playlists = playlists;
+                    }
+                    ok
+                }
+                None => false,
+            };
+            if let Some(Ok(history)) = history {
                 app.store.history = history;
             }
             let populated = !app.store.liked.is_empty() && !app.store.playlists.is_empty();
             app.store
                 .playlist_search_keys
-                .finish_local_load(all_ok || populated);
+                .finish_local_load(plan, library_ok || populated);
         },
-        |app, _| {
-            app.store.playlist_search_keys.finish_local_load(false);
+        move |app, _| {
+            app.store
+                .playlist_search_keys
+                .finish_local_load(plan, false);
         },
         cx,
     );
@@ -2604,7 +2623,7 @@ mod tests {
     }
 
     #[test]
-    fn local_library_load_skips_populated_store_and_does_not_refetch_empty_libraries() {
+    fn local_library_load_caches_library_and_refreshes_history_independently() {
         let (_rt, mut populated) = test_store();
         populated.liked.push(Track {
             id: "t1".into(),
@@ -2619,17 +2638,70 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         });
-        assert!(!should_load_local(&populated));
+        let first = plan_local_load(&populated);
+        assert_eq!(
+            first,
+            rows::LocalLoadPlan {
+                library: false,
+                history: true,
+            }
+        );
+        assert_eq!(
+            plan_local_load(&populated),
+            rows::LocalLoadPlan {
+                library: false,
+                history: false,
+            }
+        );
+        populated
+            .playlist_search_keys
+            .finish_local_load(first, true);
         populated.liked.clear();
         populated.playlists.clear();
-        assert!(!should_load_local(&populated));
+        assert_eq!(
+            plan_local_load(&populated),
+            rows::LocalLoadPlan {
+                library: false,
+                history: true,
+            }
+        );
 
         let (_rt, empty_user) = test_store();
-        assert!(should_load_local(&empty_user));
-        assert!(!should_load_local(&empty_user));
-        empty_user.playlist_search_keys.finish_local_load(false);
-        assert!(should_load_local(&empty_user));
-        empty_user.playlist_search_keys.finish_local_load(true);
-        assert!(!should_load_local(&empty_user));
+        let initial = plan_local_load(&empty_user);
+        assert_eq!(
+            initial,
+            rows::LocalLoadPlan {
+                library: true,
+                history: true,
+            }
+        );
+        assert_eq!(
+            plan_local_load(&empty_user),
+            rows::LocalLoadPlan {
+                library: false,
+                history: false,
+            }
+        );
+        empty_user
+            .playlist_search_keys
+            .finish_local_load(initial, false);
+        let retry = plan_local_load(&empty_user);
+        assert_eq!(
+            retry,
+            rows::LocalLoadPlan {
+                library: true,
+                history: true,
+            }
+        );
+        empty_user
+            .playlist_search_keys
+            .finish_local_load(retry, true);
+        assert_eq!(
+            plan_local_load(&empty_user),
+            rows::LocalLoadPlan {
+                library: false,
+                history: true,
+            }
+        );
     }
 }

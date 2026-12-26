@@ -734,6 +734,31 @@ test("ambient glow stays around the player on dark themes and stops for light th
   assert.equal(light.hidden("ytAmbient"), true);
 });
 
+test("paused ambient glow pauses while hidden and samples once when visibility returns", async () => {
+  const page = openPage();
+  const video = await page.watch();
+  const drawn = [];
+  page.$("ytGlowCanvas").getContext = () => ({
+    globalAlpha: 1,
+    drawImage: () => drawn.push(video.currentTime)
+  });
+
+  video.pause();
+  page.doc.hidden = true;
+  page.fire(page.doc, "visibilitychange");
+  assert.equal(page.runFrames(), 0, "hidden tab cancels ambient sampling");
+
+  video.currentTime = 42;
+  page.doc.hidden = false;
+  page.fire(page.doc, "visibilitychange");
+  assert.equal(page.runFrames(), 0, "paused sample runs once without rescheduling");
+  assert.deepEqual(drawn, [42], "visibility return refreshes the paused glow sample");
+
+  page.fire(page.doc, "visibilitychange");
+  assert.equal(page.runFrames(), 0);
+  assert.deepEqual(drawn, [42], "unchanged paused frame is not resampled");
+});
+
 test("the wheel over the volume control moves about 10% per notch and adds up 4 px touchpad deltas", async () => {
   const page = openPage();
   const video = await page.watch();

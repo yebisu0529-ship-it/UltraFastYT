@@ -285,14 +285,27 @@ fn track_fields(track: &Track) -> [&str; 3] {
     ]
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LocalLoadPlan {
+    pub(super) library: bool,
+    pub(super) history: bool,
+}
+
+impl LocalLoadPlan {
+    pub(super) fn is_empty(self) -> bool {
+        !self.library && !self.history
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PlaylistSearchKeys {
     playlists: RefCell<Rc<PlaylistKeys>>,
     liked: RefCell<Rc<TrackKeys>>,
     history: RefCell<Rc<TrackKeys>>,
     queue: RefCell<Rc<TrackKeys>>,
-    local_loaded: Cell<bool>,
-    local_loading: Cell<bool>,
+    library_loaded: Cell<bool>,
+    library_loading: Cell<bool>,
+    history_loading: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -356,21 +369,30 @@ fn for_track_slice(slot: &RefCell<Rc<TrackKeys>>, tracks: &[Track]) -> Rc<TrackK
 }
 
 impl PlaylistSearchKeys {
-    pub(super) fn begin_local_load(&self, has_liked_and_playlists: bool) -> bool {
-        if self.local_loaded.get() || self.local_loading.get() || has_liked_and_playlists {
-            if has_liked_and_playlists {
-                self.local_loaded.set(true);
-            }
-            return false;
+    pub(super) fn begin_local_load(&self, has_liked_and_playlists: bool) -> LocalLoadPlan {
+        if has_liked_and_playlists {
+            self.library_loaded.set(true);
         }
-        self.local_loading.set(true);
-        true
+        let library = !self.library_loaded.get() && !self.library_loading.get();
+        if library {
+            self.library_loading.set(true);
+        }
+        let history = !self.history_loading.get();
+        if history {
+            self.history_loading.set(true);
+        }
+        LocalLoadPlan { library, history }
     }
 
-    pub(super) fn finish_local_load(&self, succeeded: bool) {
-        self.local_loading.set(false);
-        if succeeded {
-            self.local_loaded.set(true);
+    pub(super) fn finish_local_load(&self, plan: LocalLoadPlan, library_succeeded: bool) {
+        if plan.library {
+            self.library_loading.set(false);
+            if library_succeeded {
+                self.library_loaded.set(true);
+            }
+        }
+        if plan.history {
+            self.history_loading.set(false);
         }
     }
 

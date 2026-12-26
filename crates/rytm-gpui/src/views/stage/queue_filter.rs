@@ -1387,4 +1387,47 @@ mod tests {
         assert_eq!(hits(&mut core, &items, 7), [0, 1, 2]);
         assert_eq!((core.work.builds, core.work.fingerprints), (2, 1));
     }
+
+    #[test]
+    fn focus_picked_metadata_update_invalidates_queue_filter_stamp() {
+        let mut state = rytm_core::state::PlayerEngineState::new(93);
+        let original = Track {
+            id: "track-1".into(),
+            title: "Original Title".into(),
+            artist: "Original Artist".into(),
+            album: Some("Original Album".into()),
+            duration_ms: 120_000,
+            ..Track::default()
+        };
+        state.play_track(original);
+
+        let mut core = FilterCore::default();
+        core.set_query("updated");
+        assert!(
+            hits(
+                &mut core,
+                &state.snapshot.queue.items,
+                state.snapshot.queue.revision
+            )
+            .is_empty()
+        );
+
+        let updated = Track {
+            id: "track-1".into(),
+            title: "Updated Title".into(),
+            artist: "Updated Artist".into(),
+            album: Some("Updated Album".into()),
+            duration_ms: 120_000,
+            ..Track::default()
+        };
+        assert!(!state.focus_picked(updated));
+        assert_eq!(
+            hits(
+                &mut core,
+                &state.snapshot.queue.items,
+                state.snapshot.queue.revision
+            ),
+            [0]
+        );
+    }
 }

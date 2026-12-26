@@ -196,9 +196,7 @@ impl ArtworkCache {
         let meta = file.metadata().ok()?;
         if meta.len() > (MAX_ARTWORK_ENTRY_BYTES as u64).saturating_add(1024) {
             drop(file);
-            if fs::remove_file(&path).is_ok() {
-                self.index.lock().remove_if_seq(&digest, seen_seq);
-            }
+            self.cleanup_oversized(&digest, seen_seq, &path);
             return None;
         }
         let mut raw = Vec::with_capacity(meta.len() as usize);
@@ -321,8 +319,29 @@ impl ArtworkCache {
                 Err(_) => false,
             };
             if removed_on_disk {
-                self.index.lock().remove(&key);
+                self.index.lock().remove_if_seq(&key, seq);
             }
+        }
+    }
+
+    fn cleanup_oversized(&self, digest: &[u8; 32], seen_seq: u64, path: &Path) {
+        let _guard = self.write_lock.lock();
+        let still_same = self
+            .index
+            .lock()
+            .entries
+            .get(digest)
+            .is_some_and(|e| e.seq == seen_seq);
+        if !still_same {
+            return;
+        }
+        let removed = match fs::remove_file(path) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if removed {
+            self.index.lock().remove_if_seq(digest, seen_seq);
         }
     }
 }
@@ -502,6 +521,33 @@ mod tests {
         assert_eq!(reopened.get("https://img.example/b.png"), None);
         assert_eq!(reopened.index.lock().entries.len(), 1);
         assert_eq!(reopened.index.lock().total_bytes, 31);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_cleanup_preserves_concurrent_replacement_and_clears_stale_entry()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = ArtworkCache::new(dir.path(), 16 * 1024 * 1024)?;
+        let url = "https://img.example/oversized.png";
+        cache.put(url, "image/png", b"initial");
+        let path = cache.entry_path(url);
+        let digest = hash_url_digest(url);
+        let old_seq = cache.index.lock().entries[&digest].seq;
+
+        cache.put(url, "image/webp", b"replacement");
+        cache.cleanup_oversized(&digest, old_seq, &path);
+        assert!(path.exists());
+        assert_eq!(
+            cache.get(url),
+            Some(("image/webp".to_string(), b"replacement".to_vec()))
+        );
+
+        let oversized_len = (MAX_ARTWORK_ENTRY_BYTES as u64) + 2048;
+        fs::File::create(&path)?.set_len(oversized_len)?;
+        assert_eq!(cache.get(url), None);
+        assert!(!path.exists());
+        assert!(!cache.index.lock().entries.contains_key(&digest));
         Ok(())
     }
 }
