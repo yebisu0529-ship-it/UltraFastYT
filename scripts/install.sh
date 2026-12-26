@@ -112,7 +112,21 @@ fi
 
 mkdir -p -- "$support_dir"
 stage=$(mktemp -d "$support_dir/.staging-XXXXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
+backup_dir=
+cleanup() {
+    trap '' HUP INT TERM
+    if [[ -n $backup_dir ]]; then
+        local previous="$backup_dir/previous.app"
+        if [[ -d $previous && ! -L $previous && ! -e $app && ! -L $app ]]; then
+            mv -n -- "$previous" "$app" || true
+        fi
+        if ! rmdir -- "$backup_dir" 2>/dev/null; then
+            printf 'Check the previous application backup at %s before retrying.\n' "$previous" >&2
+        fi
+    fi
+    rm -rf -- "$stage"
+}
+trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 if [[ $local_mode == 0 ]]; then
@@ -208,11 +222,18 @@ PLIST
     mkdir -p -- "$app_dir"
     if [[ -e $app || -L $app ]]; then
         [[ ! -L $app && -f $app/Contents/MacOS/UltraFastYT ]] || fail "Refusing to replace $app."
-        mv -- "$app" "$stage/previous.app"
+        backup_dir=$(mktemp -d "$app_dir/.ultrafastyt-backup-XXXXXXXX")
+        mv -- "$app" "$backup_dir/previous.app"
     fi
-    if ! mv -- "$new_bundle" "$app"; then
-        if [[ -d $stage/previous.app ]]; then mv -- "$stage/previous.app" "$app"; fi
+    if [[ -e $app || -L $app ]] ||
+        ! mv -n -- "$new_bundle" "$app" ||
+        [[ -e $new_bundle || -L $app || ! -f $app/Contents/MacOS/UltraFastYT ]]; then
         fail "Could not install $app."
+    fi
+    if [[ -n $backup_dir ]]; then
+        rm -rf -- "$backup_dir/previous.app"
+        rmdir -- "$backup_dir"
+        backup_dir=
     fi
     if [[ -d $bin_dir/UltraFastYT && ! -L $bin_dir/UltraFastYT ]]; then
         fail "Refusing to replace the directory $bin_dir/UltraFastYT."
@@ -242,6 +263,13 @@ else
     [[ -f $src_bin/UltraFastYT && -f $icon ]] || fail 'The payload must contain UltraFastYT and its SVG icon.'
     [[ ! -d $bin_dir/UltraFastYT ]] || fail "Refusing to replace the directory $bin_dir/UltraFastYT."
     install -m 755 -- "$src_bin/UltraFastYT" "$stage/UltraFastYT"
+    if command -v ldd >/dev/null; then
+        libraries=$(LC_ALL=C ldd "$stage/UltraFastYT" 2>&1 || true)
+        missing_glibc="version [\`'\"]?(GLIBC_[0-9.]+)['\"]? not found"
+        if [[ $libraries =~ $missing_glibc ]]; then
+            fail "Cannot install UltraFastYT: this system's glibc lacks ${BASH_REMATCH[1]}. Use a system with a compatible glibc or build from source."
+        fi
+    fi
     mv -f -- "$stage/UltraFastYT" "$bin_dir/UltraFastYT"
     desktop="$data_home/applications/ultrafastyt.desktop"
     icons="$data_home/icons/hicolor"
@@ -279,9 +307,6 @@ DESKTOP
     fi
     update-desktop-database "$(dirname -- "$desktop")" 2>/dev/null || true
     gtk-update-icon-cache -f -t "$icons" 2>/dev/null || true
-
-    # Started from the menu, a program that lacks a library ends without a word.
-    libraries=$(LC_ALL=C ldd "$bin_dir/UltraFastYT" 2>&1 || true)
 fi
 
 install -m 755 -- "$shim_dir/rytm" "$bin_dir/rytm"
@@ -315,9 +340,7 @@ if [[ $add_path == 1 && :$PATH: != *":$bin_dir:"* ]]; then
 fi
 
 printf 'UltraFastYT installed. Commands: %s\nUninstaller: %s\n' "$bin_dir" "$support_dir/uninstall.sh"
-if [[ $libraries == *': version `GLIBC_'* ]]; then
-    printf '%s\n' 'It cannot start here: this system is older than Ubuntu 22.04 or Debian 12 (glibc 2.35).' >&2
-elif [[ $libraries == *' => not found'* ]]; then
+if [[ $libraries == *' => not found'* ]]; then
     printf 'It cannot start yet, because these libraries are missing: %s\n%s\n' \
         "$(awk '/ => not found/ { print $1 }' <<< "$libraries" | sort -u | tr '\n' ' ')" \
         'On Debian and Ubuntu, this usually helps: sudo apt install libwebkit2gtk-4.1-0 libxkbcommon-x11-0' >&2
