@@ -43,7 +43,7 @@ use crate::{
     http_client::{card_thumbnail_url, hero_cover_url, image_url},
     i18n::{Locale, Text},
     icons::{IconName, icon},
-    state::{PlaybackCommand, YtSearchStatus, YtView},
+    state::{AppStore, PlaybackCommand, YtSearchStatus, YtView},
     theme::RytmThemePalette,
     video::{
         StubVideoEngine, VideoBackendKind, VideoFrame, VideoTelemetry, create_native_video_engine,
@@ -688,7 +688,7 @@ pub(crate) struct CinemaState {
     sleep_latch: SleepLatch,
     countdown_task: Option<gpui::Task<()>>,
     /// The video whose details were asked for while the watch page was not drawing.
-    related_requested: Option<String>,
+    related_requested: Option<u64>,
     /// The related videos are pulled up over the fullscreen video.
     drawer_open: bool,
     drawer_scroll: gpui::ScrollHandle,
@@ -766,13 +766,15 @@ pub fn render(
 
     let view = app.store.yt_view;
     let previous = ui.read(cx).last_view;
+    if should_load_home(&app.store, previous) {
+        load_home(app, &ui, None, cx);
+    }
     if previous != Some(view) {
         ui.update(cx, |ui, _| {
             ui.last_view = Some(view);
             ui.menu = None;
         });
         match view {
-            YtView::Home if app.store.yt_home.is_none() => load_home(app, &ui, None, cx),
             YtView::Subscriptions => load_subscriptions(app, &ui, cx),
             YtView::WatchLater => load_watch_later(app, &ui, cx),
             YtView::Cinema => {
@@ -1068,16 +1070,93 @@ fn pill(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool
         .when(selected, |button| button.primary())
 }
 
+fn home_token_matches(store: &AppStore, token: Option<&str>) -> bool {
+    token.is_none()
+        || store
+            .yt_home
+            .as_ref()
+            .and_then(|page| page.continuation.as_deref())
+            == token
+}
+
+fn should_load_home(store: &AppStore, previous: Option<YtView>) -> bool {
+    store.yt_view == YtView::Home
+        && store.yt_home.is_none()
+        && !store.yt_home_loading
+        && (previous != Some(YtView::Home) || store.yt_home_reload_pending)
+}
+
+fn begin_home(store: &mut AppStore, token: Option<&str>) -> Option<u64> {
+    if store.yt_home_loading || !home_token_matches(store, token) {
+        return None;
+    }
+    store.yt_home_generation = store.yt_home_generation.wrapping_add(1);
+    store.yt_home_loading = true;
+    store.yt_home_reload_pending = false;
+    Some(store.yt_home_generation)
+}
+
+fn finish_home(
+    store: &mut AppStore,
+    generation: u64,
+    hide: bool,
+    token: Option<String>,
+    result: BackendResult<rytm_core::YouTubeHomeData>,
+) {
+    if store.yt_home_generation != generation
+        || store.cinema_hide_shorts != hide
+        || !store.yt_home_loading
+        || !home_token_matches(store, token.as_deref())
+    {
+        return;
+    }
+    store.yt_home_loading = false;
+    let mut page = match result {
+        Ok(page) => page,
+        Err(error) => {
+            store.toast("error", error.to_string());
+            return;
+        }
+    };
+    if let Some(token) = token {
+        let Some(home) = &mut store.yt_home else {
+            return;
+        };
+        let mut seen = home
+            .sections
+            .iter()
+            .flat_map(|section| section.items.iter().map(|item| item.id.clone()))
+            .collect::<HashSet<_>>();
+        for mut section in page.sections.drain(..) {
+            section.items.retain(|item| seen.insert(item.id.clone()));
+            if section.items.is_empty() {
+                continue;
+            }
+            if let Some(previous) = home
+                .sections
+                .iter_mut()
+                .find(|previous| previous.title == section.title)
+            {
+                previous.items.extend(section.items);
+            } else {
+                home.sections.push(section);
+            }
+        }
+        home.continuation = page.continuation.filter(|next| *next != token);
+    } else {
+        store.yt_home = Some(page);
+    }
+}
+
 fn load_home(
     app: &mut UltraFastApp,
     ui: &Entity<CinemaState>,
     continuation: Option<String>,
     cx: &mut Context<UltraFastApp>,
 ) {
-    if app.store.yt_home_loading {
+    let Some(generation) = begin_home(&mut app.store, continuation.as_deref()) else {
         return;
-    }
-    app.store.yt_home_loading = true;
+    };
     let hide = app.store.cinema_hide_shorts;
     let token = continuation.clone();
     ui.update(cx, |ui, _| ui.continuation_attempted = token.clone());
@@ -1088,51 +1167,7 @@ fn load_home(
                 None => backend.youtube_home(hide).await,
             })
         },
-        move |app, result, cx| {
-            if app.store.cinema_hide_shorts != hide {
-                return;
-            }
-            app.store.yt_home_loading = false;
-            let mut page = match result {
-                Ok(page) => page,
-                Err(error) => {
-                    app.store.toast("error", error.to_string());
-                    return;
-                }
-            };
-            if let Some(token) = token {
-                let Some(home) = &mut app.store.yt_home else {
-                    return;
-                };
-                if home.continuation.as_deref() != Some(&token) {
-                    return;
-                }
-                let mut seen = home
-                    .sections
-                    .iter()
-                    .flat_map(|section| section.items.iter().map(|item| item.id.clone()))
-                    .collect::<HashSet<_>>();
-                for mut section in page.sections.drain(..) {
-                    section.items.retain(|item| seen.insert(item.id.clone()));
-                    if section.items.is_empty() {
-                        continue;
-                    }
-                    if let Some(previous) = home
-                        .sections
-                        .iter_mut()
-                        .find(|previous| previous.title == section.title)
-                    {
-                        previous.items.extend(section.items);
-                    } else {
-                        home.sections.push(section);
-                    }
-                }
-                home.continuation = page.continuation.filter(|next| *next != token);
-            } else {
-                app.store.yt_home = Some(page);
-            }
-            cx.notify();
-        },
+        move |app, result, _| finish_home(&mut app.store, generation, hide, token, result),
         cx,
     );
 }
@@ -1288,9 +1323,7 @@ fn home(
         chip.child(icon(IconName::Check).size(px(12.0)))
     })
     .on_click(cx.listener(move |app, _, _, cx| {
-        app.store.cinema_hide_shorts = !app.store.cinema_hide_shorts;
-        app.store.yt_home = None;
-        app.store.yt_home_loading = false;
+        app.store.reset_yt_home(!app.store.cinema_hide_shorts);
         load_home(app, &change, None, cx);
         cx.notify();
     }));
@@ -1372,6 +1405,7 @@ fn home(
     }
     column = column.children(waiting.map(own_line));
 
+    let generation = app.store.yt_home_generation;
     let more = home.continuation.clone().map(|token| {
         let label = app.store.t("Load more", "さらに表示");
         let button_state = ui.clone();
@@ -1389,7 +1423,9 @@ fn home(
             button
         } else {
             pressable(button, label, &palette).on_click(cx.listener(move |app, _, _, cx| {
-                load_home(app, &button_state, Some(button_token.clone()), cx)
+                if app.store.yt_home_generation == generation {
+                    load_home(app, &button_state, Some(button_token.clone()), cx)
+                }
             }))
         };
         // The rest loads by itself once the end of the list comes into view.
@@ -1406,6 +1442,7 @@ fn home(
                                 let _ = entity.update(cx, |app, cx| {
                                     if app.store.axis == AppAxis::YouTube
                                         && app.store.yt_view == YtView::Home
+                                        && app.store.yt_home_generation == generation
                                         && app
                                             .store
                                             .yt_home
@@ -2568,13 +2605,14 @@ fn load_related_off_screen(
         .is_some_and(|details| details.video.id == id);
     if loaded
         || (in_cinema(app) && app.is_effectively_visible())
-        || app.cinema.read(cx).related_requested.as_deref() == Some(id)
+        || app.cinema.read(cx).related_requested == Some(app.store.yt_watch_generation)
     {
         return;
     }
     let id = id.to_owned();
-    app.cinema
-        .update(cx, |ui, _| ui.related_requested = Some(id.clone()));
+    app.cinema.update(cx, |ui, _| {
+        ui.related_requested = Some(app.store.yt_watch_generation)
+    });
     watch_result_in(
         app,
         &id,
@@ -2642,9 +2680,11 @@ fn start_video(
         end_gestures(app, cx);
         app.dispatch(ControlAction::YouTube(YtView::Cinema), window, cx);
         if app.store.playback.status == PlaybackStatus::Paused {
-            app.run_backend(
-                |backend| async move { backend.resume().await },
-                |app, snapshot, _| app.store.set_playback(snapshot),
+            watch_result(
+                app,
+                &video.id,
+                |backend, _| async move { backend.resume().await },
+                playback_arrived,
                 cx,
             );
         }
@@ -2656,7 +2696,7 @@ fn start_video(
     app.store.axis = AppAxis::YouTube;
     app.store.yt_view = YtView::Cinema;
     crate::navigation::follow(&mut app.store);
-    app.store.last_watch_video_id = None;
+    app.store.begin_watch_visit();
     app.store.playback.axis = AppAxis::YouTube;
     app.store.playback.current_track = None;
     app.store.playback.current_video = Some(video.clone());
@@ -2665,8 +2705,10 @@ fn start_video(
     app.store.reset_clock(progress.unwrap_or(0));
     app.store.playback.duration_ms = video.duration_ms;
     cx.notify();
-    app.run_backend(
-        move |backend| {
+    watch_result(
+        app,
+        &requested_id,
+        move |backend, _| {
             let request = PlayRequest {
                 axis: Some(AppAxis::YouTube),
                 video: Some(video),
@@ -2675,11 +2717,7 @@ fn start_video(
             };
             async move { backend.play(request).await }
         },
-        move |app, snapshot, _| {
-            if current_id(app) == Some(requested_id.as_str()) {
-                app.store.set_playback(snapshot);
-            }
-        },
+        playback_arrived,
         cx,
     );
     app.window_focus.focus(window, cx);
@@ -2737,6 +2775,32 @@ fn toggle_subscription(
     );
 }
 
+fn playback_arrived(
+    app: &mut UltraFastApp,
+    result: BackendResult<rytm_core::PlaybackSnapshot>,
+    _: &mut Context<UltraFastApp>,
+) {
+    match result {
+        Ok(snapshot) => app.store.set_playback(snapshot),
+        Err(error) => app.store.toast("error", error.to_string()),
+    }
+}
+
+fn visit_result<T>(
+    store: &AppStore,
+    generation: u64,
+    id: &str,
+    result: BackendResult<T>,
+) -> Option<BackendResult<T>> {
+    (generation == store.yt_watch_generation
+        && store
+            .playback
+            .current_video
+            .as_ref()
+            .is_some_and(|video| video.id == id))
+    .then_some(result)
+}
+
 fn current_id(app: &UltraFastApp) -> Option<&str> {
     app.store
         .playback
@@ -2755,12 +2819,13 @@ fn watch_result<T: Send + 'static, F, Fut>(
     F: FnOnce(Arc<dyn RytmBackend>, String) -> Fut + Send + 'static,
     Fut: Future<Output = BackendResult<T>> + Send + 'static,
 {
+    let generation = app.store.yt_watch_generation;
     let requested = id.to_owned();
     let id = requested.clone();
     app.run_backend(
         move |backend| async move { Ok(operation(backend, id).await) },
         move |app, result, cx| {
-            if current_id(app) == Some(requested.as_str()) {
+            if let Some(result) = visit_result(&app.store, generation, &requested, result) {
                 complete(app, result, cx);
             }
         },
@@ -2781,6 +2846,7 @@ fn watch_result_in<T: Send + 'static, F, Fut>(
     F: FnOnce(Arc<dyn RytmBackend>, String) -> Fut + Send + 'static,
     Fut: Future<Output = BackendResult<T>> + Send + 'static,
 {
+    let generation = app.store.yt_watch_generation;
     let requested = id.to_owned();
     let id = requested.clone();
     let job = app
@@ -2790,7 +2856,7 @@ fn watch_result_in<T: Send + 'static, F, Fut>(
         let Ok(result) = job.await else { return };
         let _ = cx.update(|window, cx| {
             view.update(cx, |app, cx| {
-                if current_id(app) == Some(requested.as_str()) {
+                if let Some(result) = visit_result(&app.store, generation, &requested, result) {
                     complete(app, result, window, cx);
                     cx.notify();
                 }
@@ -2871,6 +2937,26 @@ fn load_watch(
     );
 }
 
+fn finish_streams(
+    store: &mut AppStore,
+    ui: &mut CinemaState,
+    result: BackendResult<rytm_core::VideoStreamCatalog>,
+) {
+    store.yt_watch_loading = false;
+    match result {
+        Ok(streams) => {
+            store.yt_streams = Some(streams);
+            ui.streams_error = None;
+        }
+        Err(error) => {
+            ui.streams_error = Some(match error {
+                BackendError::Upstream(message) => message,
+                other => other.to_string(),
+            });
+        }
+    }
+}
+
 fn load_streams(
     app: &mut UltraFastApp,
     ui: &Entity<CinemaState>,
@@ -2884,17 +2970,7 @@ fn load_streams(
         id,
         |backend, id| async move { backend.youtube_streams(id).await },
         move |app, result, cx| {
-            app.store.yt_watch_loading = false;
-            match result {
-                Ok(streams) => app.store.yt_streams = Some(streams),
-                Err(error) => {
-                    let message = match error {
-                        BackendError::Upstream(message) => message,
-                        other => other.to_string(),
-                    };
-                    state.update(cx, |ui, _| ui.streams_error = Some(message));
-                }
-            }
+            state.update(cx, |ui, _| finish_streams(&mut app.store, ui, result));
         },
         cx,
     );
@@ -4108,6 +4184,7 @@ fn volume_icon(percent: u8, muted: bool) -> BezelIcon {
 }
 
 fn toggle_mute(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    let Some(id) = current_id(app) else { return };
     let mute = !app.store.playback.muted;
     // Muting reads as 0%. Unmuting reads as the level that comes back.
     let percent = if mute {
@@ -4121,9 +4198,11 @@ fn toggle_mute(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
         Some(format!("{percent}%").into()),
         cx,
     );
-    app.run_backend(
-        move |backend| async move { backend.set_volume(None, Some(mute), None).await },
-        |app, snapshot, _| app.store.set_playback(snapshot),
+    watch_result(
+        app,
+        id,
+        move |backend, _| async move { backend.set_volume(None, Some(mute), None).await },
+        playback_arrived,
         cx,
     );
 }
@@ -4190,7 +4269,7 @@ fn caption_language<'a>(tracks: &'a [rytm_core::CaptionTrack], preferred: &str) 
 fn toggle_video_loop(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
     let duration = app.store.playback.duration_ms;
     let current = app.store.playback.ab_loop;
-    if duration == 0 || current_id(app).is_none() {
+    let Some(id) = current_id(app).filter(|_| duration != 0) else {
         app.store.toast(
             "info",
             app.store.t(
@@ -4200,7 +4279,7 @@ fn toggle_video_loop(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
         );
         cx.notify();
         return;
-    }
+    };
     if current.is_some_and(|range| range != (0, duration)) {
         app.store.toast(
             "info",
@@ -4213,10 +4292,16 @@ fn toggle_video_loop(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
         return;
     }
     let clear = current.is_some();
-    app.run_backend(
-        move |backend| async move { backend.set_ab_loop(Some(0), Some(duration), clear).await },
-        move |app, snapshot, _| {
-            app.store.set_playback(snapshot);
+    watch_result(
+        app,
+        id,
+        move |backend, _| async move { backend.set_ab_loop(Some(0), Some(duration), clear).await },
+        move |app, result, cx| {
+            let success = result.is_ok();
+            playback_arrived(app, result, cx);
+            if !success {
+                return;
+            }
             let label = if clear {
                 app.store
                     .t("Video loop off", "動画のリピートを解除しました")
@@ -7110,6 +7195,207 @@ fn views_label(locale: crate::i18n::Locale, text: &str) -> String {
         crate::i18n::Locale::Ja => format!("{grouped} 回視聴"),
         crate::i18n::Locale::En if count == 1 => "1 view".to_owned(),
         crate::i18n::Locale::En => format!("{grouped} views"),
+    }
+}
+
+#[cfg(test)]
+mod response_order_tests {
+    use super::*;
+    use crate::state::tests::{test_store, video_snapshot};
+    use rytm_core::{VideoStreamCatalog, YouTubeHomeData};
+
+    fn page(next: &str) -> YouTubeHomeData {
+        YouTubeHomeData {
+            continuation: Some(next.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shorts_settings_change_reloads_visible_home_once_even_on_failure() {
+        let (_rt, mut store) = test_store();
+        store.yt_view = YtView::Home;
+        let previous = Some(YtView::Home);
+        store.yt_home = Some(page("old"));
+        let mut config = store.config.clone();
+        config.hide_shorts = !config.hide_shorts;
+        let hide = config.hide_shorts;
+        store.set_config(config.clone());
+        assert!(should_load_home(&store, previous));
+        let generation = begin_home(&mut store, None).unwrap();
+        store.set_config(config);
+        assert!(!should_load_home(&store, previous));
+        finish_home(
+            &mut store,
+            generation,
+            hide,
+            None,
+            Err(BackendError::Upstream("offline".into())),
+        );
+        assert!(!store.yt_home_loading);
+        assert!(!should_load_home(&store, previous));
+        assert!(should_load_home(&store, Some(YtView::Subscriptions)));
+    }
+
+    #[test]
+    fn watch_a_b_a_rejects_old_mute_and_loop_snapshots() {
+        let (_rt, mut store) = test_store();
+        store.set_playback(video_snapshot());
+        let old = store.yt_watch_generation;
+        let mut b = video_snapshot();
+        b.current_video.as_mut().unwrap().id = "v2".into();
+        store.set_playback(b);
+        let mut resumed = video_snapshot();
+        resumed.position_ms = 25_000;
+        resumed.status = rytm_core::PlaybackStatus::Paused;
+        store.set_playback(resumed);
+        let mut mute = video_snapshot();
+        mute.muted = true;
+        let mut repeat = video_snapshot();
+        repeat.ab_loop = Some((0, repeat.duration_ms));
+        for snapshot in [mute, repeat] {
+            if let Some(Ok(snapshot)) = visit_result(&store, old, "v1", Ok(snapshot)) {
+                store.set_playback(snapshot);
+            }
+            assert_eq!(store.playback.position_ms, 25_000);
+            assert_eq!(store.playback.status, rytm_core::PlaybackStatus::Paused);
+            assert!(!store.playback.muted);
+            assert_eq!(store.playback.ab_loop, None);
+        }
+    }
+
+    #[test]
+    fn home_off_on_off_preserves_new_loading_content_and_errors() {
+        let (_rt, mut store) = test_store();
+        for fail in [false, true] {
+            store.reset_yt_home(false);
+            let old = begin_home(&mut store, None).unwrap();
+            store.reset_yt_home(true);
+            let middle = begin_home(&mut store, None).unwrap();
+            store.reset_yt_home(false);
+            let new = begin_home(&mut store, None).unwrap();
+            let stale = |store: &mut AppStore| {
+                finish_home(store, old, false, None, Ok(page("old")));
+                finish_home(
+                    store,
+                    old,
+                    false,
+                    None,
+                    Err(BackendError::Upstream("old".into())),
+                );
+                finish_home(store, middle, true, None, Ok(page("middle")));
+            };
+            stale(&mut store);
+            assert!(store.yt_home_loading);
+            assert!(store.yt_home.is_none() && store.toasts.is_empty());
+            let result = if fail {
+                Err(BackendError::Upstream("new".into()))
+            } else {
+                Ok(page("new"))
+            };
+            finish_home(&mut store, new, false, None, result);
+            stale(&mut store);
+            assert!(!store.yt_home_loading);
+            assert_eq!(store.yt_home, (!fail).then(|| page("new")));
+            assert_eq!(store.toasts.len(), usize::from(fail));
+            if fail {
+                assert!(store.toasts[0].message.contains("new"));
+            }
+        }
+    }
+
+    #[test]
+    fn continuation_reused_by_a_new_home_cannot_accept_the_old_page() {
+        let (_rt, mut store) = test_store();
+        store.reset_yt_home(false);
+        store.yt_home = Some(page("same"));
+        let old = begin_home(&mut store, Some("same")).unwrap();
+        store.reset_yt_home(true);
+        store.reset_yt_home(false);
+        store.yt_home = Some(page("same"));
+        assert!(begin_home(&mut store, Some("wrong")).is_none());
+        let new = begin_home(&mut store, Some("same")).unwrap();
+        finish_home(
+            &mut store,
+            new,
+            false,
+            Some("wrong".into()),
+            Err(BackendError::Upstream("wrong".into())),
+        );
+        assert!(store.yt_home_loading && store.toasts.is_empty());
+        finish_home(&mut store, old, false, Some("same".into()), Ok(page("old")));
+        assert!(store.yt_home_loading);
+        assert_eq!(store.yt_home, Some(page("same")));
+        finish_home(
+            &mut store,
+            new,
+            false,
+            Some("same".into()),
+            Ok(page("next")),
+        );
+        finish_home(
+            &mut store,
+            old,
+            false,
+            Some("same".into()),
+            Err(BackendError::Upstream("old".into())),
+        );
+        assert_eq!(store.yt_home, Some(page("next")));
+        assert!(!store.yt_home_loading && store.toasts.is_empty());
+    }
+
+    #[test]
+    fn watch_a_b_a_rejects_old_streams_and_errors_before_and_after_completion() {
+        let (_rt, mut store) = test_store();
+        let mut ui = CinemaState::default();
+        let mut b = video_snapshot();
+        b.current_video.as_mut().unwrap().id = "v2".into();
+        store.set_playback(video_snapshot());
+        let old = store.yt_watch_generation;
+        store.set_playback(b);
+        store.set_playback(video_snapshot());
+        let new = store.yt_watch_generation;
+        store.set_playback(video_snapshot());
+        let deliver = |store: &mut AppStore, ui: &mut CinemaState, generation, result| {
+            if let Some(result) = visit_result(store, generation, "v1", result) {
+                finish_streams(store, ui, result);
+            }
+        };
+        let streams = |expires_in_secs| VideoStreamCatalog {
+            video_id: "v1".into(),
+            expires_in_secs,
+            ..Default::default()
+        };
+        for fail in [false, true] {
+            store.yt_watch_loading = true;
+            store.yt_streams = None;
+            ui.streams_error = None;
+            for pending in [true, false] {
+                deliver(&mut store, &mut ui, old, Ok(streams(1)));
+                deliver(
+                    &mut store,
+                    &mut ui,
+                    old,
+                    Err(BackendError::Upstream("old".into())),
+                );
+                assert_eq!(store.yt_watch_loading, pending);
+                assert_eq!(store.yt_streams, (!pending && !fail).then(|| streams(2)));
+                assert_eq!(
+                    ui.streams_error.as_deref(),
+                    (!pending && fail).then_some("new")
+                );
+                if pending {
+                    let result = if fail {
+                        Err(BackendError::Upstream("new".into()))
+                    } else {
+                        Ok(streams(2))
+                    };
+                    deliver(&mut store, &mut ui, new, result);
+                }
+            }
+        }
+        store.begin_watch_visit();
+        assert!(visit_result(&store, new, "v1", Ok(video_snapshot())).is_none());
     }
 }
 

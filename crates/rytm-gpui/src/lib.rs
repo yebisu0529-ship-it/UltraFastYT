@@ -466,8 +466,7 @@ struct Integrations {
     wake_guard: WakeGuard,
     #[cfg(windows)]
     artwork_cache: Option<Arc<rytm_db::ArtworkCache>>,
-    metadata: SmtcMetadata,
-    smtc_metadata_retry_after: Option<Instant>,
+    metadata: SmtcSync,
     last_status: PlaybackStatus,
     last_smtc_push: Instant,
     tray_locale: TrayLocale,
@@ -497,8 +496,7 @@ impl Integrations {
             wake_guard: WakeGuard::new(),
             #[cfg(windows)]
             artwork_cache,
-            metadata: SmtcMetadata::default(),
-            smtc_metadata_retry_after: None,
+            metadata: SmtcSync::default(),
             last_status: PlaybackStatus::Stopped,
             last_smtc_push: Instant::now(),
             tray_locale,
@@ -629,28 +627,15 @@ impl Integrations {
                 self.last_status = app.store.playback.status.clone();
                 self.last_smtc_push = Instant::now();
                 let metadata = media_metadata(&app.store.playback);
-                sync_smtc_metadata(
-                    &mut self.metadata,
-                    &mut self.smtc_metadata_retry_after,
-                    &metadata,
-                    Instant::now(),
-                    |next| {
-                        #[cfg(windows)]
-                        {
-                            let mut with_art = next.clone();
-                            if let Some(cover) = next.cover_url.as_deref()
-                                && let Some(cache) = artwork_cache
-                            {
-                                with_art.artwork_png = load_smtc_artwork_bytes(cache, cover);
-                            }
-                            smtc.set_metadata(&with_art)
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            smtc.set_metadata(next)
-                        }
-                    },
-                );
+                #[cfg(windows)]
+                let loader =
+                    artwork_cache.map(|cache| move |url: &str| load_smtc_artwork_bytes(cache, url));
+                #[cfg(not(windows))]
+                let loader: Option<fn(&str) -> Option<Vec<u8>>> = None;
+                self.metadata
+                    .sync(metadata, Instant::now(), loader, |next| {
+                        smtc.set_metadata(next)
+                    });
                 if self.last_status == PlaybackStatus::Stopped {
                     let _ = smtc.set_stopped();
                 } else {
@@ -662,27 +647,51 @@ impl Integrations {
     }
 }
 
-fn sync_smtc_metadata<E: std::fmt::Display>(
-    cached: &mut SmtcMetadata,
-    retry_after: &mut Option<Instant>,
-    next: &SmtcMetadata,
-    now: Instant,
-    set_metadata: impl FnOnce(&SmtcMetadata) -> Result<(), E>,
-) {
-    if *cached == *next {
-        return;
-    }
-    if retry_after.is_some_and(|until| now < until) {
-        return;
-    }
-    match set_metadata(next) {
-        Ok(()) => {
-            *cached = next.clone();
-            *retry_after = None;
+#[derive(Default)]
+struct SmtcSync {
+    published: SmtcMetadata,
+    retry_after: Option<Instant>,
+    artwork_probe_at: Option<Instant>,
+}
+
+impl SmtcSync {
+    fn sync<E: std::fmt::Display>(
+        &mut self,
+        mut next: SmtcMetadata,
+        now: Instant,
+        load: Option<impl FnOnce(&str) -> Option<Vec<u8>>>,
+        set_metadata: impl FnOnce(&SmtcMetadata) -> Result<(), E>,
+    ) {
+        let unchanged = self.published == next;
+        let already_published = unchanged && self.retry_after.is_none();
+        if already_published && !self.artwork_probe_at.is_some_and(|at| now >= at) {
+            return;
         }
-        Err(err) => {
-            tracing::debug!(%err, "failed to update SMTC metadata; retrying after backoff");
-            *retry_after = Some(now + Duration::from_secs(2));
+        if self.retry_after.is_some_and(|until| now < until) {
+            return;
+        }
+        let mut probe_at = None;
+        if let (Some(url), Some(load)) = (next.cover_url.as_deref(), load) {
+            next.artwork_png = load(url).filter(|bytes| !bytes.is_empty());
+            if next.artwork_png.is_none() {
+                probe_at = Some(now + Duration::from_secs(5));
+                if already_published {
+                    self.artwork_probe_at = probe_at;
+                    return;
+                }
+            }
+        }
+        match set_metadata(&next) {
+            Ok(()) => {
+                next.artwork_png = None;
+                self.published = next;
+                self.artwork_probe_at = probe_at;
+                self.retry_after = None;
+            }
+            Err(err) => {
+                tracing::debug!(%err, "failed to update SMTC metadata; retrying after backoff");
+                self.retry_after = Some(now + Duration::from_secs(2));
+            }
         }
     }
 }
@@ -814,7 +823,7 @@ fn init_tray_platform() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{RectF32, clamp_window_rect, sync_smtc_metadata};
+    use super::{RectF32, SmtcSync, clamp_window_rect};
     use rytm_win::SmtcMetadata;
     use std::time::{Duration, Instant};
 
@@ -891,9 +900,114 @@ mod tests {
     }
 
     #[test]
+    fn sync_smtc_metadata_adds_late_art_once_and_limits_cache_reads() {
+        let mut sync = SmtcSync::default();
+        let start = Instant::now();
+        let track = SmtcMetadata {
+            title: "A".into(),
+            cover_url: Some("cover-a".into()),
+            ..Default::default()
+        };
+        let mut reads = Vec::new();
+        let mut sent = Vec::new();
+        for sec in 0..=20 {
+            sync.sync(
+                track.clone(),
+                start + Duration::from_secs(sec),
+                Some(|url: &str| {
+                    assert_eq!(url, "cover-a");
+                    reads.push(sec);
+                    (sec >= 6).then_some(vec![1])
+                }),
+                |msg| {
+                    sent.push(msg.clone());
+                    Ok::<_, &str>(())
+                },
+            );
+        }
+        assert_eq!(reads, [0, 5, 10]);
+        let mut enriched = track.clone();
+        enriched.artwork_png = Some(vec![1]);
+        assert_eq!(sent, [track, enriched]);
+    }
+
+    #[test]
+    fn sync_smtc_metadata_retries_late_art_and_switches_covers() {
+        let mut sync = SmtcSync::default();
+        let start = Instant::now();
+        let mut attempts = Vec::new();
+        for (sec, cover) in [
+            (0, "a"),
+            (5, "a"),
+            (6, "a"),
+            (7, "a"),
+            (8, "b"),
+            (13, "c"),
+            (18, "c"),
+        ] {
+            let track = SmtcMetadata {
+                title: cover.into(),
+                cover_url: Some(cover.into()),
+                ..Default::default()
+            };
+            sync.sync(
+                track,
+                start + Duration::from_secs(sec),
+                Some(|url: &str| {
+                    assert_eq!(url, cover);
+                    (sec >= 5 && sec != 8).then(|| url.as_bytes().to_vec())
+                }),
+                |msg| {
+                    assert_eq!(msg.cover_url.as_deref(), Some(cover));
+                    attempts.push((sec, msg.artwork_png.clone()));
+                    if sec == 5 { Err("failed") } else { Ok(()) }
+                },
+            );
+        }
+        assert_eq!(
+            attempts,
+            [
+                (0, None),
+                (5, Some(vec![b'a'])),
+                (7, Some(vec![b'a'])),
+                (8, None),
+                (13, Some(vec![b'c'])),
+            ]
+        );
+    }
+
+    #[test]
+    fn sync_smtc_republishes_removed_cover_after_partial_windows_update() {
+        let mut sync = SmtcSync::default();
+        let start = Instant::now();
+        let mut attempts = Vec::new();
+        for (sec, cover) in [(0, None), (1, Some("b")), (2, None), (3, None), (4, None)] {
+            sync.sync(
+                SmtcMetadata {
+                    title: "Track".into(),
+                    cover_url: cover.map(str::to_owned),
+                    ..Default::default()
+                },
+                start + Duration::from_secs(sec),
+                Some(|_: &str| Some(vec![1])),
+                |msg| {
+                    attempts.push((sec, msg.artwork_png.clone()));
+                    if sec == 1 {
+                        Err("Update failed")
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+        }
+        assert_eq!(attempts, [(0, None), (1, Some(vec![1])), (3, None)]);
+        assert!(sync.retry_after.is_none());
+    }
+
+    #[test]
     fn sync_smtc_metadata_retains_prior_state_and_sets_backoff_on_error() {
-        let mut cached = SmtcMetadata::default();
-        let mut retry_after = None;
+        let mut sync = SmtcSync::default();
+        let loader: Option<fn(&str) -> Option<Vec<u8>>> = None;
         let next = SmtcMetadata {
             title: "Track A".into(),
             artist: Some("Artist A".into()),
@@ -901,16 +1015,15 @@ mod tests {
         };
         let t0 = Instant::now();
 
-        sync_smtc_metadata(&mut cached, &mut retry_after, &next, t0, |_| Err("boom"));
-        assert_eq!(cached, SmtcMetadata::default());
-        assert!(retry_after.is_some());
+        sync.sync(next.clone(), t0, loader, |_| Err("boom"));
+        assert_eq!(sync.published, SmtcMetadata::default());
+        assert!(sync.retry_after.is_some());
 
         let mut called_during_backoff = false;
-        sync_smtc_metadata(
-            &mut cached,
-            &mut retry_after,
-            &next,
+        sync.sync(
+            next.clone(),
             t0 + Duration::from_millis(500),
+            loader,
             |_| {
                 called_during_backoff = true;
                 Ok::<(), &str>(())
@@ -918,15 +1031,11 @@ mod tests {
         );
         assert!(!called_during_backoff);
 
-        sync_smtc_metadata(
-            &mut cached,
-            &mut retry_after,
-            &next,
-            t0 + Duration::from_secs(3),
-            |_| Ok::<(), &str>(()),
-        );
-        assert_eq!(cached, next);
-        assert!(retry_after.is_none());
+        sync.sync(next.clone(), t0 + Duration::from_secs(3), loader, |_| {
+            Ok::<(), &str>(())
+        });
+        assert_eq!(sync.published, next);
+        assert!(sync.retry_after.is_none());
     }
 
     #[test]

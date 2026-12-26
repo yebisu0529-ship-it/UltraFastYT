@@ -896,6 +896,9 @@ pub struct AppStore {
     pub explore_loading: bool,
     pub discover_loading: bool,
     pub library_loading: bool,
+    pub(crate) yt_home_generation: u64,
+    pub(crate) yt_home_reload_pending: bool,
+    pub(crate) yt_watch_generation: u64,
     pub yt_home_loading: bool,
     pub yt_watch_loading: bool,
     pub lyrics_loading_for: Option<String>,
@@ -1087,6 +1090,9 @@ impl AppStore {
             explore_loading: false,
             discover_loading: false,
             library_loading: false,
+            yt_home_generation: 0,
+            yt_home_reload_pending: false,
+            yt_watch_generation: 0,
             yt_home_loading: false,
             yt_watch_loading: false,
             lyrics_loading_for: None,
@@ -1719,7 +1725,24 @@ impl AppStore {
             .playlist(self.remote_context())
     }
 
+    pub(crate) fn reset_yt_home(&mut self, hide_shorts: bool) {
+        self.cinema_hide_shorts = hide_shorts;
+        self.yt_home_generation = self.yt_home_generation.wrapping_add(1);
+        self.yt_home_reload_pending = true;
+        self.yt_home_loading = false;
+        self.yt_home = None;
+    }
+
+    pub(crate) fn begin_watch_visit(&mut self) {
+        self.yt_watch_generation = self.yt_watch_generation.wrapping_add(1);
+        self.last_watch_video_id = None;
+        self.yt_watch_loading = false;
+    }
+
     pub fn set_config(&mut self, config: AppConfig) {
+        if self.config.hide_shorts != config.hide_shorts {
+            self.reset_yt_home(config.hide_shorts);
+        }
         let old = &self.config.talk_translate;
         let new = &config.talk_translate;
         if old.endpoint != new.endpoint
@@ -1810,7 +1833,7 @@ impl AppStore {
         }
         if media_changed {
             self.cinema_caption_generation = self.cinema_caption_generation.wrapping_add(1);
-            self.last_watch_video_id = None;
+            self.begin_watch_visit();
             self.lyrics = None;
             self.lyrics_generation = self.lyrics_generation.wrapping_add(1);
             self.lyrics_loading_for = None;

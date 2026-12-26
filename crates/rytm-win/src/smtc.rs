@@ -74,6 +74,13 @@ pub struct SmtcMetadata {
     pub duration_ms: Option<u64>,
 }
 
+#[cfg(feature = "desktop")]
+impl SmtcMetadata {
+    fn cached_artwork(&self) -> Option<&[u8]> {
+        self.artwork_png.as_deref().filter(|bytes| !bytes.is_empty())
+    }
+}
+
 /// Owns the souvlaki media controls and the inbound event queue.
 #[cfg(feature = "desktop")]
 pub struct SmtcController {
@@ -172,10 +179,8 @@ impl SmtcController {
             .map_err(|e| WinError::Smtc(format!("updating metadata failed: {e}")))?;
 
         #[cfg(windows)]
-        if let Some(hwnd_raw) = self.hwnd_raw.filter(|&raw| raw != 0)
-            && let Err(err) = apply_windows_smtc_extras(hwnd_raw, metadata)
-        {
-            tracing::debug!(%err, "WinRT SMTC extended metadata update failed");
+        if let Some(hwnd_raw) = self.hwnd_raw.filter(|&raw| raw != 0) {
+            finish_windows_metadata(metadata, apply_windows_smtc_extras(hwnd_raw, metadata))?;
         }
 
         Ok(())
@@ -278,6 +283,22 @@ impl SmtcController {
 }
 
 #[cfg(all(feature = "desktop", windows))]
+fn finish_windows_metadata(
+    metadata: &SmtcMetadata,
+    result: windows_core::Result<()>,
+) -> WinResult<()> {
+    if let Err(err) = result {
+        if metadata.cached_artwork().is_some() {
+            return Err(WinError::Smtc(format!(
+                "updating WinRT thumbnail failed: {err}"
+            )));
+        }
+        tracing::debug!(%err, "WinRT SMTC extended metadata update failed");
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "desktop", windows))]
 fn apply_windows_smtc_extras(hwnd_raw: isize, metadata: &SmtcMetadata) -> windows_core::Result<()> {
     use windows::{
         Media::{MediaPlaybackType, SystemMediaTransportControls},
@@ -320,11 +341,7 @@ fn apply_windows_smtc_extras(hwnd_raw: isize, metadata: &SmtcMetadata) -> window
         updated = true;
     }
 
-    if let Some(png_bytes) = metadata
-        .artwork_png
-        .as_deref()
-        .filter(|bytes| !bytes.is_empty())
-    {
+    if let Some(png_bytes) = metadata.cached_artwork() {
         let stream = InMemoryRandomAccessStream::new()?;
         let writer = DataWriter::CreateDataWriter(&stream)?;
         writer.WriteBytes(png_bytes)?;
@@ -335,6 +352,11 @@ fn apply_windows_smtc_extras(hwnd_raw: isize, metadata: &SmtcMetadata) -> window
         let thumb = RandomAccessStreamReference::CreateFromStream(&stream)?;
         updater.SetThumbnail(&thumb)?;
         updated = true;
+    } else if metadata.cover_url.is_none() {
+        match updater.SetThumbnail(None) {
+            Ok(()) => updated = true,
+            Err(err) => tracing::debug!(%err, "clearing WinRT thumbnail failed"),
+        }
     }
 
     if updated {
@@ -348,7 +370,7 @@ fn souvlaki_cover_url_for_platform(
     metadata: &SmtcMetadata,
     windows_upload_supported: bool,
 ) -> Option<&str> {
-    if windows_upload_supported && metadata.artwork_png.is_some() {
+    if windows_upload_supported && metadata.cached_artwork().is_some() {
         None
     } else {
         metadata.cover_url.as_deref()
@@ -358,6 +380,27 @@ fn souvlaki_cover_url_for_platform(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(all(feature = "desktop", windows))]
+    fn smtc_only_retries_extended_update_failures_for_cached_art() {
+        let mut metadata = SmtcMetadata::default();
+        let failure = || Err(windows_core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+        assert!(finish_windows_metadata(&metadata, failure()).is_ok());
+        metadata.cover_url = Some("cover".into());
+        metadata.artwork_png = Some(Vec::new());
+        assert_eq!(
+            souvlaki_cover_url_for_platform(&metadata, true),
+            Some("cover")
+        );
+        assert!(finish_windows_metadata(&metadata, failure()).is_ok());
+        metadata.artwork_png = Some(vec![1]);
+        assert!(matches!(
+            finish_windows_metadata(&metadata, failure()),
+            Err(WinError::Smtc(_))
+        ));
+        assert!(finish_windows_metadata(&metadata, Ok(())).is_ok());
+    }
 
     #[test]
     #[cfg(feature = "desktop")]

@@ -754,6 +754,11 @@ impl NativeVideoEngine for HybridVideoEngine {
             && let Some(ffmpeg) = &mut self.ffmpeg
         {
             // The picture may be small because the decoder could not keep up with the old speed.
+            if ffmpeg.downscale_fallback
+                && let Some(decoder) = &mut ffmpeg.decoder
+            {
+                decoder.restore_full_size = !exceeds_720p(decoder.dimensions);
+            }
             ffmpeg.downscale_fallback = false;
             ffmpeg.consecutive_reseeks = 0;
         }
@@ -1124,6 +1129,7 @@ struct Decoder {
     receiver: Option<mpsc::Receiver<RawFrame>>,
     reader: Option<JoinHandle<()>>,
     dimensions: (u32, u32),
+    restore_full_size: bool,
     started: Instant,
     first_frame_at: Option<Instant>,
     exhausted: bool,
@@ -1266,6 +1272,7 @@ impl Decoder {
             receiver: Some(receiver),
             reader: Some(reader),
             dimensions,
+            restore_full_size: false,
             started: Instant::now(),
             first_frame_at: None,
             exhausted: false,
@@ -1305,9 +1312,13 @@ impl Drop for Decoder {
     }
 }
 
+fn exceeds_720p((width, height): (u32, u32)) -> bool {
+    width > 1280 || height > 720
+}
+
 fn cap_dimensions_720p(dimensions: (u32, u32)) -> (u32, u32) {
     let (w, h) = dimensions;
-    if w == 0 || h == 0 || (w <= 1280 && h <= 720) {
+    if w == 0 || h == 0 || !exceeds_720p(dimensions) {
         return dimensions;
     }
     let scale = (1280.0 / f64::from(w)).min(720.0 / f64::from(h));
@@ -1435,7 +1446,9 @@ impl FfmpegFrameBackend {
         self.failed_resize != Some(target)
             && self.decoder.as_ref().is_some_and(|decoder| {
                 let (width, height) = decoder.dimensions;
-                width.abs_diff(target.0) >= 128 || height.abs_diff(target.1) >= 128
+                width.abs_diff(target.0) >= 128
+                    || height.abs_diff(target.1) >= 128
+                    || (decoder.restore_full_size && exceeds_720p(target))
             })
     }
 
@@ -1460,7 +1473,7 @@ impl FfmpegFrameBackend {
             return None;
         }
         self.consecutive_reseeks = self.consecutive_reseeks.saturating_add(1);
-        if self.consecutive_reseeks >= 2 && (dimensions.0 > 1280 || dimensions.1 > 720) {
+        if self.consecutive_reseeks >= 2 && exceeds_720p(dimensions) {
             self.downscale_fallback = true;
         }
         Some(self.target_dimensions(dimensions))
@@ -3135,6 +3148,7 @@ mod tests {
                 receiver: Some(rx),
                 reader: None,
                 dimensions,
+                restore_full_size: false,
                 started,
                 first_frame_at: None,
                 exhausted: false,
@@ -3183,6 +3197,39 @@ mod tests {
             assert_eq!(backend.target_dimensions(dimensions), target);
         }
         Ok(())
+    }
+
+    #[test]
+    fn speed_change_restores_a_capped_decoder_below_the_resize_threshold() {
+        let bounds = Bounds::new(
+            gpui::point(gpui::px(0.0), gpui::px(0.0)),
+            gpui::size(gpui::px(1366.0), gpui::px(768.0)),
+        );
+        let dimensions = decode_size(&format(137, 1080, 30, false), bounds, 1.0);
+        assert_eq!(dimensions, (1364, 768));
+        let mut engine = test_engine();
+        engine.set_speed(2.0);
+        let mut backend = FfmpegFrameBackend::new(PathBuf::new());
+        let now = Instant::now();
+        backend.reseek_dimensions(dimensions, now);
+        let capped = backend.reseek_dimensions(dimensions, now).unwrap();
+        assert_eq!(capped, (1278, 720));
+        let (_tx, active) = test_decoder(now, capped);
+        backend.decoder = Some(active);
+        assert!(!backend.needs_resize(dimensions));
+        engine.ffmpeg = Some(backend);
+        engine.set_speed(1.0);
+        let backend = engine.ffmpeg.as_mut().unwrap();
+        let target = backend.target_dimensions(dimensions);
+        assert!(backend.needs_resize(target));
+        assert!(!backend.needs_resize(capped));
+        backend.failed_resize = Some(target);
+        assert!(!backend.needs_resize(target));
+        backend.failed_resize = None;
+        let (_tx2, restored) = test_decoder(now, target);
+        backend.decoder = Some(restored);
+        assert!(!backend.needs_resize(capped));
+        assert!(!backend.needs_resize((1400, 788)));
     }
 
     #[test]
