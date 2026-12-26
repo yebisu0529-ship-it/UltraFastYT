@@ -1,10 +1,12 @@
 //! Bounded LRU on-disk cache for validated cover-art / thumbnail image bytes.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read as _, Write as _};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
@@ -16,13 +18,136 @@ pub const DEFAULT_ARTWORK_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ARTWORK_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 
 const ARTWORK_MAGIC: &[u8; 8] = b"RYTMART1";
+const TOUCH_DEBOUNCE: Duration = Duration::from_secs(60);
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy)]
+struct IndexEntry {
+    len: u64,
+    seq: u64,
+    disk_touched: SystemTime,
+}
+
+#[derive(Debug, Default)]
+struct ArtworkIndex {
+    entries: HashMap<[u8; 32], IndexEntry>,
+    lru: BTreeMap<(u64, [u8; 32]), u64>,
+    total_bytes: u64,
+    next_seq: u64,
+}
+
+impl ArtworkIndex {
+    fn from_dir(dir: &Path) -> Self {
+        let Ok(dir_entries) = fs::read_dir(dir) else {
+            return Self::default();
+        };
+        let mut found: Vec<(SystemTime, [u8; 32], u64)> = Vec::new();
+        for entry in dir_entries.flatten() {
+            let path = entry.path();
+            match path.extension().and_then(|e| e.to_str()) {
+                Some("part") => {
+                    let _ = fs::remove_file(&path);
+                }
+                Some("art") => {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if !ft.is_file() {
+                        continue;
+                    }
+                    let Some(digest) = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .and_then(decode_hex_32)
+                    else {
+                        continue;
+                    };
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+                    found.push((modified, digest, meta.len()));
+                }
+                _ => {}
+            }
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut index = Self {
+            entries: HashMap::with_capacity(found.len()),
+            lru: BTreeMap::new(),
+            total_bytes: 0,
+            next_seq: 0,
+        };
+        for (modified, digest, len) in found {
+            index.upsert(digest, len, modified);
+        }
+        index
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        seq
+    }
+
+    fn upsert(&mut self, key: [u8; 32], len: u64, disk_touched: SystemTime) {
+        if let Some(prev) = self.entries.remove(&key) {
+            self.lru.remove(&(prev.seq, key));
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len);
+        }
+        let seq = self.alloc_seq();
+        self.entries.insert(
+            key,
+            IndexEntry {
+                len,
+                seq,
+                disk_touched,
+            },
+        );
+        self.lru.insert((seq, key), len);
+        self.total_bytes = self.total_bytes.saturating_add(len);
+    }
+
+    fn remove(&mut self, key: &[u8; 32]) {
+        if let Some(prev) = self.entries.remove(key) {
+            self.lru.remove(&(prev.seq, *key));
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len);
+        }
+    }
+
+    fn remove_if_seq(&mut self, key: &[u8; 32], expected_seq: u64) {
+        if self.entries.get(key).is_some_and(|e| e.seq == expected_seq) {
+            self.remove(key);
+        }
+    }
+
+    fn record_hit(&mut self, key: &[u8; 32], now: SystemTime) -> bool {
+        let seq = self.alloc_seq();
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+        let prev_seq = entry.seq;
+        let len = entry.len;
+        entry.seq = seq;
+        self.lru.remove(&(prev_seq, *key));
+        self.lru.insert((seq, *key), len);
+        let should_touch =
+            now.duration_since(entry.disk_touched).unwrap_or_default() >= TOUCH_DEBOUNCE;
+        if should_touch {
+            entry.disk_touched = now;
+        }
+        should_touch
+    }
+}
 
 /// Thread-safe, atomic, LRU-evicting disk cache for sanitized image payloads.
 #[derive(Debug)]
 pub struct ArtworkCache {
     dir: PathBuf,
     max_bytes: u64,
+    index: Mutex<ArtworkIndex>,
     write_lock: Mutex<()>,
 }
 
@@ -31,10 +156,11 @@ impl ArtworkCache {
     pub fn new(dir: impl Into<PathBuf>, max_bytes: u64) -> std::io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        sweep_stale_parts(&dir);
+        let index = ArtworkIndex::from_dir(&dir);
         Ok(Self {
             dir,
             max_bytes,
+            index: Mutex::new(index),
             write_lock: Mutex::new(()),
         })
     }
@@ -48,26 +174,42 @@ impl ArtworkCache {
         &self.dir
     }
 
-    /// Looks up cached `(content_type, image_bytes)` for `url`, refreshing mtime
+    /// Looks up cached `(content_type, image_bytes)` for `url`, refreshing LRU order
     /// on hit so frequently displayed artwork stays warm in the LRU window.
     pub fn get(&self, url: &str) -> Option<(String, Vec<u8>)> {
         if self.max_bytes == 0 || url.trim().is_empty() {
             return None;
         }
-        let path = self.entry_path(url);
-        let mut file = fs::File::open(&path).ok()?;
+        let digest = hash_url_digest(url);
+        let seen_seq = self.index.lock().entries.get(&digest)?.seq;
+        let hex = digest_to_hex(&digest);
+        let path = self.entry_path_for_hex(hex_str(&hex));
+        let mut file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    self.index.lock().remove_if_seq(&digest, seen_seq);
+                }
+                return None;
+            }
+        };
         let meta = file.metadata().ok()?;
         if meta.len() > (MAX_ARTWORK_ENTRY_BYTES as u64).saturating_add(1024) {
             drop(file);
-            let _ = fs::remove_file(&path);
+            if fs::remove_file(&path).is_ok() {
+                self.index.lock().remove_if_seq(&digest, seen_seq);
+            }
             return None;
         }
         let mut raw = Vec::with_capacity(meta.len() as usize);
         file.read_to_end(&mut raw).ok()?;
         drop(file);
 
-        let parsed = decode_envelope(&raw)?;
-        let _ = touch_mtime(&path);
+        let parsed = decode_envelope(raw)?;
+        let should_touch = self.index.lock().record_hit(&digest, SystemTime::now());
+        if should_touch {
+            let _ = touch_mtime(&path);
+        }
         Some(parsed)
     }
 
@@ -81,25 +223,34 @@ impl ArtworkCache {
         {
             return;
         }
-        let Some(encoded) = encode_envelope_vec(content_type, bytes) else {
+        let ct = content_type.trim().as_bytes();
+        let Ok(ct_len) = u16::try_from(ct.len()) else {
             return;
         };
-        if encoded.len() as u64 > self.max_bytes {
+        let encoded_len = (ARTWORK_MAGIC.len() + 2 + ct.len() + bytes.len()) as u64;
+        if encoded_len > self.max_bytes {
             return;
         }
 
+        let digest = hash_url_digest(url);
+        let hex = digest_to_hex(&digest);
+        let hex_s = hex_str(&hex);
+        let mut header = [0u8; ARTWORK_MAGIC.len() + 2];
+        header[..ARTWORK_MAGIC.len()].copy_from_slice(ARTWORK_MAGIC);
+        header[ARTWORK_MAGIC.len()..].copy_from_slice(&ct_len.to_le_bytes());
+
         let _guard = self.write_lock.lock();
-        let final_path = self.entry_path(url);
+        let final_path = self.entry_path_for_hex(hex_s);
         let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
-        let part_path = self.dir.join(format!(
-            "{}.{}.{seq}.part",
-            hash_url_key(url),
-            std::process::id()
-        ));
+        let part_path = self
+            .dir
+            .join(format!("{hex_s}.{}.{seq}.part", std::process::id()));
 
         let write_ok = (|| -> std::io::Result<()> {
             let mut file = fs::File::create(&part_path)?;
-            file.write_all(&encoded)?;
+            file.write_all(&header)?;
+            file.write_all(ct)?;
+            file.write_all(bytes)?;
             file.flush()?;
             Ok(())
         })();
@@ -112,77 +263,111 @@ impl ArtworkCache {
             let _ = fs::remove_file(&part_path);
             return;
         }
+        self.index
+            .lock()
+            .upsert(digest, encoded_len, SystemTime::now());
         self.enforce_budget();
     }
 
+    #[cfg(test)]
     fn entry_path(&self, url: &str) -> PathBuf {
-        self.dir.join(format!("{}.art", hash_url_key(url)))
+        let hex = digest_to_hex(&hash_url_digest(url));
+        self.entry_path_for_hex(hex_str(&hex))
+    }
+
+    fn entry_path_for_digest(&self, digest: &[u8; 32]) -> PathBuf {
+        let hex = digest_to_hex(digest);
+        self.entry_path_for_hex(hex_str(&hex))
+    }
+
+    fn entry_path_for_hex(&self, hex: &str) -> PathBuf {
+        let mut name = String::with_capacity(68);
+        name.push_str(hex);
+        name.push_str(".art");
+        self.dir.join(name)
     }
 
     fn enforce_budget(&self) {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return;
-        };
-        let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
-        let mut total_bytes: u64 = 0;
-
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
+        let mut cursor_seq = 0u64;
+        let mut cursor_key = [0u8; 32];
+        let mut has_cursor = false;
+        loop {
+            let candidate = {
+                let index = self.index.lock();
+                if index.total_bytes <= self.max_bytes {
+                    break;
+                }
+                let next = if has_cursor {
+                    index
+                        .lru
+                        .range((Bound::Excluded((cursor_seq, cursor_key)), Bound::Unbounded))
+                        .next()
+                } else {
+                    index.lru.iter().next()
+                };
+                next.map(|(&(seq, key), _)| (seq, key))
             };
-            if !ft.is_file() {
-                continue;
-            }
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("art") {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            let len = meta.len();
-            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-            total_bytes = total_bytes.saturating_add(len);
-            files.push((path, len, modified));
-        }
-
-        if total_bytes <= self.max_bytes {
-            return;
-        }
-        files.sort_by_key(|(_, _, modified)| *modified);
-        for (path, len, _) in files {
-            if total_bytes <= self.max_bytes {
+            let Some((seq, key)) = candidate else {
                 break;
-            }
-            if fs::remove_file(&path).is_ok() {
-                total_bytes = total_bytes.saturating_sub(len);
+            };
+            cursor_seq = seq;
+            cursor_key = key;
+            has_cursor = true;
+
+            let evict_path = self.entry_path_for_digest(&key);
+            let removed_on_disk = match fs::remove_file(&evict_path) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+            if removed_on_disk {
+                self.index.lock().remove(&key);
             }
         }
     }
 }
 
-fn hash_url_key(url: &str) -> String {
-    let digest = Sha256::digest(url.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
+fn hash_url_digest(url: &str) -> [u8; 32] {
+    Sha256::digest(url.as_bytes()).into()
 }
 
-fn encode_envelope_vec(content_type: &str, bytes: &[u8]) -> Option<Vec<u8>> {
-    let ct = content_type.trim().as_bytes();
-    let ct_len = u16::try_from(ct.len()).ok()?;
-    let mut out = Vec::with_capacity(ARTWORK_MAGIC.len() + 2 + ct.len() + bytes.len());
-    out.extend_from_slice(ARTWORK_MAGIC);
-    out.extend_from_slice(&ct_len.to_le_bytes());
-    out.extend_from_slice(ct);
-    out.extend_from_slice(bytes);
+fn digest_to_hex(digest: &[u8; 32]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for (i, &byte) in digest.iter().enumerate() {
+        out[i * 2] = HEX_LOWER[(byte >> 4) as usize];
+        out[i * 2 + 1] = HEX_LOWER[(byte & 0x0f) as usize];
+    }
+    out
+}
+
+fn hex_str(hex: &[u8; 64]) -> &str {
+    std::str::from_utf8(hex).expect("ascii hex")
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = decode_hex_nibble(bytes[i * 2])?;
+        let lo = decode_hex_nibble(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
     Some(out)
 }
 
-fn decode_envelope(raw: &[u8]) -> Option<(String, Vec<u8>)> {
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_envelope(mut raw: Vec<u8>) -> Option<(String, Vec<u8>)> {
     let header_min = ARTWORK_MAGIC.len() + 2;
     if raw.len() < header_min || &raw[..ARTWORK_MAGIC.len()] != ARTWORK_MAGIC {
         return None;
@@ -192,25 +377,16 @@ fn decode_envelope(raw: &[u8]) -> Option<(String, Vec<u8>)> {
     if raw.len() <= payload_start {
         return None;
     }
-    let ct = std::str::from_utf8(&raw[10..payload_start]).ok()?.to_string();
-    Some((ct, raw[payload_start..].to_vec()))
+    let ct = std::str::from_utf8(&raw[header_min..payload_start])
+        .ok()?
+        .to_string();
+    raw.drain(..payload_start);
+    Some((ct, raw))
 }
 
 fn touch_mtime(path: &Path) -> std::io::Result<()> {
     let file = fs::File::options().write(true).open(path)?;
     file.set_modified(SystemTime::now())
-}
-
-fn sweep_stale_parts(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("part") {
-            let _ = fs::remove_file(path);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -287,5 +463,45 @@ mod tests {
         assert!(cache.get("https://img.example/new.png").is_some());
         assert!(cache.get("https://img.example/old.png").is_some());
         assert!(cache.get("https://img.example/mid.png").is_none());
+    }
+
+    #[test]
+    fn index_tracks_overwrites_external_deletions_and_reopen_sweep() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let stale_part = dir.path().join("orphan.part");
+        fs::write(&stale_part, b"partial")?;
+
+        let cache = ArtworkCache::new(dir.path(), 110)?;
+        assert!(!stale_part.exists());
+        assert_eq!(cache.get("https://img.example/miss.png"), None);
+
+        cache.put("https://img.example/a.png", "image/png", &[7u8; 40]);
+        cache.put("https://img.example/a.png", "image/png", &[8u8; 12]);
+        assert_eq!(cache.index.lock().total_bytes, 31);
+        assert_eq!(
+            cache.get("https://img.example/a.png"),
+            Some(("image/png".to_string(), vec![8u8; 12]))
+        );
+
+        let a_path = cache.entry_path("https://img.example/a.png");
+        let old_time = SystemTime::now() - Duration::from_secs(120);
+        fs::File::options()
+            .write(true)
+            .open(&a_path)?
+            .set_modified(old_time)?;
+
+        cache.put("https://img.example/b.png", "image/webp", &[9u8; 30]);
+
+        let reopened = ArtworkCache::new(dir.path(), 110)?;
+        assert_eq!(reopened.index.lock().entries.len(), 2);
+        assert!(reopened.get("https://img.example/a.png").is_some());
+        let refreshed_mtime = fs::metadata(&a_path)?.modified()?;
+        assert!(refreshed_mtime > old_time);
+
+        fs::remove_file(reopened.entry_path("https://img.example/b.png"))?;
+        assert_eq!(reopened.get("https://img.example/b.png"), None);
+        assert_eq!(reopened.index.lock().entries.len(), 1);
+        assert_eq!(reopened.index.lock().total_bytes, 31);
+        Ok(())
     }
 }

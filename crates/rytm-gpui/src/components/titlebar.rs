@@ -5,12 +5,12 @@ use std::sync::{
 
 use gpui::{
     Anchor, Bounds, Context, Div, Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit,
-    ParentElement, Pixels, Rgba, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window,
-    anchored, canvas, deferred, div, fill, img, linear_color_stop, linear_gradient, point,
-    prelude::FluentBuilder as _, px, rgb, size,
+    ParentElement, Pixels, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    StyledImage, Window, anchored, canvas, deferred, div, fill, img, linear_color_stop,
+    linear_gradient, point, prelude::FluentBuilder as _, px, rgb, size,
 };
 use gpui_component::{ActiveTheme as _, TitleBar};
-use rytm_core::{AppAxis, AppConfig, GlassMode, PlaybackStatus, WaveformFxMode};
+use rytm_core::{AccountStatus, AppAxis, AppConfig, GlassMode, PlaybackStatus, WaveformFxMode};
 
 static BRAND_APP_ICON: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
     Arc::new(gpui::Image::from_bytes(
@@ -268,6 +268,51 @@ fn paint_ambient_energy_hairline(
 
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     app.active_palette()
+}
+
+fn resolve_update_pill_label(
+    update_available: bool,
+    latest_version: Option<&str>,
+    locale: Locale,
+) -> SharedString {
+    if update_available {
+        latest_version
+            .map(|v| SharedString::from(format!("v{}", v.trim_start_matches('v'))))
+            .unwrap_or_else(|| SharedString::new_static(tr_pair(locale, "UPDATE", "更新あり")))
+    } else {
+        SharedString::new_static("ALPHA")
+    }
+}
+
+fn resolve_account_initial(account: &AccountStatus) -> SharedString {
+    account
+        .name
+        .as_deref()
+        .or(account.handle.as_deref())
+        .and_then(|s| s.chars().next())
+        .map(|c| SharedString::from(c.to_uppercase().to_string()))
+        .unwrap_or_else(|| SharedString::new_static("U"))
+}
+
+fn resolve_account_popover_labels(account: &AccountStatus, locale: Locale) -> (String, String) {
+    let name = account
+        .name
+        .clone()
+        .or_else(|| account.handle.clone())
+        .unwrap_or_else(|| tr_pair(locale, "Not signed in", "未ログイン").to_string());
+    let sub = account
+        .handle
+        .clone()
+        .or_else(|| account.email.clone())
+        .unwrap_or_else(|| {
+            tr_pair(
+                locale,
+                "Sign in to see your YouTube Music library",
+                "ログインすると YouTube Music のライブラリを使えます",
+            )
+            .to_string()
+        });
+    (name, sub)
 }
 
 fn swallow_titlebar_drag(_: &gpui::MouseDownEvent, window: &mut Window, cx: &mut gpui::App) {
@@ -595,13 +640,11 @@ pub fn render(
     let yt_view = app.store.yt_view;
     let yt_enabled = app.store.config.youtube_axis_enabled;
     let update_available = app.store.update_status.available;
-    let latest_version = app.store.update_status.latest_version.clone();
     let copilot_open = app.store.copilot_open;
     let settings_open = app.store.settings_open;
     let theme_open = app.store.theme_popover_open;
     let account_open = app.store.account_popover_open;
     let locale = app.store.locale;
-    let current_theme_id = app.store.config.theme.clone();
     let glass_mode = app.store.config.glass_mode;
     let tray_available = app.tray_available;
 
@@ -630,16 +673,6 @@ pub fn render(
         &palette,
     );
 
-    let account = app.store.account.clone();
-    let avatar_url = account.avatar_url.as_deref().and_then(image_url);
-    let account_initial = account
-        .name
-        .as_deref()
-        .or(account.handle.as_deref())
-        .and_then(|s| s.chars().next())
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "U".to_string());
-
     let search_placeholder = app.store.t(
         "Search tracks, artists, videos…",
         "曲・アーティスト・動画を検索…",
@@ -652,14 +685,11 @@ pub fn render(
         Some(rytm_core::copilot::EqStatus::Track) => app.store.t("Track EQ", "曲別 EQ"),
         _ => app.store.tr(Text::Copilot),
     };
-    let update_label = if update_available {
-        latest_version
-            .as_deref()
-            .map(|v| format!("v{}", v.trim_start_matches('v')))
-            .unwrap_or_else(|| app.store.t("UPDATE", "更新あり").to_string())
-    } else {
-        "ALPHA".to_string()
-    };
+    let update_label = resolve_update_pill_label(
+        update_available,
+        app.store.update_status.latest_version.as_deref(),
+        locale,
+    );
 
     let radius_sm = px(corners(&palette).control);
     let radius_lg = px(palette.radius_large.max(8) as f32);
@@ -872,7 +902,7 @@ pub fn render(
             })),
         )
         .when(theme_open, |wrap| {
-            let active_id = current_theme_id.clone();
+            let active_id = app.store.config.theme.as_str();
             wrap.child(
                 div().absolute().top_full().right_0().child(
                     deferred(
@@ -907,7 +937,7 @@ pub fn render(
                                                 id_prefix: TITLEBAR_GLASS_ID,
                                                 current: glass_mode,
                                                 palette: &palette,
-                                                stock: crate::theme::theme(&current_theme_id),
+                                                stock: crate::theme::theme(active_id),
                                                 locale,
                                             },
                                             cx,
@@ -1037,32 +1067,7 @@ pub fn render(
         });
 
     // Account popover
-    let signed_in = account.signed_in;
-    let account_name = account
-        .name
-        .clone()
-        .or_else(|| account.handle.clone())
-        .unwrap_or_else(|| app.store.t("Not signed in", "未ログイン").to_string());
-    let account_sub = account
-        .handle
-        .clone()
-        .or_else(|| account.email.clone())
-        .unwrap_or_else(|| {
-            app.store
-                .t(
-                    "Sign in to see your YouTube Music library",
-                    "ログインすると YouTube Music のライブラリを使えます",
-                )
-                .to_string()
-        });
-    let sign_in_label = app.store.tr(Text::SignIn);
-    let switch_label = app.store.tr(Text::SwitchAccount);
-    let sign_out_label = app.store.t("Sign out", "サインアウト");
-    let cloud_jump_heading = app.store.t("Your YouTube Music", "あなたの YouTube Music");
-    let cloud_liked_label = app.store.tr(Text::Liked);
-    let cloud_playlists_label = app.store.tr(Text::Playlists);
-    let cloud_history_label = app.store.tr(Text::History);
-    let premium_badge = app.store.t("PREMIUM", "PREMIUM");
+    let signed_in = app.store.account.signed_in;
 
     let account_trigger = div()
         .relative()
@@ -1081,6 +1086,7 @@ pub fn render(
                     if !signed_in {
                         return button.child(icon(IconName::CircleUser).size(px(16.0)));
                     }
+                    let avatar_url = app.store.account.avatar_url.as_deref().and_then(image_url);
                     button.child(
                         div()
                             .size(px(24.0))
@@ -1093,16 +1099,28 @@ pub fn render(
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(on_accent)
-                            .map(|face| match avatar_url.clone() {
+                            .map(|face| match avatar_url {
                                 Some(url) => {
                                     face.child(img(url).size_full().object_fit(ObjectFit::Cover))
                                 }
-                                None => face.child(account_initial.clone()),
+                                None => face.child(resolve_account_initial(&app.store.account)),
                             }),
                     )
                 }),
         )
         .when(account_open, |wrap| {
+            let account = &app.store.account;
+            let is_premium = account.is_premium;
+            let avatar_url = account.avatar_url.as_deref().and_then(image_url);
+            let (account_name, account_sub) = resolve_account_popover_labels(account, locale);
+            let sign_in_label = app.store.tr(Text::SignIn);
+            let switch_label = app.store.tr(Text::SwitchAccount);
+            let sign_out_label = app.store.t("Sign out", "サインアウト");
+            let cloud_jump_heading = app.store.t("Your YouTube Music", "あなたの YouTube Music");
+            let cloud_liked_label = app.store.tr(Text::Liked);
+            let cloud_playlists_label = app.store.tr(Text::Playlists);
+            let cloud_history_label = app.store.tr(Text::History);
+            let premium_badge = app.store.t("PREMIUM", "PREMIUM");
             wrap.child(
                 div().absolute().top_full().right_0().child(
                     deferred(
@@ -1158,14 +1176,16 @@ pub fn render(
                                                         fg_muted
                                                     })
                                                     .map(|el| {
-                                                        if let Some(url) = avatar_url.clone() {
+                                                        if let Some(url) = avatar_url {
                                                             el.child(
                                                                 img(url)
                                                                     .size_full()
                                                                     .object_fit(ObjectFit::Cover),
                                                             )
                                                         } else if signed_in {
-                                                            el.child(account_initial.clone())
+                                                            el.child(resolve_account_initial(
+                                                                account,
+                                                            ))
                                                         } else {
                                                             el.child(
                                                                 icon(IconName::CircleUser)
@@ -1196,9 +1216,9 @@ pub fn render(
                                                                     .text_color(fg)
                                                                     .min_w_0()
                                                                     .truncate()
-                                                                    .child(account_name.clone()),
+                                                                    .child(account_name),
                                                             )
-                                                            .when(account.is_premium, |r| {
+                                                            .when(is_premium, |r| {
                                                                 r.child(
                                                                     div()
                                                                         .flex_none()
@@ -1218,7 +1238,7 @@ pub fn render(
                                                             .text_color(fg_muted)
                                                             .min_w_0()
                                                             .truncate()
-                                                            .child(account_sub.clone()),
+                                                            .child(account_sub),
                                                     ),
                                             ),
                                     )
@@ -1880,5 +1900,58 @@ mod tests {
             assert!(chrome + height <= viewport, "popover overflows {viewport}");
         }
         assert!(theme_popover_max_height(400.0) < theme_popover_max_height(560.0));
+    }
+
+    #[test]
+    fn update_and_account_labels_format_cleanly_across_locales_and_states() {
+        assert_eq!(
+            resolve_update_pill_label(false, Some("0.9.0"), Locale::En).as_ref(),
+            "ALPHA"
+        );
+        assert_eq!(
+            resolve_update_pill_label(true, Some("v0.9.0"), Locale::En).as_ref(),
+            "v0.9.0"
+        );
+        assert_eq!(
+            resolve_update_pill_label(true, Some("0.9.0"), Locale::Ja).as_ref(),
+            "v0.9.0"
+        );
+        assert_eq!(
+            resolve_update_pill_label(true, None, Locale::En).as_ref(),
+            "UPDATE"
+        );
+        assert_eq!(
+            resolve_update_pill_label(true, None, Locale::Ja).as_ref(),
+            "更新あり"
+        );
+
+        let guest = AccountStatus::default();
+        assert_eq!(resolve_account_initial(&guest).as_ref(), "U");
+        assert_eq!(
+            resolve_account_popover_labels(&guest, Locale::En),
+            (
+                "Not signed in".into(),
+                "Sign in to see your YouTube Music library".into()
+            )
+        );
+        assert_eq!(
+            resolve_account_popover_labels(&guest, Locale::Ja),
+            (
+                "未ログイン".into(),
+                "ログインすると YouTube Music のライブラリを使えます".into()
+            )
+        );
+
+        let signed = AccountStatus {
+            signed_in: true,
+            name: Some("kodama".into()),
+            handle: Some("@kodama".into()),
+            ..AccountStatus::default()
+        };
+        assert_eq!(resolve_account_initial(&signed).as_ref(), "K");
+        assert_eq!(
+            resolve_account_popover_labels(&signed, Locale::En),
+            ("kodama".into(), "@kodama".into())
+        );
     }
 }

@@ -120,6 +120,7 @@ CREATE INDEX IF NOT EXISTS idx_liked_tracks_liked_at ON liked_tracks (liked_at);
 CREATE INDEX IF NOT EXISTS idx_play_history_played_at ON play_history (played_at);
 CREATE INDEX IF NOT EXISTS idx_play_history_track_id ON play_history (track_id);
 CREATE INDEX IF NOT EXISTS idx_audio_cache_index_last_accessed ON audio_cache_index (last_accessed_at);
+CREATE INDEX IF NOT EXISTS idx_audio_cache_lru ON audio_cache_index (last_accessed_at ASC, created_at ASC, id ASC);
 
 CREATE TABLE IF NOT EXISTS video_progress (
     video_id    TEXT PRIMARY KEY,
@@ -171,7 +172,10 @@ pub fn configure(conn: &Connection) -> Result<()> {
     wal?;
     conn.execute_batch(
         "PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;",
+         PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = 67108864;
+         PRAGMA journal_size_limit = 67108864;",
     )?;
     Ok(())
 }
@@ -228,6 +232,10 @@ fn migrate_with_version_writer(
     if !has_column(conn, "play_history", "counted")? {
         conn.execute_batch(include_str!("play_history_v7.sql"))?;
     }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_play_history_counted_played_at ON play_history (played_at, listen_ms) WHERE counted != 0;
+         CREATE INDEX IF NOT EXISTS idx_play_history_counted_track_seq ON play_history (track_id, seq, listen_ms) WHERE counted != 0;",
+    )?;
     write_version(conn)?;
     conn.execute_batch("COMMIT;")?;
     guard.committed = true;
@@ -349,6 +357,9 @@ mod tests {
             "idx_video_progress_updated",
             "idx_waveform_cache_updated",
             "idx_chord_chart_cache_updated",
+            "idx_play_history_counted_played_at",
+            "idx_play_history_counted_track_seq",
+            "idx_audio_cache_lru",
         ] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
@@ -357,6 +368,58 @@ mod tests {
             )?;
             assert!(exists, "missing index {index}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn configure_applies_memory_and_wal_pragmas_and_covering_indexes_engage() -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("pragmas.db");
+        let conn = Connection::open(&db_path)?;
+        migrate(&conn)?;
+
+        let temp_store: i64 = conn.query_row("PRAGMA temp_store", [], |row| row.get(0))?;
+        assert_eq!(temp_store, 2);
+        let journal_limit: i64 =
+            conn.query_row("PRAGMA journal_size_limit", [], |row| row.get(0))?;
+        assert_eq!(journal_limit, 67_108_864);
+
+        let plan_daily: String = conn.query_row(
+            "EXPLAIN QUERY PLAN
+             SELECT substr(played_at, 1, 10) AS day, COUNT(*), COALESCE(SUM(listen_ms), 0)
+             FROM play_history WHERE counted != 0 GROUP BY day ORDER BY day ASC",
+            [],
+            |row| row.get(3),
+        )?;
+        assert!(
+            plan_daily.contains("idx_play_history_counted_played_at"),
+            "unexpected daily plan: {plan_daily}"
+        );
+
+        let plan_top: String = conn.query_row(
+            "EXPLAIN QUERY PLAN
+             SELECT track_json, COUNT(*), SUM(listen_ms), MAX(seq)
+             FROM play_history WHERE counted != 0 GROUP BY track_id ORDER BY MAX(seq) DESC",
+            [],
+            |row| row.get(3),
+        )?;
+        assert!(
+            plan_top.contains("idx_play_history_counted_track_seq"),
+            "unexpected top_lists plan: {plan_top}"
+        );
+
+        let plan_lru: String = conn.query_row(
+            "EXPLAIN QUERY PLAN
+             SELECT id, file_name, size_bytes, mime_type, last_accessed_at, created_at
+             FROM audio_cache_index
+             ORDER BY last_accessed_at ASC, created_at ASC, id ASC",
+            [],
+            |row| row.get(3),
+        )?;
+        assert!(
+            plan_lru.contains("idx_audio_cache_lru"),
+            "unexpected audio cache LRU plan: {plan_lru}"
+        );
         Ok(())
     }
 

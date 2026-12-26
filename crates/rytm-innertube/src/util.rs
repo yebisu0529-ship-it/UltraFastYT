@@ -3,6 +3,8 @@
 //! Everything here is deliberately panic-free: every accessor returns `Option`
 //! and callers treat missing data as "skip this item".
 
+use std::time::Duration;
+
 use reqwest::header::HeaderMap;
 use serde_json::Value;
 
@@ -191,11 +193,19 @@ pub(crate) fn is_time_like(text: &str) -> bool {
 /// Maximum InnerTube JSON response body size (16 MiB).
 pub(crate) const MAX_INNERTUBE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
+pub(crate) fn bounded_initial_capacity(content_length: Option<u64>, max_bytes: usize) -> usize {
+    content_length
+        .unwrap_or(16_384)
+        .min(max_bytes as u64)
+        .min(256 * 1024) as usize
+}
+
 pub(crate) async fn read_bounded_json<T: serde::de::DeserializeOwned>(
     mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<T> {
-    if let Some(len) = resp.content_length()
+    let content_length = resp.content_length();
+    if let Some(len) = content_length
         && len > max_bytes as u64
     {
         return Err(InnerTubeError::Io(std::io::Error::new(
@@ -203,7 +213,7 @@ pub(crate) async fn read_bounded_json<T: serde::de::DeserializeOwned>(
             format!("innertube response Content-Length {len} exceeds {max_bytes} bytes"),
         )));
     }
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(bounded_initial_capacity(content_length, max_bytes));
     while let Some(chunk) = resp.chunk().await? {
         if buf.len() + chunk.len() > max_bytes {
             return Err(InnerTubeError::Io(std::io::Error::new(
@@ -282,7 +292,12 @@ fn innertube_host_cooldown() -> &'static rytm_core::request_policy::HostCooldown
 /// Starts an HTTP client. With `loopback_only` it finds no host by its name, so it reaches the
 /// servers of a test on this PC and nothing else. YouTube counts how often a connection asks.
 pub fn http_client_builder(loopback_only: bool) -> reqwest::ClientBuilder {
-    let builder = reqwest::Client::builder();
+    let builder = reqwest::Client::builder()
+        .pool_idle_timeout(Duration::from_secs(300))
+        .tcp_keepalive(Duration::from_secs(45))
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_while_idle(true)
+        .http2_adaptive_window(true);
     if loopback_only {
         builder
             .no_proxy()
@@ -290,6 +305,14 @@ pub fn http_client_builder(loopback_only: bool) -> reqwest::ClientBuilder {
     } else {
         builder
     }
+}
+
+pub(crate) fn build_innertube_http_client(loopback_only: bool) -> reqwest::Client {
+    http_client_builder(loopback_only)
+        .timeout(Duration::from_secs(20))
+        .user_agent(DESKTOP_UA)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 struct NoNames;
@@ -431,5 +454,36 @@ mod tests {
 
             server.await.unwrap();
         });
+    }
+
+    #[test]
+    fn bounded_initial_capacity_clamps_to_max_and_256k() {
+        assert_eq!(
+            bounded_initial_capacity(None, MAX_INNERTUBE_RESPONSE_BYTES),
+            16_384
+        );
+        assert_eq!(bounded_initial_capacity(None, 64), 64);
+        assert_eq!(
+            bounded_initial_capacity(Some(0), MAX_INNERTUBE_RESPONSE_BYTES),
+            0
+        );
+        assert_eq!(
+            bounded_initial_capacity(Some(11), MAX_INNERTUBE_RESPONSE_BYTES),
+            11
+        );
+        assert_eq!(
+            bounded_initial_capacity(Some(1_000_000), MAX_INNERTUBE_RESPONSE_BYTES),
+            256 * 1024
+        );
+        assert_eq!(
+            bounded_initial_capacity(Some(1_000_000), 128 * 1024),
+            128 * 1024
+        );
+    }
+
+    #[test]
+    fn http_client_builder_builds_in_both_modes() {
+        assert!(http_client_builder(false).build().is_ok());
+        assert!(http_client_builder(true).build().is_ok());
     }
 }

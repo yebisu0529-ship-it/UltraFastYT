@@ -322,6 +322,7 @@
       ? wallpaperUrlOverride
       : getCustomWallpaperUrl(norm);
     RYTM.themes?.applyCustomTheme?.(norm, { wallpaperUrl: wpUrl });
+    lastPaletteState = null;
     return { norm, wpUrl };
   }
 
@@ -592,8 +593,11 @@
     return commitTheme(themeId, { persist: false });
   }
 
+  let lastPaletteState = null;
+
   function clearAmbientPaletteVars() {
-    const root = document.documentElement.style;
+    const root = document.documentElement?.style;
+    if (!root) return;
     root.removeProperty("--ambient-primary");
     root.removeProperty("--ambient-secondary");
     root.removeProperty("--surface-tint");
@@ -604,29 +608,78 @@
   }
 
   function applyPalette(palette) {
+    const docEl = document.documentElement;
+    if (!docEl) return;
     const tintEnabled = Boolean(state.config?.album_art_adaptive_tint);
-    const activeTheme = normalizeThemeId(document.documentElement.getAttribute("data-theme"));
+    const activeTheme = normalizeThemeId(docEl.getAttribute("data-theme"));
     const allowed = tintEnabled && themeAllowsAdaptiveTint(activeTheme);
-    RYTM.themes?.setAdaptiveTint?.(tintEnabled);
-
-    const root = document.documentElement.style;
-    // Never override theme surface, canvas, or text/accent tokens.
-    root.removeProperty("--surface-tint");
     const hasCustomAccent = Boolean(state.config?.custom_theme?.enabled && state.config?.custom_theme?.accent_hex);
+    const customAccent = hasCustomAccent ? String(state.config.custom_theme.accent_hex) : "";
+    const rawPrimary = String(palette?.ambient_primary || "");
+    const rawSecondary = String(palette?.ambient_secondary || "");
+    const rawAccent = String(palette?.accent_luminous || "");
+    const nextPrimary = allowed && palette ? rawPrimary : "";
+    const nextSecondary = allowed && palette ? rawSecondary : "";
+    const wantTintAttr = tintEnabled ? "on" : "off";
+
+    if (
+      lastPaletteState
+      && lastPaletteState.activeTheme === activeTheme
+      && lastPaletteState.tintEnabled === tintEnabled
+      && lastPaletteState.rawPrimary === rawPrimary
+      && lastPaletteState.rawSecondary === rawSecondary
+      && lastPaletteState.rawAccent === rawAccent
+      && lastPaletteState.customAccent === customAccent
+      && docEl.dataset?.adaptiveTint === wantTintAttr
+    ) {
+      return;
+    }
+
+    const prevPrimary = lastPaletteState?.nextPrimary ?? null;
+    const prevSecondary = lastPaletteState?.nextSecondary ?? null;
+    const prevTint = lastPaletteState?.tintEnabled ?? null;
+    const prevTheme = lastPaletteState?.activeTheme ?? null;
+    const prevCustomAccent = lastPaletteState?.customAccent ?? null;
+
+    lastPaletteState = {
+      activeTheme,
+      tintEnabled,
+      rawPrimary,
+      rawSecondary,
+      rawAccent,
+      customAccent,
+      nextPrimary,
+      nextSecondary
+    };
+
+    if (prevTint !== tintEnabled || docEl.dataset?.adaptiveTint !== wantTintAttr) {
+      RYTM.themes?.setAdaptiveTint?.(tintEnabled);
+    }
+
+    const varsChanged =
+      prevPrimary === null
+      || prevPrimary !== nextPrimary
+      || prevSecondary !== nextSecondary
+      || prevCustomAccent !== customAccent
+      || prevTheme !== activeTheme;
+
+    if (!varsChanged) return;
+
+    const root = docEl.style;
+    root.removeProperty("--surface-tint");
     if (!hasCustomAccent) {
       root.removeProperty("--accent-luminous");
     }
 
     if (!allowed || !palette) {
       clearAmbientPaletteVars();
-      setTimeout(() => RYTM.visualizer?.refreshThemeColors?.(), 20);
-      return;
+    } else {
+      if (nextPrimary) root.setProperty("--ambient-primary", nextPrimary);
+      else root.removeProperty("--ambient-primary");
+      if (nextSecondary) root.setProperty("--ambient-secondary", nextSecondary);
+      else root.removeProperty("--ambient-secondary");
     }
-
-    if (palette.ambient_primary) root.setProperty("--ambient-primary", palette.ambient_primary);
-    else root.removeProperty("--ambient-primary");
-    if (palette.ambient_secondary) root.setProperty("--ambient-secondary", palette.ambient_secondary);
-    else root.removeProperty("--ambient-secondary");
+    RYTM.themes?.invalidateColorCache?.();
     setTimeout(() => RYTM.visualizer?.refreshThemeColors?.(), 20);
   }
 
@@ -1277,15 +1330,23 @@
     `;
   }
 
+  function isDisclosureOpen(el) {
+    if (!el) return false;
+    return typeof el.open === "boolean" ? el.open : Boolean(el.open || el.hasAttribute?.("open"));
+  }
+
   function updatePlaybackInfoPanel() {
     const sp = state.signalPath || state.snapshot?.signal_path || null;
     const lm = state.loudness || state.snapshot?.loudness || null;
     const snap = state.snapshot;
 
-    const homeSignal = document.getElementById("homeSignalMount");
-    if (homeSignal) homeSignal.innerHTML = renderSignalPathHtml(sp);
-    const homeLufs = document.getElementById("homeLufsMount");
-    if (homeLufs) homeLufs.innerHTML = renderLoudnessGridHtml(lm);
+    const homeDisclosure = document.getElementById("homePlaybackDisclosure");
+    if (!homeDisclosure || isDisclosureOpen(homeDisclosure)) {
+      const homeSignal = document.getElementById("homeSignalMount");
+      if (homeSignal) homeSignal.innerHTML = renderSignalPathHtml(sp);
+      const homeLufs = document.getElementById("homeLufsMount");
+      if (homeLufs) homeLufs.innerHTML = renderLoudnessGridHtml(lm);
+    }
 
     const codecEl = document.getElementById("homeVizCodec");
     const srcEl = document.getElementById("homeVizSource");
@@ -1367,6 +1428,7 @@
 
     const playing = isPlayingSnapshot(effectiveAxisSnap);
     document.body.classList.toggle("is-playing", playing);
+    if (playing && state.axis === "music") RYTM.visualizer?.ensureRunning?.();
     RYTM.aiAgent?.onPlaybackState?.(snap.status);
 
     if (snapAxis === "youtube" && isYoutubeEnabled()) {
@@ -1874,6 +1936,10 @@
     const playbackEpoch = map ? state.currentWaveformEpoch : null;
     const fxMode = getWaveformFxMode();
 
+    const prevPlaying = waveformSharedState.playing;
+    const prevMap = waveformSharedState.map;
+    const prevFxMode = waveformSharedState.fxMode;
+
     waveformSharedState.trackId = trackId;
     waveformSharedState.playbackEpoch = playbackEpoch;
     waveformSharedState.playback_epoch = playbackEpoch;
@@ -1888,6 +1954,13 @@
     waveformSharedState.isClimax = Boolean(isClimax);
     if (typeof window !== "undefined") {
       window.__rytmWaveformState = waveformSharedState;
+    }
+    if (
+      waveformSharedState.playing
+      && waveformSharedState.fxMode !== "off"
+      && (!prevPlaying || (waveformSharedState.map && !prevMap) || prevFxMode !== waveformSharedState.fxMode)
+    ) {
+      RYTM.visualizer?.ensureRunning?.();
     }
 
     const secKey = waveformSharedState.activeSection
@@ -4548,7 +4621,7 @@
     const disclosure = el.querySelector("#homePlaybackDisclosure");
     const homeCanvas = el.querySelector("#homeVizCanvas");
     const syncHomeVizRegistration = () => {
-      if (disclosure?.open && homeCanvas) {
+      if (isDisclosureOpen(disclosure) && homeCanvas) {
         requestAnimationFrame(() => {
           RYTM.visualizer.register("home", homeCanvas);
         });
@@ -4558,7 +4631,11 @@
     };
     if (disclosure) {
       disclosure.addEventListener("toggle", () => {
-        state.homePlaybackOpen = Boolean(disclosure.open);
+        const isOpen = isDisclosureOpen(disclosure);
+        state.homePlaybackOpen = isOpen;
+        if (isOpen) {
+          updatePlaybackInfoPanel();
+        }
         syncHomeVizRegistration();
       });
       syncHomeVizRegistration();
@@ -5358,6 +5435,7 @@
     }
     renderStageQueuePanel();
     updateStageMv(tr);
+    if (playing) RYTM.visualizer?.ensureRunning?.();
   }
 
   function readStagePreference(key) {
@@ -8037,24 +8115,120 @@
     }
   }
 
+  const likedCache = {
+    set: null,
+    rev: 0,
+    builtRev: -1,
+    likedRef: null,
+    likedLen: -1,
+    likedFirst: null,
+    likedLast: null,
+    homeRef: null,
+    homeQuickRef: null,
+    homeQuickLen: -1,
+    homeSecLen: -1,
+    chartsRef: null,
+    chartsTopRef: null,
+    chartsTopLen: -1,
+    chartsVidRef: null,
+    chartsVidLen: -1,
+    histRef: null,
+    histLen: -1
+  };
+
+  function invalidateLikedCache() {
+    likedCache.rev += 1;
+    likedCache.set = null;
+  }
+
+  function getLikedIdsSet() {
+    const likedRef = state.likedTracks || null;
+    const likedLen = Array.isArray(likedRef) ? likedRef.length : -1;
+    const likedFirst = likedLen > 0 ? likedRef[0] : null;
+    const likedLast = likedLen > 0 ? likedRef[likedLen - 1] : null;
+    const homeRef = state.homeData || null;
+    const homeQuickRef = homeRef?.quick_picks || null;
+    const homeQuickLen = Array.isArray(homeQuickRef) ? homeQuickRef.length : -1;
+    const homeSecLen = Array.isArray(homeRef?.sections) ? homeRef.sections.length : -1;
+    const chartsRef = state.chartsData || null;
+    const chartsTopRef = chartsRef?.top_tracks || null;
+    const chartsTopLen = Array.isArray(chartsTopRef) ? chartsTopRef.length : -1;
+    const chartsVidRef = chartsRef?.trending_videos || null;
+    const chartsVidLen = Array.isArray(chartsVidRef) ? chartsVidRef.length : -1;
+    const histRef = state.historyTracks || null;
+    const histLen = Array.isArray(histRef) ? histRef.length : -1;
+
+    if (
+      likedCache.set
+      && likedCache.builtRev === likedCache.rev
+      && likedCache.likedRef === likedRef
+      && likedCache.likedLen === likedLen
+      && likedCache.likedFirst === likedFirst
+      && likedCache.likedLast === likedLast
+      && likedCache.homeRef === homeRef
+      && likedCache.homeQuickRef === homeQuickRef
+      && likedCache.homeQuickLen === homeQuickLen
+      && likedCache.homeSecLen === homeSecLen
+      && likedCache.chartsRef === chartsRef
+      && likedCache.chartsTopRef === chartsTopRef
+      && likedCache.chartsTopLen === chartsTopLen
+      && likedCache.chartsVidRef === chartsVidRef
+      && likedCache.chartsVidLen === chartsVidLen
+      && likedCache.histRef === histRef
+      && likedCache.histLen === histLen
+    ) {
+      return likedCache.set;
+    }
+
+    const set = new Set();
+    if (Array.isArray(likedRef)) {
+      for (let i = 0; i < likedRef.length; i++) {
+        const t = likedRef[i];
+        if (t && t.id) set.add(t.id);
+      }
+    }
+    const collectLiked = (arr) => {
+      if (!Array.isArray(arr)) return;
+      for (let i = 0; i < arr.length; i++) {
+        const t = arr[i];
+        if (t && t.id && t.is_liked) set.add(t.id);
+      }
+    };
+    collectLiked(homeQuickRef);
+    if (Array.isArray(homeRef?.sections)) {
+      for (let i = 0; i < homeRef.sections.length; i++) {
+        collectLiked(homeRef.sections[i]?.items);
+      }
+    }
+    collectLiked(chartsTopRef);
+    collectLiked(chartsVidRef);
+    collectLiked(histRef);
+
+    likedCache.set = set;
+    likedCache.builtRev = likedCache.rev;
+    likedCache.likedRef = likedRef;
+    likedCache.likedLen = likedLen;
+    likedCache.likedFirst = likedFirst;
+    likedCache.likedLast = likedLast;
+    likedCache.homeRef = homeRef;
+    likedCache.homeQuickRef = homeQuickRef;
+    likedCache.homeQuickLen = homeQuickLen;
+    likedCache.homeSecLen = homeSecLen;
+    likedCache.chartsRef = chartsRef;
+    likedCache.chartsTopRef = chartsTopRef;
+    likedCache.chartsTopLen = chartsTopLen;
+    likedCache.chartsVidRef = chartsVidRef;
+    likedCache.chartsVidLen = chartsVidLen;
+    likedCache.histRef = histRef;
+    likedCache.histLen = histLen;
+    return set;
+  }
+
   function isTrackLiked(trackId) {
     if (!trackId) return false;
-    if ((state.likedTracks || []).some((t) => t && t.id === trackId)) return true;
     if (state.snapshot?.current_track?.id === trackId && state.snapshot.current_track.is_liked) return true;
     if (state.snapshot?.current_video?.id === trackId && state.snapshot.current_video.is_liked) return true;
-    const lists = [
-      state.homeData?.quick_picks,
-      ...(state.homeData?.sections || []).map((s) => s.items),
-      state.chartsData?.top_tracks,
-      state.chartsData?.trending_videos,
-      state.historyTracks
-    ];
-    for (const arr of lists) {
-      if (!Array.isArray(arr)) continue;
-      const found = arr.find((t) => t && t.id === trackId);
-      if (found && found.is_liked) return true;
-    }
-    return false;
+    return getLikedIdsSet().has(trackId);
   }
 
   function syncLikeButtonsForTrack(trackId, liked, trackObj = null) {
@@ -8096,6 +8270,7 @@
     } else {
       state.likedTracks = (state.likedTracks || []).filter((t) => t && t.id !== trackId);
     }
+    invalidateLikedCache();
 
     const badge = document.getElementById("likedCountBadge");
     if (badge) badge.textContent = String((state.likedTracks || []).length);
@@ -8708,6 +8883,7 @@
     navigateView,
     toggleLikeTrack,
     isTrackLiked,
+    invalidateLikedCache,
     showToast,
     openThemeStudio,
     openTrackMenu,

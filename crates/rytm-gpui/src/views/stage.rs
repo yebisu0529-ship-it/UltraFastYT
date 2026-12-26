@@ -646,6 +646,7 @@ fn render_track(
     let cover_flow = crate::components::cover_flow::render_with_visualizer(
         app, window, cx, visualizer, hero_col_w, pane_h, stacked,
     );
+    let song_arc = render_song_arc(app, window, cx, SongArcVariant::StagePane);
     let store = &app.store;
     let title = track.as_ref().map_or_else(
         || store.tr(Text::NothingPlaying).to_owned(),
@@ -786,7 +787,7 @@ fn render_track(
         )
         .children(transport)
         .child(loop_controls(app, cx))
-        .children(render_song_arc(app, cx, SongArcVariant::StagePane))
+        .children(song_arc)
         .when(mode != VisualizerMode::Off && !cx.reduce_motion(), |el| {
             el.child(
                 div()
@@ -2079,9 +2080,56 @@ fn collect_upcoming_lyric_ticks(
     ticks
 }
 
+#[derive(Default)]
+struct SongArcBarCache {
+    track_id: String,
+    wf_rev: u32,
+    wf_covered_ms: u64,
+    bar_count: usize,
+    dur_ms: u64,
+    bars: Rc<[SongArcBar]>,
+}
+
+impl SongArcBarCache {
+    fn sample(
+        &mut self,
+        track_id: &str,
+        wf: &IndexedWaveform,
+        bar_count: usize,
+        dur_ms: u64,
+    ) -> Rc<[SongArcBar]> {
+        let wf_rev = wf.map.revision;
+        let wf_covered_ms = wf.map.covered_ms;
+        if self.track_id == track_id
+            && self.wf_rev == wf_rev
+            && self.wf_covered_ms == wf_covered_ms
+            && self.bar_count == bar_count
+            && self.dur_ms == dur_ms
+            && self.bars.len() == bar_count
+        {
+            return Rc::clone(&self.bars);
+        }
+        if self.track_id != track_id {
+            self.track_id.clear();
+            self.track_id.push_str(track_id);
+        }
+        self.wf_rev = wf_rev;
+        self.wf_covered_ms = wf_covered_ms;
+        self.bar_count = bar_count;
+        self.dur_ms = dur_ms;
+        let sampled: Rc<[SongArcBar]> = (0..bar_count)
+            .map(|i| sample_arc_bar(wf, i, bar_count, dur_ms))
+            .collect::<Vec<_>>()
+            .into();
+        self.bars = Rc::clone(&sampled);
+        sampled
+    }
+}
+
 fn render_song_arc(
     app: &UltraFastApp,
-    cx: &Context<UltraFastApp>,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
     variant: SongArcVariant,
 ) -> Option<AnyElement> {
     let store = &app.store;
@@ -2096,7 +2144,7 @@ fn render_song_arc(
         .waveform
         .as_ref()
         .filter(|w| w.track_id == track.id)
-        .cloned();
+        .map(Arc::clone);
     let pos_ms = store.playback_position_ms();
     let dur_ms = store.playback.duration_ms.max(track.duration_ms).max(
         wf.as_ref()
@@ -2133,10 +2181,23 @@ fn render_song_arc(
     let lyric_ticks =
         collect_upcoming_lyric_ticks(bundle, store.lyrics_offset.offset_ms, pos_ms, dur_ms);
 
-    let (pill_id, pin_id_prefix, canvas_h, pin_rail_h) = match variant {
-        SongArcVariant::StagePane => ("stage-arc-climax-pill", "stage-arc-pin", 28.0_f32, 12.0_f32),
-        SongArcVariant::KineticHud => ("stage-hud-climax-pill", "stage-hud-pin", 18.0_f32, 9.0_f32),
+    let (pill_id, pin_id_prefix, cache_id, canvas_h, pin_rail_h) = match variant {
+        SongArcVariant::StagePane => (
+            "stage-arc-climax-pill",
+            "stage-arc-pin",
+            "stage-song-arc-bars",
+            28.0_f32,
+            12.0_f32,
+        ),
+        SongArcVariant::KineticHud => (
+            "stage-hud-climax-pill",
+            "stage-hud-pin",
+            "stage-hud-song-arc-bars",
+            18.0_f32,
+            9.0_f32,
+        ),
     };
+    let bar_cache = window.use_keyed_state(cache_id, cx, |_, _| SongArcBarCache::default());
 
     let jump_tip: SharedString = jump_label
         .unwrap_or_else(|| store.t("Current tempo & section", "現在のテンポとセクション"))
@@ -2244,7 +2305,8 @@ fn render_song_arc(
     });
 
     let entity = cx.entity().downgrade();
-    let wf_paint = wf.clone();
+    let wf_prepaint = wf.as_ref().map(Arc::clone);
+    let wf_paint = wf;
     let pins_paint = pins;
     let ticks_paint = lyric_ticks;
     let beat_halo = if choreo.effective_fx == WaveformFxMode::Dynamic {
@@ -2255,14 +2317,30 @@ fn render_song_arc(
     let luminous = art_color(&store.playback.palette.accent_luminous, p.accent);
 
     let wave_canvas = canvas(
-        move |bounds, window, _cx| {
+        move |bounds, window, cx| {
             let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-            (bounds, hitbox)
-        },
-        move |bounds, (_, hitbox), window, _cx| {
             let w: f32 = bounds.size.width.into();
             let h: f32 = bounds.size.height.into();
-            if !w.is_finite() || !h.is_finite() || w <= 4.0 || h <= 4.0 {
+            let bar_count = if w.is_finite() && h.is_finite() && w > 4.0 && h > 4.0 {
+                ((w / 4.5).round() as usize).clamp(64, 96)
+            } else {
+                0
+            };
+            let bars = (bar_count > 0)
+                .then(|| {
+                    wf_prepaint.as_deref().map(|wf_ref| {
+                        bar_cache.update(cx, |cache, _| {
+                            cache.sample(&wf_ref.track_id, wf_ref, bar_count, dur_ms)
+                        })
+                    })
+                })
+                .flatten();
+            (hitbox, bar_count, bars)
+        },
+        move |bounds, (hitbox, bar_count, bars), window, _cx| {
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            if bar_count == 0 || !w.is_finite() || !h.is_finite() || w <= 4.0 || h <= 4.0 {
                 return;
             }
 
@@ -2294,7 +2372,6 @@ fn render_song_arc(
                 }
             }
 
-            let bar_count = ((w / 4.5).round() as usize).clamp(64, 96);
             let step = w / bar_count as f32;
             let bar_w = (step * 0.64).clamp(1.2, (step - 0.5).max(1.2));
             let min_h = (wave_h * 0.14).clamp(2.0, wave_h);
@@ -2304,8 +2381,7 @@ fn render_song_arc(
             for i in 0..bar_count {
                 let frac = (i as f32 + 0.5) / bar_count as f32;
                 let played = dur_ms > 0 && frac <= progress;
-                let (bar_h, color) = if let Some(wf_ref) = wf_paint.as_deref() {
-                    let bar = sample_arc_bar(wf_ref, i, bar_count, dur_ms);
+                let (bar_h, color) = if let Some(bar) = bars.as_deref().and_then(|b| b.get(i)) {
                     if bar.covered {
                         let bh = (min_h + bar.peak * (wave_h - min_h)).clamp(min_h, wave_h);
                         let c = waveform::spectral_bar_color(
@@ -2534,7 +2610,7 @@ fn render_kinetic_focus_hud(
         store.t("Exit Focus", "集中モードを終了")
     };
     let was_fullscreen = store.fullscreen;
-    let song_arc = render_song_arc(app, cx, SongArcVariant::KineticHud);
+    let song_arc = render_song_arc(app, window, cx, SongArcVariant::KineticHud);
     let glass_bg = if p.dark {
         rgb(0x0b0d13).alpha(0.62)
     } else {
@@ -5324,6 +5400,53 @@ mod tests {
         assert!((edge.peak - (1.0_f32 / 101.0).sqrt()).abs() < 1e-6);
         assert!(sample_arc_bar(&wf, 1, 4, 404).covered);
         assert!(!sample_arc_bar(&wf, 2, 4, 404).covered);
+    }
+
+    #[test]
+    fn song_arc_bar_cache_memoizes_and_invalidates_on_track_revision_coverage_width_or_duration() {
+        let make_wf = |track_id: &str, revision: u32, covered_ms: u64| {
+            IndexedWaveform::from_update(rytm_core::WaveformUpdate {
+                track_id: track_id.into(),
+                playback_epoch: None,
+                map: rytm_core::TrackWaveformMap {
+                    revision,
+                    duration_ms: 400,
+                    covered_ms,
+                    bin_width_ms: 100,
+                    peaks: vec![64, 128, 192, 255],
+                    low: vec![80, 120, 160, 200],
+                    ..Default::default()
+                },
+            })
+        };
+        let wf = make_wf("track-a", 1, 200);
+        let mut cache = SongArcBarCache::default();
+        let first = cache.sample(&wf.track_id, &wf, 64, 400);
+        let expected: Vec<SongArcBar> = (0..64).map(|i| sample_arc_bar(&wf, i, 64, 400)).collect();
+        assert_eq!(&*first, expected.as_slice());
+
+        let hit = cache.sample(&wf.track_id, &wf, 64, 400);
+        assert!(Rc::ptr_eq(&first, &hit));
+
+        let resized = cache.sample(&wf.track_id, &wf, 80, 400);
+        assert!(!Rc::ptr_eq(&hit, &resized));
+        assert_eq!(resized.len(), 80);
+
+        let redur = cache.sample(&wf.track_id, &wf, 80, 500);
+        assert!(!Rc::ptr_eq(&resized, &redur));
+
+        let more_covered = make_wf("track-a", 1, 400);
+        let covered_bars = cache.sample(&more_covered.track_id, &more_covered, 80, 500);
+        assert!(!Rc::ptr_eq(&redur, &covered_bars));
+        assert!(covered_bars[50].covered && !redur[50].covered);
+
+        let next_rev = make_wf("track-a", 2, 400);
+        let rev_bars = cache.sample(&next_rev.track_id, &next_rev, 80, 500);
+        assert!(!Rc::ptr_eq(&covered_bars, &rev_bars));
+
+        let other_track = make_wf("track-b", 2, 400);
+        let track_bars = cache.sample(&other_track.track_id, &other_track, 80, 500);
+        assert!(!Rc::ptr_eq(&rev_bars, &track_bars));
     }
 
     #[test]

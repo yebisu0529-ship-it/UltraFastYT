@@ -57,50 +57,59 @@ impl LibraryDb {
     pub fn record_listen(&self, track: &Track, heard_ms: u64) -> Result<i64> {
         let track_json = serde_json::to_string(track)?;
         let conn = self.conn.lock();
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO play_history (track_id, track_json, played_at, listen_ms, counted)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                track.id,
-                track_json,
-                now_iso(),
-                i64::try_from(heard_ms).unwrap_or(i64::MAX),
-                counts_as_play(heard_ms, track.duration_ms),
-            ],
-        )?;
+        )?
+        .execute(params![
+            track.id,
+            track_json,
+            now_iso(),
+            i64::try_from(heard_ms).unwrap_or(i64::MAX),
+            counts_as_play(heard_ms, track.duration_ms),
+        ])?;
         Ok(conn.last_insert_rowid())
     }
 
     /// The same listen went on.
     pub fn update_listen(&self, row: i64, heard_ms: u64, duration_ms: u64) -> Result<()> {
-        self.conn.lock().execute(
-            "UPDATE play_history SET listen_ms = ?2, counted = ?3 WHERE seq = ?1",
-            params![
+        let conn = self.conn.lock();
+        conn.prepare_cached("UPDATE play_history SET listen_ms = ?2, counted = ?3 WHERE seq = ?1")?
+            .execute(params![
                 row,
                 i64::try_from(heard_ms).unwrap_or(i64::MAX),
                 counts_as_play(heard_ms, duration_ms),
-            ],
-        )?;
+            ])?;
         Ok(())
     }
 
     /// The history as a listener reads it: newest first, every recording at most once per
     /// local day.
     pub fn list_history(&self, limit: usize) -> Result<Vec<Track>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT track_json, played_at FROM play_history
-                 WHERE counted OR listen_ms >= ?1 ORDER BY seq DESC",
+            let mut stmt = conn.prepare_cached(
+                "SELECT track_id, played_at, track_json FROM play_history
+                 WHERE counted != 0 OR listen_ms >= ?1 ORDER BY seq DESC",
             )?;
             let mut rows = stmt.query([HISTORY_ROW_MS as i64])?;
+            let mut seen_ids: HashSet<(Option<NaiveDate>, String)> = HashSet::new();
             let mut listed: HashSet<(Option<NaiveDate>, RecordingKey)> = HashSet::new();
             let mut tracks: Vec<Track> = Vec::new();
             while tracks.len() < limit
                 && let Some(row) = rows.next()?
             {
-                let track: Track = serde_json::from_str(&row.get::<_, String>(0)?)?;
-                let day = parse_time(&row.get::<_, String>(1)?)
-                    .map(|time| time.with_timezone(&Local).date_naive());
+                let track_id: String = row.get(0)?;
+                let played_at: String = row.get(1)?;
+                let day =
+                    parse_time(&played_at).map(|time| time.with_timezone(&Local).date_naive());
+                if !seen_ids.insert((day, track_id)) {
+                    continue;
+                }
+                let track_json: String = row.get(2)?;
+                let track: Track = serde_json::from_str(&track_json)?;
                 if listed.insert((day, RecordingKey::of(&track))) {
                     tracks.push(track);
                 }
@@ -113,9 +122,9 @@ impl LibraryDb {
     /// The latest counted plays, newest first.
     pub fn recent_plays(&self, limit: usize) -> Result<Vec<HeardPlay>> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT track_json, played_at, listen_ms FROM play_history
-                 WHERE counted ORDER BY seq DESC LIMIT ?1",
+                 WHERE counted != 0 ORDER BY seq DESC LIMIT ?1",
             )?;
             let mut rows = stmt.query([i64::try_from(limit).unwrap_or(i64::MAX)])?;
             let mut plays = Vec::new();
@@ -145,20 +154,20 @@ impl LibraryDb {
     /// Totals, top artists, top tracks and per-day counts over the counted plays.
     pub fn listening_stats(&self) -> Result<ListeningStats> {
         self.with_reader(|conn| {
-            let (total_plays, total_listen_ms): (i64, i64) = conn.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(listen_ms), 0) FROM play_history WHERE counted",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
+            let (total_plays, total_listen_ms): (i64, i64) = conn
+                .prepare_cached(
+                    "SELECT COUNT(*), COALESCE(SUM(listen_ms), 0) FROM play_history WHERE counted != 0",
+                )?
+                .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
             let (top_artists, top_tracks) = top_lists(conn)?;
 
             // All timestamps are RFC 3339 UTC, so the first ten characters are the
             // calendar date.
-            let mut daily_stmt = conn.prepare(
+            let mut daily_stmt = conn.prepare_cached(
                 "SELECT substr(played_at, 1, 10) AS day, COUNT(*) AS play_count,
                         COALESCE(SUM(listen_ms), 0) AS total_ms
                  FROM play_history
-                 WHERE counted
+                 WHERE counted != 0
                  GROUP BY day
                  ORDER BY day ASC",
             )?;
@@ -187,9 +196,9 @@ impl LibraryDb {
 /// song with guests counts for its lead artist.
 fn top_lists(conn: &Connection) -> Result<(Vec<ArtistCount>, Vec<TrackCount>)> {
     // SQLite takes the other columns from the row that MAX(seq) picked, so the newest one.
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT track_json, COUNT(*), SUM(listen_ms), MAX(seq)
-         FROM play_history WHERE counted GROUP BY track_id ORDER BY MAX(seq) DESC",
+         FROM play_history WHERE counted != 0 GROUP BY track_id ORDER BY MAX(seq) DESC",
     )?;
     let mut rows = stmt.query([])?;
     let mut artists: HashMap<String, ArtistCount> = HashMap::new();
@@ -370,6 +379,24 @@ mod tests {
     fn an_empty_history_has_empty_statistics() -> Result<()> {
         let stats = LibraryDb::open_in_memory()?.listening_stats()?;
         assert_eq!(stats, ListeningStats::default());
+        Ok(())
+    }
+
+    #[test]
+    fn list_history_skips_json_decode_for_duplicate_track_id_on_same_day() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "INSERT INTO play_history (track_id, track_json, played_at, listen_ms, counted)
+                 VALUES ('dup', 'not-valid-json', '2026-12-08T10:00:00+00:00', 60000, 1)",
+                [],
+            )?;
+        }
+        let newest = db.record_listen(&track("dup", "Song", "Artist"), 60_000)?;
+        backdate(&db, newest, "2026-12-08T12:00:00+00:00");
+
+        assert_eq!(ids(db.list_history(10)?), ["dup"]);
         Ok(())
     }
 }

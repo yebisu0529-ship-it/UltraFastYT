@@ -10,7 +10,6 @@ pub const DEFAULT_SHEETSAGE_PORT: u16 = 17862;
 pub const SHEETSAGE_ENGINE_LABEL: &str = "SheetSage2 (Local)";
 pub const SHEETSAGE_LICENSE_LABEL: &str = "CC BY-NC 4.0 (Non-Commercial)";
 
-
 const MAX_LABEL_CHARS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -268,7 +267,9 @@ fn clamp_label(raw: &str) -> String {
 fn diatonic_bass(root: &str, interval: &str) -> Option<String> {
     const LETTERS: [char; 7] = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
     const NATURAL: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
-    let root_letter = LETTERS.iter().position(|&letter| root.starts_with(letter))?;
+    let root_letter = LETTERS
+        .iter()
+        .position(|&letter| root.starts_with(letter))?;
     let root_acc = match &root[1..] {
         "bb" | "♭♭" => -2,
         "b" | "♭" => -1,
@@ -284,10 +285,12 @@ fn diatonic_bass(root: &str, interval: &str) -> Option<String> {
     }
     let degree_acc = interval[..interval.len() - digits.len()]
         .bytes()
-        .fold(0, |acc, byte| (acc + if byte == b'b' { -1 } else { 1 }) % 12);
+        .fold(0, |acc, byte| {
+            (acc + if byte == b'b' { -1 } else { 1 }) % 12
+        });
     let target_letter = (root_letter + degree - 1) % 7;
-    let target_pc = (NATURAL[root_letter] + root_acc + NATURAL[(degree - 1) % 7] + degree_acc)
-        .rem_euclid(12);
+    let target_pc =
+        (NATURAL[root_letter] + root_acc + NATURAL[(degree - 1) % 7] + degree_acc).rem_euclid(12);
     let accidental = match (target_pc - NATURAL[target_letter] + 6).rem_euclid(12) - 6 {
         -2 => "♭♭",
         -1 => "♭",
@@ -363,7 +366,12 @@ pub fn format_sheetsage_chord_label(raw: &str) -> String {
         s
     };
     let bass = bass_part
-        .map(|interval| format!("/{}", diatonic_bass(root, interval).as_deref().unwrap_or(interval)))
+        .map(|interval| {
+            format!(
+                "/{}",
+                diatonic_bass(root, interval).as_deref().unwrap_or(interval)
+            )
+        })
         .unwrap_or_default();
     let root_display = root.replace('b', "♭").replace('#', "♯");
     format!("{root_display}{q_display}{bass}")
@@ -452,11 +460,10 @@ pub fn layout_chord_chart_lines(chart: &TrackChordChart, ja: bool) -> Vec<ChordC
         return Vec::new();
     }
 
-    let sec_at = |t_ms: u32| -> Option<usize> {
-        chart.sections.iter().position(|sec| {
-            sec.start_ms <= t_ms.saturating_add(50) && t_ms.saturating_add(50) < sec.end_ms
-        })
-    };
+    let bars_sorted = bars.is_sorted_by_key(|b| b.1);
+    let sections_sorted = chart.sections.is_sorted_by_key(|s| s.start_ms);
+    let melody_sorted = chart.melody.is_sorted_by_key(|n| n.start_ms);
+    let chords_sorted = chart.chords.is_sorted_by_key(|c| c.start_ms);
 
     struct BarGroup {
         section_idx: Option<usize>,
@@ -464,9 +471,30 @@ pub fn layout_chord_chart_lines(chart: &TrackChordChart, ja: bool) -> Vec<ChordC
         bars: Vec<(usize, u32, u32)>,
     }
 
+    let mut sec_cursor = 0usize;
     let mut groups: Vec<BarGroup> = Vec::new();
     for bar in bars {
-        let sec_idx = sec_at(bar.1);
+        let q = bar.1.saturating_add(50);
+        let sec_idx = if bars_sorted && sections_sorted {
+            while sec_cursor < chart.sections.len() && chart.sections[sec_cursor].end_ms <= q {
+                sec_cursor += 1;
+            }
+            chart
+                .sections
+                .get(sec_cursor)
+                .filter(|sec| sec.start_ms <= q)
+                .map(|_| sec_cursor)
+        } else if sections_sorted {
+            let upper = chart.sections.partition_point(|sec| sec.start_ms <= q);
+            chart.sections[..upper]
+                .iter()
+                .position(|sec| q < sec.end_ms)
+        } else {
+            chart
+                .sections
+                .iter()
+                .position(|sec| sec.start_ms <= q && q < sec.end_ms)
+        };
         let new_sec =
             sec_idx.is_some() && groups.last().is_none_or(|prev| prev.section_idx != sec_idx);
         if groups.is_empty() || groups.last().is_some_and(|g| g.bars.len() >= 4) || new_sec {
@@ -489,6 +517,8 @@ pub fn layout_chord_chart_lines(chart: &TrackChordChart, ja: bool) -> Vec<ChordC
         }
     }
 
+    let mut melody_cursor = 0usize;
+    let mut chord_cursor = 0usize;
     let mut out = Vec::with_capacity(groups.len());
     for (
         line_index,
@@ -504,11 +534,33 @@ pub fn layout_chord_chart_lines(chart: &TrackChordChart, ja: bool) -> Vec<ChordC
         let mut p_min = u8::MAX;
         let mut p_max = 0u8;
         let mut line_notes = Vec::new();
-        for note in &chart.melody {
-            if note.end_ms > line_start && note.start_ms < line_end {
-                p_min = p_min.min(note.pitch);
-                p_max = p_max.max(note.pitch);
-                line_notes.push(note);
+        if melody_sorted {
+            let start_idx = if bars_sorted {
+                while melody_cursor < chart.melody.len()
+                    && chart.melody[melody_cursor].end_ms <= line_start
+                {
+                    melody_cursor += 1;
+                }
+                melody_cursor
+            } else {
+                0
+            };
+            let upper =
+                start_idx + chart.melody[start_idx..].partition_point(|n| n.start_ms < line_end);
+            for note in &chart.melody[start_idx..upper] {
+                if note.end_ms > line_start {
+                    p_min = p_min.min(note.pitch);
+                    p_max = p_max.max(note.pitch);
+                    line_notes.push(note);
+                }
+            }
+        } else {
+            for note in &chart.melody {
+                if note.end_ms > line_start && note.start_ms < line_end {
+                    p_min = p_min.min(note.pitch);
+                    p_max = p_max.max(note.pitch);
+                    line_notes.push(note);
+                }
             }
         }
         let (pitch_min, pitch_max) = if p_min <= p_max {
@@ -517,22 +569,21 @@ pub fn layout_chord_chart_lines(chart: &TrackChordChart, ja: bool) -> Vec<ChordC
             (60, 72)
         };
 
+        let mut bar_note_cursor = 0usize;
         let mut bar_views = Vec::with_capacity(group_bars.len());
         for (bar_index, start_ms, end_ms) in group_bars {
             let len = end_ms.saturating_sub(start_ms).max(1) as f32;
             let lead_tol = (len * 0.08) as u32;
+            let lo = start_ms.saturating_add(20);
+            let hi = end_ms.saturating_sub(20);
             let mut chords = Vec::new();
-            for (k, seg) in chart
-                .chords
-                .iter()
-                .filter(|c| {
-                    c.end_ms > start_ms.saturating_add(20) && c.start_ms < end_ms.saturating_sub(20)
-                })
-                .enumerate()
-            {
+            let mut matched = 0usize;
+            let mut push_chord = |seg: &ChordSegment| {
+                let k = matched;
+                matched += 1;
                 let starts_in_bar = seg.start_ms.saturating_add(lead_tol) >= start_ms;
                 if !starts_in_bar && k > 0 {
-                    continue;
+                    return;
                 }
                 let offset_ratio = if starts_in_bar {
                     (seg.start_ms.saturating_sub(start_ms) as f32 / len).clamp(0.0, 0.92)
@@ -546,22 +597,71 @@ pub fn layout_chord_chart_lines(chart: &TrackChordChart, ja: bool) -> Vec<ChordC
                     starts_in_bar,
                     offset_ratio,
                 });
-            }
-            let notes: Vec<ChordChartBarNote> = line_notes
-                .iter()
-                .filter(|n| n.end_ms > start_ms && n.start_ms < end_ms)
-                .map(|n| {
-                    let x0 = (n.start_ms.saturating_sub(start_ms) as f32 / len).clamp(0.0, 1.0);
-                    let x1 = (n.end_ms.saturating_sub(start_ms) as f32 / len).clamp(x0, 1.0);
-                    ChordChartBarNote {
-                        start_ms: n.start_ms,
-                        end_ms: n.end_ms,
-                        pitch: n.pitch,
-                        x0_ratio: x0,
-                        x1_ratio: x1,
+            };
+            if chords_sorted {
+                let start_idx = if bars_sorted {
+                    while chord_cursor < chart.chords.len()
+                        && chart.chords[chord_cursor].end_ms <= lo
+                    {
+                        chord_cursor += 1;
                     }
-                })
-                .collect();
+                    chord_cursor
+                } else {
+                    0
+                };
+                let upper =
+                    start_idx + chart.chords[start_idx..].partition_point(|c| c.start_ms < hi);
+                for seg in &chart.chords[start_idx..upper] {
+                    if seg.end_ms > lo {
+                        push_chord(seg);
+                    }
+                }
+            } else {
+                for seg in &chart.chords {
+                    if seg.end_ms > lo && seg.start_ms < hi {
+                        push_chord(seg);
+                    }
+                }
+            }
+
+            let mut notes = Vec::new();
+            let mut push_note = |n: &MelodyContourNote| {
+                let x0 = (n.start_ms.saturating_sub(start_ms) as f32 / len).clamp(0.0, 1.0);
+                let x1 = (n.end_ms.saturating_sub(start_ms) as f32 / len).clamp(x0, 1.0);
+                notes.push(ChordChartBarNote {
+                    start_ms: n.start_ms,
+                    end_ms: n.end_ms,
+                    pitch: n.pitch,
+                    x0_ratio: x0,
+                    x1_ratio: x1,
+                });
+            };
+            if melody_sorted {
+                let start_idx = if bars_sorted {
+                    while bar_note_cursor < line_notes.len()
+                        && line_notes[bar_note_cursor].end_ms <= start_ms
+                    {
+                        bar_note_cursor += 1;
+                    }
+                    bar_note_cursor
+                } else {
+                    0
+                };
+                let upper =
+                    start_idx + line_notes[start_idx..].partition_point(|n| n.start_ms < end_ms);
+                for n in &line_notes[start_idx..upper] {
+                    if n.end_ms > start_ms {
+                        push_note(n);
+                    }
+                }
+            } else {
+                for n in &line_notes {
+                    if n.end_ms > start_ms && n.start_ms < end_ms {
+                        push_note(n);
+                    }
+                }
+            }
+
             let dense = chords.len() >= 3
                 || chords
                     .iter()
@@ -707,5 +807,237 @@ mod tests {
         assert!(lines[0].bars[1].chords[1].starts_in_bar);
         assert_eq!(lines[1].section_label, "Aメロ");
         assert_eq!(lines[1].bars.len(), 4);
+    }
+
+    fn naive_layout_reference(chart: &TrackChordChart, ja: bool) -> Vec<ChordChartLineView> {
+        if chart.downbeats_ms.is_empty() {
+            return Vec::new();
+        }
+        let mut bars: Vec<(usize, u32, u32)> = Vec::with_capacity(chart.downbeats_ms.len());
+        for (idx, &start_ms) in chart.downbeats_ms.iter().enumerate() {
+            let end_ms = if idx + 1 < chart.downbeats_ms.len() {
+                chart.downbeats_ms[idx + 1]
+            } else {
+                let fallback_len = idx
+                    .checked_sub(1)
+                    .map(|prev| start_ms.saturating_sub(chart.downbeats_ms[prev]))
+                    .filter(|&len| len > 0)
+                    .unwrap_or(2_000);
+                let candidate = start_ms.saturating_add(fallback_len);
+                if chart.duration_ms > start_ms {
+                    chart.duration_ms.min(candidate)
+                } else {
+                    candidate
+                }
+            };
+            if end_ms > start_ms {
+                bars.push((idx, start_ms, end_ms));
+            }
+        }
+        if bars.is_empty() {
+            return Vec::new();
+        }
+        let sec_at = |t_ms: u32| -> Option<usize> {
+            chart.sections.iter().position(|sec| {
+                sec.start_ms <= t_ms.saturating_add(50) && t_ms.saturating_add(50) < sec.end_ms
+            })
+        };
+        type NaiveBarGroup = (Option<usize>, String, Vec<(usize, u32, u32)>);
+        let mut groups: Vec<NaiveBarGroup> = Vec::new();
+        for bar in bars {
+            let sec_idx = sec_at(bar.1);
+            let new_sec = sec_idx.is_some() && groups.last().is_none_or(|prev| prev.0 != sec_idx);
+            if groups.is_empty() || groups.last().is_some_and(|g| g.2.len() >= 4) || new_sec {
+                let label = if new_sec {
+                    sec_idx
+                        .and_then(|i| chart.sections.get(i))
+                        .map(|s| localize_chord_section_label(&s.label, ja))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                groups.push((sec_idx, label, Vec::new()));
+            }
+            groups.last_mut().unwrap().2.push(bar);
+        }
+        let mut out = Vec::with_capacity(groups.len());
+        for (line_index, (_, section_label, group_bars)) in groups.into_iter().enumerate() {
+            let line_start = group_bars[0].1;
+            let line_end = group_bars[group_bars.len() - 1].2;
+            let mut p_min = u8::MAX;
+            let mut p_max = 0u8;
+            let mut line_notes = Vec::new();
+            for note in &chart.melody {
+                if note.end_ms > line_start && note.start_ms < line_end {
+                    p_min = p_min.min(note.pitch);
+                    p_max = p_max.max(note.pitch);
+                    line_notes.push(note);
+                }
+            }
+            let (pitch_min, pitch_max) = if p_min <= p_max {
+                (p_min.saturating_sub(1), p_max.saturating_add(1).min(127))
+            } else {
+                (60, 72)
+            };
+            let mut bar_views = Vec::with_capacity(group_bars.len());
+            for (bar_index, start_ms, end_ms) in group_bars {
+                let len = end_ms.saturating_sub(start_ms).max(1) as f32;
+                let lead_tol = (len * 0.08) as u32;
+                let mut chords = Vec::new();
+                for (k, seg) in chart
+                    .chords
+                    .iter()
+                    .filter(|c| {
+                        c.end_ms > start_ms.saturating_add(20)
+                            && c.start_ms < end_ms.saturating_sub(20)
+                    })
+                    .enumerate()
+                {
+                    let starts_in_bar = seg.start_ms.saturating_add(lead_tol) >= start_ms;
+                    if !starts_in_bar && k > 0 {
+                        continue;
+                    }
+                    let offset_ratio = if starts_in_bar {
+                        (seg.start_ms.saturating_sub(start_ms) as f32 / len).clamp(0.0, 0.92)
+                    } else {
+                        0.0
+                    };
+                    chords.push(ChordChartBarChord {
+                        start_ms: seg.start_ms,
+                        end_ms: seg.end_ms,
+                        label: seg.label.clone(),
+                        starts_in_bar,
+                        offset_ratio,
+                    });
+                }
+                let notes: Vec<ChordChartBarNote> = line_notes
+                    .iter()
+                    .filter(|n| n.end_ms > start_ms && n.start_ms < end_ms)
+                    .map(|n| {
+                        let x0 = (n.start_ms.saturating_sub(start_ms) as f32 / len).clamp(0.0, 1.0);
+                        let x1 = (n.end_ms.saturating_sub(start_ms) as f32 / len).clamp(x0, 1.0);
+                        ChordChartBarNote {
+                            start_ms: n.start_ms,
+                            end_ms: n.end_ms,
+                            pitch: n.pitch,
+                            x0_ratio: x0,
+                            x1_ratio: x1,
+                        }
+                    })
+                    .collect();
+                let dense = chords.len() >= 3
+                    || chords
+                        .iter()
+                        .map(|c| c.label.chars().count())
+                        .sum::<usize>()
+                        > 14;
+                bar_views.push(ChordChartBarView {
+                    bar_index,
+                    start_ms,
+                    end_ms,
+                    chords,
+                    notes,
+                    dense,
+                });
+            }
+            out.push(ChordChartLineView {
+                line_index,
+                section_label,
+                start_ms: line_start,
+                end_ms: line_end,
+                pitch_min,
+                pitch_max,
+                bars: bar_views,
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn multi_hundred_bar_layout_with_overlaps_matches_naive_scan_identically() {
+        let bar_count = 400u32;
+        let bar_ms = 1_800u32;
+        let downbeats_ms: Vec<u32> = (0..bar_count).map(|b| b * bar_ms).collect();
+        let duration_ms = bar_count * bar_ms;
+
+        let mut chords = Vec::new();
+        for b in 0..bar_count {
+            let start = b * bar_ms;
+            if b % 17 == 0 {
+                chords.push(ChordSegment {
+                    start_ms: start,
+                    end_ms: (start + bar_ms * 6).min(duration_ms),
+                    label: "Cm11/G".into(),
+                });
+            }
+            chords.push(ChordSegment {
+                start_ms: start.saturating_sub(if b > 0 && b % 5 == 0 { 90 } else { 0 }),
+                end_ms: start + bar_ms / 2 + 120,
+                label: format!("F♯m7♭5_{}", b % 8),
+            });
+            chords.push(ChordSegment {
+                start_ms: start + bar_ms / 2,
+                end_ms: (start + bar_ms + 300).min(duration_ms),
+                label: "B7".into(),
+            });
+        }
+
+        let mut melody = Vec::new();
+        for i in 0..1_200u32 {
+            let start = i * 580;
+            if start >= duration_ms {
+                break;
+            }
+            let span = if i % 19 == 0 { 5_400 } else { 420 };
+            melody.push(MelodyContourNote {
+                start_ms: start,
+                end_ms: (start + span).min(duration_ms),
+                pitch: 52 + (i % 28) as u8,
+            });
+        }
+
+        let section_names = ["intro", "verse", "pre-chorus", "chorus", "bridge", "outro"];
+        let mut sections = Vec::new();
+        for s in 0..16u32 {
+            let start = s * 24 * bar_ms;
+            if start >= duration_ms {
+                break;
+            }
+            let end = (start + 26 * bar_ms).min(duration_ms);
+            sections.push(ChordSectionSpan {
+                start_ms: start,
+                end_ms: end,
+                label: section_names[(s as usize) % section_names.len()].into(),
+            });
+        }
+
+        let mut unsorted = TrackChordChart {
+            version: CHORD_CHART_VERSION,
+            duration_ms,
+            bpm: Some(133.0),
+            key_label: Some("E minor".into()),
+            meter_label: Some("4/4".into()),
+            downbeats_ms,
+            chords,
+            melody,
+            sections,
+        };
+        unsorted.chords.reverse();
+        unsorted.melody.reverse();
+        unsorted.sections.reverse();
+        assert_eq!(
+            layout_chord_chart_lines(&unsorted, false),
+            naive_layout_reference(&unsorted, false)
+        );
+
+        let mut sorted = unsorted;
+        sorted.sanitize();
+        assert!(sorted.downbeats_ms.len() >= 400);
+        for ja in [false, true] {
+            assert_eq!(
+                layout_chord_chart_lines(&sorted, ja),
+                naive_layout_reference(&sorted, ja)
+            );
+        }
     }
 }

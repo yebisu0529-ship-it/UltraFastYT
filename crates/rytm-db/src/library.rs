@@ -79,6 +79,10 @@ impl ReaderPool {
             conn.busy_timeout(Duration::from_millis(5_000))?;
             conn.pragma_update(None, "query_only", true)?;
             conn.pragma_update(None, "foreign_keys", true)?;
+            conn.execute_batch(
+                "PRAGMA temp_store = MEMORY;
+                 PRAGMA mmap_size = 67108864;",
+            )?;
             readers.push(Mutex::new(conn));
         }
         Ok(Self {
@@ -220,11 +224,9 @@ impl LibraryDb {
     /// Returns whether the track id currently carries a like.
     pub fn is_liked(&self, id: &str) -> Result<bool> {
         self.with_reader(|conn| {
-            let liked: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM liked_tracks WHERE id = ?1)",
-                params![id],
-                |row| row.get(0),
-            )?;
+            let mut stmt =
+                conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM liked_tracks WHERE id = ?1)")?;
+            let liked: bool = stmt.query_row(params![id], |row| row.get(0))?;
             Ok(liked)
         })
     }
@@ -645,12 +647,10 @@ impl LibraryDb {
     /// Reads the saved lyrics timing offset in milliseconds for one track, if any.
     pub fn get_lyrics_offset(&self, track_id: &str) -> Result<Option<i64>> {
         self.with_reader(|conn| {
-            let offset_ms: Option<i64> = conn
-                .query_row(
-                    "SELECT offset_ms FROM lyrics_offsets WHERE track_id = ?1",
-                    params![track_id],
-                    |row| row.get(0),
-                )
+            let mut stmt =
+                conn.prepare_cached("SELECT offset_ms FROM lyrics_offsets WHERE track_id = ?1")?;
+            let offset_ms: Option<i64> = stmt
+                .query_row(params![track_id], |row| row.get(0))
                 .optional()?;
             Ok(offset_ms)
         })
@@ -681,12 +681,11 @@ impl LibraryDb {
     /// Reads the cached SponsorBlock segments for one cache key, if any.
     pub fn get_cached_sponsorblock(&self, cache_key: &str) -> Result<Option<Vec<SponsorSegment>>> {
         self.with_reader(|conn| {
-            let json: Option<String> = conn
-                .query_row(
-                    "SELECT segments_json FROM sponsorblock_cache WHERE cache_key = ?1",
-                    params![cache_key],
-                    |row| row.get(0),
-                )
+            let mut stmt = conn.prepare_cached(
+                "SELECT segments_json FROM sponsorblock_cache WHERE cache_key = ?1",
+            )?;
+            let json: Option<String> = stmt
+                .query_row(params![cache_key], |row| row.get(0))
                 .optional()?;
             match json {
                 Some(json) => Ok(Some(serde_json::from_str(&json)?)),
@@ -882,20 +881,21 @@ impl LibraryDb {
         let index = i64::try_from(index).unwrap_or(i64::MAX);
         let position = i64::try_from(position).unwrap_or(i64::MAX);
         let conn = self.conn.lock();
-        if conn.execute(
-            "UPDATE queue_resume SET position_ms = ?3
-             WHERE queue_index = ?1 AND track_id = ?2",
-            params![index, id, position],
-        )? == 0
-        {
+        let updated = conn
+            .prepare_cached(
+                "UPDATE queue_resume SET position_ms = ?3
+                 WHERE queue_index = ?1 AND track_id = ?2",
+            )?
+            .execute(params![index, id, position])?;
+        if updated == 0 {
             // An older player may have saved this queue without a resume row.
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT OR IGNORE INTO queue_resume (id, queue_index, track_id, position_ms)
                  SELECT id, ?1, ?2, ?3 FROM queue_snapshot
                  WHERE json_extract(queue_json, '$.current_index') = ?1
                    AND json_extract(queue_json, '$.items[' || ?1 || '].id') = ?2",
-                params![index, id, position],
-            )?;
+            )?
+            .execute(params![index, id, position])?;
         }
         Ok(())
     }
@@ -940,7 +940,7 @@ impl LibraryDb {
     ) -> Result<()> {
         let conn = self.conn.lock();
         let now = now_iso();
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO audio_cache_index
                 (id, file_name, size_bytes, mime_type, last_accessed_at, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)
@@ -949,28 +949,27 @@ impl LibraryDb {
                 size_bytes = excluded.size_bytes,
                 mime_type = excluded.mime_type,
                 last_accessed_at = excluded.last_accessed_at",
-            params![
-                id,
-                file_name,
-                i64::try_from(size_bytes).unwrap_or(i64::MAX),
-                mime_type,
-                now
-            ],
-        )?;
+        )?
+        .execute(params![
+            id,
+            file_name,
+            i64::try_from(size_bytes).unwrap_or(i64::MAX),
+            mime_type,
+            now
+        ])?;
         Ok(())
     }
 
     /// Reads one index row.
     pub(crate) fn cache_entry(&self, id: &str) -> Result<Option<AudioCacheEntry>> {
         self.with_reader(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT id, file_name, size_bytes, mime_type, last_accessed_at, created_at
-                     FROM audio_cache_index
-                     WHERE id = ?1",
-                    params![id],
-                    Self::cache_entry_row,
-                )
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, file_name, size_bytes, mime_type, last_accessed_at, created_at
+                 FROM audio_cache_index
+                 WHERE id = ?1",
+            )?;
+            Ok(stmt
+                .query_row(params![id], Self::cache_entry_row)
                 .optional()?)
         })
     }
@@ -978,24 +977,25 @@ impl LibraryDb {
     /// Refreshes `last_accessed_at` for one entry; returns whether it existed.
     pub(crate) fn cache_touch(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock();
-        let touched = conn.execute(
-            "UPDATE audio_cache_index SET last_accessed_at = ?2 WHERE id = ?1",
-            params![id, now_iso()],
-        )?;
+        let touched = conn
+            .prepare_cached("UPDATE audio_cache_index SET last_accessed_at = ?2 WHERE id = ?1")?
+            .execute(params![id, now_iso()])?;
         Ok(touched > 0)
     }
 
     /// Removes one index row; returns whether it existed.
     pub(crate) fn cache_remove(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock();
-        let removed = conn.execute("DELETE FROM audio_cache_index WHERE id = ?1", params![id])?;
+        let removed = conn
+            .prepare_cached("DELETE FROM audio_cache_index WHERE id = ?1")?
+            .execute(params![id])?;
         Ok(removed > 0)
     }
 
     /// Lists all entries, least-recently-accessed first.
     pub(crate) fn cache_entries_lru(&self) -> Result<Vec<AudioCacheEntry>> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, file_name, size_bytes, mime_type, last_accessed_at, created_at
                  FROM audio_cache_index
                  ORDER BY last_accessed_at ASC, created_at ASC, id ASC",
@@ -1054,36 +1054,34 @@ impl LibraryDb {
             || (duration_ms > 0
                 && position_ms.saturating_mul(100) >= duration_ms.saturating_mul(95))
         {
-            conn.execute(
-                "DELETE FROM video_progress WHERE video_id = ?1",
-                params![video_id],
-            )?;
+            conn.prepare_cached("DELETE FROM video_progress WHERE video_id = ?1")?
+                .execute(params![video_id])?;
             return Ok(None);
         }
 
         let now = now_iso();
         let tx = conn.transaction()?;
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO video_progress (video_id, position_ms, duration_ms, updated_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (video_id) DO UPDATE SET
                 position_ms = excluded.position_ms,
                 duration_ms = excluded.duration_ms,
                 updated_at = excluded.updated_at",
-            params![
-                video_id,
-                i64::try_from(position_ms).unwrap_or(i64::MAX),
-                i64::try_from(duration_ms).unwrap_or(i64::MAX),
-                now
-            ],
-        )?;
+        )?
+        .execute(params![
+            video_id,
+            i64::try_from(position_ms).unwrap_or(i64::MAX),
+            i64::try_from(duration_ms).unwrap_or(i64::MAX),
+            now
+        ])?;
 
         if let Some(item) = item.filter(|item| item.id == video_id) {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT OR REPLACE INTO video_resume_details (video_id, title, channel, is_short)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![video_id, item.title, item.channel, item.is_short],
-            )?;
+            )?
+            .execute(params![video_id, item.title, item.channel, item.is_short])?;
         }
         tx.commit()?;
         Ok(Some(VideoProgress {
@@ -1097,14 +1095,13 @@ impl LibraryDb {
     /// Reads the stored resume position of one video, if any.
     pub fn get_video_progress(&self, video_id: &str) -> Result<Option<VideoProgress>> {
         self.with_reader(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT video_id, position_ms, duration_ms, updated_at
-                     FROM video_progress
-                     WHERE video_id = ?1",
-                    params![video_id.trim()],
-                    Self::video_progress_row,
-                )
+            let mut stmt = conn.prepare_cached(
+                "SELECT video_id, position_ms, duration_ms, updated_at
+                 FROM video_progress
+                 WHERE video_id = ?1",
+            )?;
+            Ok(stmt
+                .query_row(params![video_id.trim()], Self::video_progress_row)
                 .optional()?)
         })
     }
@@ -1692,7 +1689,10 @@ mod tests {
             let err = db.remove_playlist_track(&list.id, "a", Some(&place(&after, index)));
             assert!(matches!(err, Err(DbError::PlaylistChanged(_))), "{index}");
         }
-        assert_eq!(ids(&db.get_playlist(&list.id)?.expect("still there")), "a b b");
+        assert_eq!(
+            ids(&db.get_playlist(&list.id)?.expect("still there")),
+            "a b b"
+        );
         Ok(())
     }
 
@@ -2327,6 +2327,9 @@ mod tests {
         // Read-only pool connections reject write statements at SQLite level.
         let pool = db.readers.as_ref().expect("file-backed reader pool");
         let reader_conn = pool.readers[0].lock();
+        let reader_temp_store: i64 =
+            reader_conn.query_row("PRAGMA temp_store", [], |row| row.get(0))?;
+        assert_eq!(reader_temp_store, 2);
         let write_attempt =
             reader_conn.execute("DELETE FROM liked_tracks WHERE id = 'W1'", params![]);
         assert!(write_attempt.is_err());
@@ -2573,6 +2576,46 @@ mod tests {
         assert_eq!(db.get_waveform("middle")?, None);
         assert!(db.get_waveform("oldest")?.is_some());
         assert!(db.get_waveform("newest")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn audio_cache_lru_and_video_resume_details_use_cached_statements() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        db.cache_record("c1", "c1.opus", 100, "audio/opus")?;
+        std::thread::sleep(Duration::from_millis(5));
+        db.cache_record("c2", "c2.opus", 200, "audio/opus")?;
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(db.cache_touch("c1")?);
+        assert!(!db.cache_touch("missing")?);
+
+        let lru: Vec<String> = db.cache_entries_lru()?.into_iter().map(|e| e.id).collect();
+        assert_eq!(lru, vec!["c2", "c1"]);
+        assert!(db.cache_remove("c2")?);
+        assert!(db.cache_entry("c2")?.is_none());
+
+        let item = VideoItem {
+            id: "vid-1".to_string(),
+            title: "Demo Video".to_string(),
+            channel: "Demo Channel".to_string(),
+            channel_id: None,
+            channel_avatar: None,
+            duration_ms: 120_000,
+            view_count_text: None,
+            published_text: None,
+            thumbnail_url: String::new(),
+            description: None,
+            is_short: false,
+            chapters: Vec::new(),
+        };
+        for pos in [15_000, 35_000, 55_000] {
+            let saved = db.save_video_progress("vid-1", pos, 120_000, Some(&item))?;
+            assert_eq!(saved.map(|p| p.position_ms), Some(pos));
+        }
+        let resumed = db.continue_watching(5)?;
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].0.title, "Demo Video");
+        assert_eq!(resumed[0].1, 55_000);
         Ok(())
     }
 }

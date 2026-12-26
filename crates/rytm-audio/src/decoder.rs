@@ -38,15 +38,17 @@ use rubato::{
 use rusty_opus::OpusDecoder as RustyOpusDecoder;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{
-    CodecType, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL,
-    CODEC_TYPE_OPUS, CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S24BE,
-    CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32LE, CODEC_TYPE_PCM_S8,
-    CODEC_TYPE_PCM_U8, CODEC_TYPE_VORBIS,
+    CODEC_TYPE_AAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_OPUS,
+    CODEC_TYPE_PCM_S8, CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S24BE,
+    CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32LE, CODEC_TYPE_PCM_U8,
+    CODEC_TYPE_VORBIS, CodecType, DecoderOptions,
 };
 use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey, Value as MetaValue};
+use symphonia::core::meta::{
+    MetadataOptions, MetadataRevision, StandardTagKey, Value as MetaValue,
+};
 use symphonia::core::probe::Hint;
 use symphonia::core::units::{Time, TimeBase};
 
@@ -93,8 +95,7 @@ const RETRY_BACKOFF_MS: [u64; 3] = [100, 400, 1_600];
 #[cfg(test)]
 const RETRY_BACKOFF_MS: [u64; 3] = [10, 20, 40];
 /// User-Agent used for pure-Rust HTTP audio streaming.
-const HTTP_AUDIO_UA: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+const HTTP_AUDIO_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 /// Callback invoked to refresh an expired stream URL (e.g. mid-stream HTTP 403/410).
 pub type UrlRefreshFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
@@ -272,7 +273,10 @@ impl Future for BlockingDnsResolve {
         if let Some(res) = guard.take() {
             return Poll::Ready(match res {
                 Ok(addrs) => Ok(Box::new(addrs.into_iter())),
-                Err(msg) => Err(Box::new(std::io::Error::new(ErrorKind::PermissionDenied, msg))),
+                Err(msg) => Err(Box::new(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    msg,
+                ))),
             });
         }
         *self.state.waker.lock().unwrap() = Some(cx.waker().clone());
@@ -366,8 +370,9 @@ fn send_guarded_audio_request(
     range_header: Option<&str>,
     stop: &AtomicBool,
 ) -> std::io::Result<reqwest::blocking::Response> {
-    let mut current = reqwest::Url::parse(raw_url)
-        .map_err(|e| std::io::Error::new(ErrorKind::InvalidInput, format!("invalid audio URL: {e}")))?;
+    let mut current = reqwest::Url::parse(raw_url).map_err(|e| {
+        std::io::Error::new(ErrorKind::InvalidInput, format!("invalid audio URL: {e}"))
+    })?;
 
     for hop in 0..=10 {
         if stop.load(Ordering::Acquire) {
@@ -386,7 +391,10 @@ fn send_guarded_audio_request(
         }
         .as_ref()
         .map_err(|e| {
-            std::io::Error::new(ErrorKind::Other, format!("audio HTTP client unavailable: {e}"))
+            std::io::Error::new(
+                ErrorKind::Other,
+                format!("audio HTTP client unavailable: {e}"),
+            )
         })?;
 
         let mut req = client
@@ -425,7 +433,10 @@ fn send_guarded_audio_request(
                     )
                 })?;
             current = current.join(location).map_err(|e| {
-                std::io::Error::new(ErrorKind::InvalidInput, format!("invalid redirect URL: {e}"))
+                std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid redirect URL: {e}"),
+                )
             })?;
             continue;
         }
@@ -641,7 +652,9 @@ fn fetch_range_with_retry(
             {
                 shared.cooldown.record_retry_after(
                     &host_key,
-                    retry_after.unwrap_or(Duration::from_millis(RETRY_BACKOFF_MS[retry_idx.min(RETRY_BACKOFF_MS.len() - 1)])),
+                    retry_after.unwrap_or(Duration::from_millis(
+                        RETRY_BACKOFF_MS[retry_idx.min(RETRY_BACKOFF_MS.len() - 1)],
+                    )),
                 );
             }
             last_err = Some(std::io::Error::new(
@@ -702,9 +715,11 @@ fn fetch_range_with_retry(
             let bounds = content_range_hdr
                 .as_deref()
                 .and_then(parse_content_range_bounds);
-            let total_len = bounds
-                .and_then(|(_, _, t)| t)
-                .or_else(|| content_range_hdr.as_deref().and_then(parse_content_range_total));
+            let total_len = bounds.and_then(|(_, _, t)| t).or_else(|| {
+                content_range_hdr
+                    .as_deref()
+                    .and_then(parse_content_range_total)
+            });
 
             if refreshed_source.is_some() {
                 check_refreshed_length(shared, total_len)?;
@@ -712,8 +727,8 @@ fn fetch_range_with_retry(
             let mut data = Vec::with_capacity(req_span);
             match resp.read_to_end(&mut data) {
                 Ok(_) => {
-                    let expected_by_header = bounds
-                        .map(|(cs, ce, _)| ce.saturating_sub(cs).saturating_add(1) as usize);
+                    let expected_by_header =
+                        bounds.map(|(cs, ce, _)| ce.saturating_sub(cs).saturating_add(1) as usize);
                     if let Some(exp) = expected_by_header {
                         if data.len() < exp {
                             last_err = Some(std::io::Error::new(
@@ -967,8 +982,7 @@ impl HttpRangeMediaSource {
         refresh_cb: Option<UrlRefreshWithHeadersFn>,
         allowed_origin: Option<String>,
     ) -> Result<Self, AudioError> {
-        let (public_client, allowed_origin_client) =
-            build_audio_http_clients(HTTP_RANGE_TIMEOUT);
+        let (public_client, allowed_origin_client) = build_audio_http_clients(HTTP_RANGE_TIMEOUT);
 
         let shared = Arc::new(HttpSharedState {
             public_client,
@@ -1009,8 +1023,7 @@ impl HttpRangeMediaSource {
                         None
                     }
                 });
-                let needs_prefetch =
-                    effective_total.is_none_or(|len| len > HTTP_CHUNK_SIZE as u64);
+                let needs_prefetch = effective_total.is_none_or(|len| len > HTTP_CHUNK_SIZE as u64);
                 {
                     let mut cache = shared.cache.lock();
                     cache.total_len = effective_total;
@@ -1225,7 +1238,10 @@ impl Seek for HttpRangeMediaSource {
             }
         };
         let target = new_pos.ok_or_else(|| {
-            std::io::Error::new(ErrorKind::InvalidInput, "seek position overflow or negative")
+            std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "seek position overflow or negative",
+            )
         })?;
         self.pos = target;
         Ok(target)
@@ -1365,8 +1381,9 @@ impl HiFiResampler {
             match Async::<f64>::new_sinc(ratio, 1.0, &params, 1024, 2, FixedAsync::Input) {
                 Ok(sinc) => (Box::new(sinc), ResamplerKind::RubatoSinc64),
                 Err(_) => {
-                    let fft = Fft::<f64>::new(from as usize, to as usize, 1024, 2, FixedSync::Input)
-                        .expect("valid FFT resampler parameters");
+                    let fft =
+                        Fft::<f64>::new(from as usize, to as usize, 1024, 2, FixedSync::Input)
+                            .expect("valid FFT resampler parameters");
                     (Box::new(fft), ResamplerKind::RubatoFft64)
                 }
             };
@@ -1496,10 +1513,12 @@ impl HiFiResampler {
             let Ok(in_ad) = InterleavedSlice::new(&in_f64[..need_samples], 2, *chunk_in) else {
                 break;
             };
-            let Ok(mut out_ad) = InterleavedSlice::new_mut(&mut out_f64[..max_out * 2], 2, max_out) else {
+            let Ok(mut out_ad) = InterleavedSlice::new_mut(&mut out_f64[..max_out * 2], 2, max_out)
+            else {
                 break;
             };
-            if let Ok((_used, produced)) = resampler.process_into_buffer(&in_ad, &mut out_ad, None) {
+            if let Ok((_used, produced)) = resampler.process_into_buffer(&in_ad, &mut out_ad, None)
+            {
                 Self::push_out_frames(
                     &mut self.out_queue,
                     delay_remaining,
@@ -1667,6 +1686,35 @@ pub(crate) fn parse_opus_head(extra: &[u8]) -> Option<(usize, usize, f32)> {
     Some((channels, pre_skip, gain_linear))
 }
 
+const OPUS_SEEK_PREROLL_FRAMES: usize = 3_840;
+const OPUS_MAX_PACKET_FRAMES_48K: usize = 5_760;
+
+fn opus_packet_frames(data: &[u8]) -> Option<usize> {
+    let &toc = data.first()?;
+    let config = (toc >> 3) & 0x1F;
+    let frame_samples = match config {
+        0..=11 => [480, 960, 1_920, 2_880][usize::from(config & 3)],
+        12..=15 => [480, 960][usize::from(config & 1)],
+        16..=31 => 120 << (config & 3),
+        _ => unreachable!(),
+    };
+    let frame_count = match toc & 0x03 {
+        0 => 1,
+        1 | 2 => 2,
+        3 => {
+            let &count_byte = data.get(1)?;
+            let count = usize::from(count_byte & 0x3F);
+            if count == 0 || count > 48 {
+                return None;
+            }
+            count
+        }
+        _ => unreachable!(),
+    };
+    let total = frame_samples * frame_count;
+    (total <= OPUS_MAX_PACKET_FRAMES_48K).then_some(total)
+}
+
 enum PacketDecoder {
     Symphonia {
         decoder: Box<dyn symphonia::core::codecs::Decoder>,
@@ -1761,7 +1809,8 @@ struct SymphoniaSource {
 impl SymphoniaSource {
     /// Probe and open `path` with symphonia.
     fn try_open(path: &Path, target_rate: u32) -> Result<Self, AudioError> {
-        let file = std::fs::File::open(path).map_err(|e| AudioError::Io(format!("open {}: {e}", path.display())))?;
+        let file = std::fs::File::open(path)
+            .map_err(|e| AudioError::Io(format!("open {}: {e}", path.display())))?;
         let ext = path.extension().and_then(|e| e.to_str());
         Self::open_mss(Box::new(file), ext, target_rate)
     }
@@ -1784,7 +1833,12 @@ impl SymphoniaSource {
         }
         let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
         let mut probed = symphonia::default::get_probe()
-            .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+            .format(
+                &hint,
+                mss,
+                &FormatOptions::default(),
+                &MetadataOptions::default(),
+            )
             .map_err(map_symphonia("probe"))?;
         let (probe_lkfs, probe_peak) = probed
             .metadata
@@ -1843,14 +1897,9 @@ impl SymphoniaSource {
             let source_rate = cp.sample_rate.ok_or_else(|| {
                 AudioError::Unsupported(format!("codec {codec_name} reports no sample rate"))
             })?;
-            let ch_count = cp
-                .channels
-                .map(|c| c.count())
-                .ok_or_else(|| {
-                    AudioError::Unsupported(format!(
-                        "codec {codec_name} reports no channel count"
-                    ))
-                })? as u16;
+            let ch_count = cp.channels.map(|c| c.count()).ok_or_else(|| {
+                AudioError::Unsupported(format!("codec {codec_name} reports no channel count"))
+            })? as u16;
             let bit_note = match (cp.bits_per_sample, cp.codec) {
                 (Some(bps), CODEC_TYPE_FLAC) => format!("{bps}-bit Lossless (FLAC)"),
                 (Some(bps), _) if codec_name.starts_with("pcm_") => format!("{bps}-bit PCM"),
@@ -1936,6 +1985,15 @@ impl SymphoniaSource {
                     ..
                 } => {
                     if packet.data.is_empty() {
+                        continue;
+                    }
+                    if self.seek_skip_frames > 0
+                        && *pre_skip_remaining == 0
+                        && let Some(pkt_frames) = opus_packet_frames(&packet.data)
+                        && self.seek_skip_frames
+                            > pkt_frames.saturating_add(OPUS_SEEK_PREROLL_FRAMES)
+                    {
+                        self.seek_skip_frames -= pkt_frames;
                         continue;
                     }
                     let need = 5_760 * *channels;
@@ -2476,9 +2534,8 @@ fn handle_bridge_connection(
         }
     };
     if target != token_path {
-        let _ = stream.write_all(
-            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        );
+        let _ = stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
 
@@ -2648,7 +2705,11 @@ fn spawn_ffmpeg(
         .arg("-ar")
         .arg(target_rate.to_string())
         .arg("pipe:1")
-        .stdin(if piped_url { Stdio::piped() } else { Stdio::null() })
+        .stdin(if piped_url {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -2810,7 +2871,8 @@ impl FfmpegPcmSource {
         allowed_origin: Option<String>,
         allow_loopback_for_tests: bool,
     ) -> Result<Self, AudioError> {
-        let (exe, supports_http) = Self::find_ffmpeg_with_http().ok_or(AudioError::FfmpegUnavailable)?;
+        let (exe, supports_http) =
+            Self::find_ffmpeg_with_http().ok_or(AudioError::FfmpegUnavailable)?;
         let input_kind = match user_agent {
             Some(user_agent) => {
                 let parsed = reqwest::Url::parse(input.trim()).map_err(|e| {
@@ -2868,7 +2930,13 @@ impl FfmpegPcmSource {
     /// Replace the current child with a fresh spawn (used for seeking).
     fn respawn(&mut self, ss_ms: Option<u64>) -> Result<(), AudioError> {
         self.kill();
-        let spawned = spawn_ffmpeg(&self.exe, &self.input_desc, self.target_rate, ss_ms, &self.input_kind)?;
+        let spawned = spawn_ffmpeg(
+            &self.exe,
+            &self.input_desc,
+            self.target_rate,
+            ss_ms,
+            &self.input_kind,
+        )?;
         self.child = Some(Arc::new(Mutex::new(spawned.child)));
         self.http_error = spawned.http_error;
         self.stdout = Some(spawned.stdout);
@@ -2891,9 +2959,10 @@ impl FfmpegPcmSource {
             .name("ffmpeg-cancel".into())
             .spawn(move || {
                 while child.strong_count() > 0 {
-                    if tap.upgrade().is_none_or(|tap| {
-                        tap.is_cancelled() || tap.seek_req.lock().is_some()
-                    }) {
+                    if tap
+                        .upgrade()
+                        .is_none_or(|tap| tap.is_cancelled() || tap.seek_req.lock().is_some())
+                    {
                         stop.store(true, Ordering::Release);
                         if let Some(child) = child.upgrade() {
                             let _ = child.lock().unwrap_or_else(|p| p.into_inner()).kill();
@@ -2962,7 +3031,9 @@ impl FfmpegPcmSource {
         self.eof = true;
         let cancelled = self.pump_stop.swap(true, Ordering::AcqRel);
         let ok_exit = loop {
-            let Some(child) = &self.child else { break false };
+            let Some(child) = &self.child else {
+                break false;
+            };
             let status = child.lock().unwrap_or_else(|p| p.into_inner()).try_wait();
             match status {
                 Ok(Some(status)) => {
@@ -2980,7 +3051,11 @@ impl FfmpegPcmSource {
         if cancelled {
             return Ok(true);
         }
-        let http_error = self.http_error.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let http_error = self
+            .http_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         if let Some(message) = http_error {
             return Err(AudioError::Ffmpeg(message));
         }
@@ -3018,6 +3093,7 @@ impl Drop for FfmpegPcmSource {
 pub struct DecodedSource {
     kind: SourceKind,
     resampler: HiFiResampler,
+    decode_scratch: Vec<f32>,
     source_codec: String,
     source_rate: u32,
     source_channels: u16,
@@ -3045,7 +3121,10 @@ fn format_decoded_codec(codec_name: &str, rate: u32, target_rate: u32) -> String
 }
 
 impl DecodedSource {
-    pub(crate) fn for_tap(mut self, tap: &Arc<crate::gapless::SourceTap>) -> Result<Self, AudioError> {
+    pub(crate) fn for_tap(
+        mut self,
+        tap: &Arc<crate::gapless::SourceTap>,
+    ) -> Result<Self, AudioError> {
         if let SourceKind::Ffmpeg(ff) = &mut self.kind {
             ff.tap = Some(Arc::downgrade(tap));
             ff.watch_tap()?;
@@ -3262,6 +3341,7 @@ impl DecodedSource {
         DecodedSource {
             kind,
             resampler: HiFiResampler::new(source_rate, target_rate),
+            decode_scratch: Vec::with_capacity(8_192.max(FFMPEG_BLOCK_FRAMES * 2)),
             source_codec,
             source_rate,
             source_channels,
@@ -3368,6 +3448,7 @@ impl DecodedSource {
     /// back from there works.
     pub fn seek_ms(&mut self, ms: u64) -> Result<(), AudioError> {
         self.resampler.reset();
+        self.decode_scratch.clear();
         self.eof = false;
         self.error = None;
         match &mut self.kind {
@@ -3384,20 +3465,19 @@ impl DecodedSource {
     /// Decode one more packet/block into the resampler queue. Returns `true`
     /// at end of stream.
     fn decode_chunk(&mut self) -> Result<bool, AudioError> {
+        self.decode_scratch.clear();
         match &mut self.kind {
             SourceKind::Symphonia(s) => {
-                let mut scratch = Vec::with_capacity(8_192);
-                let eof = s.decode_next(&mut scratch)?;
-                let skip = s.seek_skip_frames.min(scratch.len() / 2);
+                let eof = s.decode_next(&mut self.decode_scratch)?;
+                let skip = s.seek_skip_frames.min(self.decode_scratch.len() / 2);
                 s.seek_skip_frames -= skip;
-                self.resampler.push(&scratch[skip * 2..]);
+                self.resampler.push(&self.decode_scratch[skip * 2..]);
                 Ok(eof)
             }
             SourceKind::Ffmpeg(f) => {
-                let mut scratch = Vec::with_capacity(FFMPEG_BLOCK_FRAMES * 2);
-                let eof = f.decode_next(&mut scratch)?;
-                if !scratch.is_empty() {
-                    self.resampler.push(&scratch);
+                let eof = f.decode_next(&mut self.decode_scratch)?;
+                if !self.decode_scratch.is_empty() {
+                    self.resampler.push(&self.decode_scratch);
                 }
                 Ok(eof)
             }
@@ -3492,9 +3572,7 @@ fn map_symphonia_seek(error: SymphoniaError) -> AudioError {
     }
 }
 
-fn map_symphonia(
-    stage: &'static str,
-) -> impl Fn(SymphoniaError) -> AudioError + 'static {
+fn map_symphonia(stage: &'static str) -> impl Fn(SymphoniaError) -> AudioError + 'static {
     move |e| match e {
         SymphoniaError::Unsupported(msg) => AudioError::Unsupported(format!("{stage}: {msg}")),
         SymphoniaError::LimitError(msg) => AudioError::Decode(format!("{stage}: {msg}")),
@@ -3557,7 +3635,13 @@ pub(crate) mod tests {
     }
 
     /// Write a 16-bit PCM WAV file with a sine at `freq`, stereo, `secs` long.
-    fn write_sine_wav(path: &Path, freq: f32, rate: u32, secs: f32, amp: f32) -> std::io::Result<()> {
+    fn write_sine_wav(
+        path: &Path,
+        freq: f32,
+        rate: u32,
+        secs: f32,
+        amp: f32,
+    ) -> std::io::Result<()> {
         let frames = (rate as f32 * secs) as usize;
         let mut pcm = Vec::with_capacity(frames * 4);
         for i in 0..frames {
@@ -3737,7 +3821,11 @@ pub(crate) mod tests {
         assert_eq!(src.sample_rate(), SR);
         assert_eq!(src.channels(), 2);
         assert_eq!(src.duration_ms(), 500);
-        assert!(src.codec_info().contains("pcm"), "codec info: {}", src.codec_info());
+        assert!(
+            src.codec_info().contains("pcm"),
+            "codec info: {}",
+            src.codec_info()
+        );
 
         let mut buf = vec![0.0_f32; SR as usize]; // one second
         let mut total = 0;
@@ -3755,7 +3843,10 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(total, buf.len(), "expected a full second of PCM");
-        assert!(last_error.is_none(), "unexpected decode error {last_error:?}");
+        assert!(
+            last_error.is_none(),
+            "unexpected decode error {last_error:?}"
+        );
 
         // Sanity: the decoded signal is a sine with roughly the requested amplitude.
         let rms = (buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32).sqrt();
@@ -3789,7 +3880,10 @@ pub(crate) mod tests {
         }
         assert_eq!(total, buf.len());
         let rms = (buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32).sqrt();
-        assert!((rms - 0.6_f32 / 2_f32.sqrt()).abs() < 0.06, "decoded RMS {rms}");
+        assert!(
+            (rms - 0.6_f32 / 2_f32.sqrt()).abs() < 0.06,
+            "decoded RMS {rms}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -3828,7 +3922,10 @@ pub(crate) mod tests {
             .zip(buf2.iter())
             .map(|(a, b)| (a - b).abs())
             .sum();
-        assert!(diff > 1.0, "seek produced the same audio window: diff={diff}");
+        assert!(
+            diff > 1.0,
+            "seek produced the same audio window: diff={diff}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -3920,9 +4017,8 @@ pub(crate) mod tests {
 
     #[test]
     fn rusty_opus_roundtrip_decodes_48khz_stereo_float() {
-        let mut enc =
-            rusty_opus::OpusEncoder::new(48_000, 2, rusty_opus::Application::Audio)
-                .expect("opus encoder");
+        let mut enc = rusty_opus::OpusEncoder::new(48_000, 2, rusty_opus::Application::Audio)
+            .expect("opus encoder");
         enc.bitrate_bps = 192_000;
         let mut dec = RustyOpusDecoder::new(48_000, 2).expect("opus decoder");
 
@@ -3934,12 +4030,15 @@ pub(crate) mod tests {
 
         for block in 0..25 {
             for f in 0..frame_size {
-                let s = (std::f32::consts::TAU * 440.0 * (sample_idx as f32) / 48_000.0).sin() * 0.5;
+                let s =
+                    (std::f32::consts::TAU * 440.0 * (sample_idx as f32) / 48_000.0).sin() * 0.5;
                 pcm_in[f * 2] = s;
                 pcm_in[f * 2 + 1] = s;
                 sample_idx += 1;
             }
-            let enc_len = enc.encode(&pcm_in, frame_size, &mut packet).expect("opus encode");
+            let enc_len = enc
+                .encode(&pcm_in, frame_size, &mut packet)
+                .expect("opus encode");
             let mut pcm_out = vec![0.0_f32; 5_760 * 2];
             let dec_frames = dec
                 .decode(&packet[..enc_len], 5_760, &mut pcm_out)
@@ -3949,7 +4048,8 @@ pub(crate) mod tests {
                 decoded_tail.extend_from_slice(&pcm_out[..dec_frames * 2]);
             }
         }
-        let rms = (decoded_tail.iter().map(|s| s * s).sum::<f32>() / decoded_tail.len() as f32).sqrt();
+        let rms =
+            (decoded_tail.iter().map(|s| s * s).sum::<f32>() / decoded_tail.len() as f32).sqrt();
         assert!(
             (rms - 0.5_f32 / 2_f32.sqrt()).abs() < 0.06,
             "opus decoded RMS {rms}"
@@ -4038,7 +4138,9 @@ pub(crate) mod tests {
                             continue;
                         }
                         let total = wav_bytes.len();
-                        if let Some(rh) = range_hdr.and_then(|r| r.strip_prefix("bytes=").map(str::to_owned)) {
+                        if let Some(rh) =
+                            range_hdr.and_then(|r| r.strip_prefix("bytes=").map(str::to_owned))
+                        {
                             let (s, e) = rh.split_once('-').unwrap();
                             let start: usize = s.parse().unwrap_or(0);
                             let end: usize = e.parse().unwrap_or(total - 1).min(total - 1);
@@ -4102,7 +4204,11 @@ pub(crate) mod tests {
             }
             buf2.extend_from_slice(&scratch[..n]);
         }
-        assert!(buf2.len() >= SR as usize / 2, "expected tail samples after seek, got {}", buf2.len());
+        assert!(
+            buf2.len() >= SR as usize / 2,
+            "expected tail samples after seek, got {}",
+            buf2.len()
+        );
 
         // 404 URL must fail immediately without treating empty response as EOF.
         if FfmpegPcmSource::find_ffmpeg().is_some() {
@@ -4181,7 +4287,10 @@ pub(crate) mod tests {
                             if key.eq_ignore_ascii_case("range") {
                                 range = value.trim().strip_prefix("bytes=").and_then(|s| {
                                     let (first, last) = s.split_once('-')?;
-                                    Some((first.parse::<usize>().ok()?, last.parse::<usize>().ok()?))
+                                    Some((
+                                        first.parse::<usize>().ok()?,
+                                        last.parse::<usize>().ok()?,
+                                    ))
                                 });
                             } else if key.eq_ignore_ascii_case("user-agent") {
                                 user_agent = value.trim().to_owned();
@@ -4190,7 +4299,8 @@ pub(crate) mod tests {
                     }
                     let Some((start, end)) = range else { continue };
                     let total = wav.len();
-                    let status = if (request.contains("/fresh-ua") && user_agent != "refreshed-agent")
+                    let status = if (request.contains("/fresh-ua")
+                        && user_agent != "refreshed-agent")
                         || (request.contains("/expired-ua") && user_agent != "initial-agent")
                     {
                         Some("400 Bad Request")
@@ -4465,7 +4575,10 @@ pub(crate) mod tests {
             local_path_from_url_for_os("file://localhost/home/user/My%20Song.opus", false),
             Some(PathBuf::from("/home/user/My Song.opus"))
         );
-        assert_eq!(local_path_from_url_for_os("file://relative/bad", false), None);
+        assert_eq!(
+            local_path_from_url_for_os("file://relative/bad", false),
+            None
+        );
 
         // Existing local file via bare path works cross-platform.
         let path = temp_wav("local_path_url_probe.wav");
@@ -4517,7 +4630,10 @@ pub(crate) mod tests {
         }
         assert!(total > 3_800);
         for &s in &out[..total] {
-            assert!(s.is_finite(), "non-finite sample leaked from Sinc resampler");
+            assert!(
+                s.is_finite(),
+                "non-finite sample leaked from Sinc resampler"
+            );
             assert!(
                 (-1.0..=1.0).contains(&s),
                 "Sinc resampler overshoot clipped outside [-1, 1]: {s}"
@@ -4543,7 +4659,8 @@ pub(crate) mod tests {
             assert!(validate_audio_url(&url, None, false).is_err(), "{bad}");
         }
 
-        let public = reqwest::Url::parse("https://rr1---sn-test.googlevideo.com/videoplayback").unwrap();
+        let public =
+            reqwest::Url::parse("https://rr1---sn-test.googlevideo.com/videoplayback").unwrap();
         assert!(validate_audio_url(&public, None, false).is_ok());
 
         let allowed = reqwest::Url::parse("http://127.0.0.1:3000/proxy/a").unwrap();
@@ -4591,7 +4708,10 @@ pub(crate) mod tests {
         );
         assert!(redir_res.is_err());
         srv.join().unwrap();
-        assert!(target.accept().is_err(), "redirect target must never be dialed");
+        assert!(
+            target.accept().is_err(),
+            "redirect target must never be dialed"
+        );
     }
 
     #[test]
@@ -4668,10 +4788,15 @@ pub(crate) mod tests {
                             break;
                         }
                         if let Some((k, v)) = line.split_once(':') {
-                            if k.eq_ignore_ascii_case("user-agent") && v.trim() == "BridgeTestUA/1.0" {
+                            if k.eq_ignore_ascii_case("user-agent")
+                                && v.trim() == "BridgeTestUA/1.0"
+                            {
                                 ua_srv.store(true, Ordering::Relaxed);
                             } else if k.eq_ignore_ascii_case("range")
-                                && let Some((s, e)) = v.trim().strip_prefix("bytes=").and_then(|r| r.split_once('-'))
+                                && let Some((s, e)) = v
+                                    .trim()
+                                    .strip_prefix("bytes=")
+                                    .and_then(|r| r.split_once('-'))
                                 && let Ok(start) = s.parse::<usize>()
                             {
                                 let end = if e.is_empty() {
@@ -4732,8 +4857,14 @@ pub(crate) mod tests {
             "expected tail-indexed ALAC PCM samples via bridge, got {}",
             decoded.len()
         );
-        assert!(ua_seen.load(Ordering::Relaxed), "bridge must forward custom User-Agent");
-        assert!(range_seen.load(Ordering::Relaxed), "bridge must service HTTP Range requests for tail moov");
+        assert!(
+            ua_seen.load(Ordering::Relaxed),
+            "bridge must forward custom User-Agent"
+        );
+        assert!(
+            range_seen.load(Ordering::Relaxed),
+            "bridge must service HTTP Range requests for tail moov"
+        );
     }
 
     #[test]
@@ -4749,10 +4880,12 @@ pub(crate) mod tests {
 
         let envs: Vec<(String, Option<String>)> = cmd
             .get_envs()
-            .map(|(k, v)| (
-                k.to_string_lossy().into_owned(),
-                v.map(|val| val.to_string_lossy().into_owned()),
-            ))
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
             .collect();
         for cleared in [
             "http_proxy",
@@ -4784,8 +4917,14 @@ pub(crate) mod tests {
                     .any(|(k, v)| k.eq_ignore_ascii_case("no_proxy") && v.as_deref() == Some("*"))
             );
         } else {
-            assert!(envs.iter().any(|(k, v)| k == "no_proxy" && v.as_deref() == Some("*")));
-            assert!(envs.iter().any(|(k, v)| k == "NO_PROXY" && v.as_deref() == Some("*")));
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| k == "no_proxy" && v.as_deref() == Some("*"))
+            );
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| k == "NO_PROXY" && v.as_deref() == Some("*"))
+            );
         }
     }
 
@@ -5003,8 +5142,8 @@ pub(crate) mod tests {
             cooldown: rytm_core::request_policy::HostCooldown::new(),
         });
 
-        let outcome =
-            fetch_range_with_retry(&shared, 0, (HTTP_CHUNK_SIZE - 1) as u64).expect("assembled chunk");
+        let outcome = fetch_range_with_retry(&shared, 0, (HTTP_CHUNK_SIZE - 1) as u64)
+            .expect("assembled chunk");
         server.join().expect("server thread");
 
         assert_eq!(refresh_calls.load(Ordering::Relaxed), 0);
@@ -5050,8 +5189,7 @@ pub(crate) mod tests {
             }
         });
 
-        let (public_client, allowed_origin_client) =
-            build_audio_http_clients(HTTP_RANGE_TIMEOUT);
+        let (public_client, allowed_origin_client) = build_audio_http_clients(HTTP_RANGE_TIMEOUT);
         let shared = Arc::new(HttpSharedState {
             public_client,
             allowed_origin_client,
@@ -5120,5 +5258,82 @@ pub(crate) mod tests {
         let (lkfs, peak) = extract_replaygain_revision(&rev);
         assert_eq!(peak, Some(0.8125));
         assert!((lkfs.unwrap() - (-13.5)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn opus_packet_frames_matches_rfc6716_table2_and_frame_count_codes() {
+        assert_eq!(opus_packet_frames(&[]), None);
+
+        let expected_per_config: [usize; 32] = [
+            480, 960, 1_920, 2_880, 480, 960, 1_920, 2_880, 480, 960, 1_920, 2_880, 480, 960, 480,
+            960, 120, 240, 480, 960, 120, 240, 480, 960, 120, 240, 480, 960, 120, 240, 480, 960,
+        ];
+
+        for (cfg, &frame_samples) in expected_per_config.iter().enumerate() {
+            for stereo_bit in [0_u8, 0x04] {
+                let toc_base = ((cfg as u8) << 3) | stereo_bit;
+                assert_eq!(
+                    opus_packet_frames(&[toc_base]),
+                    Some(frame_samples),
+                    "cfg={cfg} code=0"
+                );
+                assert_eq!(
+                    opus_packet_frames(&[toc_base | 1]),
+                    Some(frame_samples * 2),
+                    "cfg={cfg} code=1"
+                );
+                assert_eq!(
+                    opus_packet_frames(&[toc_base | 2, 10]),
+                    Some(frame_samples * 2),
+                    "cfg={cfg} code=2"
+                );
+
+                let toc_c3 = toc_base | 3;
+                assert_eq!(
+                    opus_packet_frames(&[toc_c3]),
+                    None,
+                    "cfg={cfg} truncated code=3"
+                );
+                assert_eq!(opus_packet_frames(&[toc_c3, 0]), None, "cfg={cfg} count=0");
+                assert_eq!(
+                    opus_packet_frames(&[toc_c3, 0xC0]),
+                    None,
+                    "cfg={cfg} count=0 with VBR/pad flags"
+                );
+                assert_eq!(
+                    opus_packet_frames(&[toc_c3, 49]),
+                    None,
+                    "cfg={cfg} count=49"
+                );
+
+                let max_valid_count = OPUS_MAX_PACKET_FRAMES_48K / frame_samples;
+                for count in [1_usize, max_valid_count] {
+                    assert_eq!(
+                        opus_packet_frames(&[toc_c3, 0x80 | (count as u8)]),
+                        Some(frame_samples * count),
+                        "cfg={cfg} code=3 count={count}"
+                    );
+                }
+                if max_valid_count < 48 {
+                    assert_eq!(
+                        opus_packet_frames(&[toc_c3, (max_valid_count + 1) as u8]),
+                        None,
+                        "cfg={cfg} >120ms packet must return None"
+                    );
+                }
+            }
+        }
+
+        let silence_webm = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/silence.webm");
+        let mut src = DecodedSource::open_file(&silence_webm, SR).expect("open silence.webm");
+        let initial_ptr = src.decode_scratch.as_ptr();
+        let initial_cap = src.decode_scratch.capacity();
+        src.seek_ms(1_500).expect("coarse opus seek with TOC skip");
+        let mut out = vec![0.0_f32; 4_800 * 2];
+        let read = src.read(&mut out);
+        assert_eq!(read, out.len());
+        assert!(src.take_error().is_none());
+        assert_eq!(src.decode_scratch.capacity(), initial_cap);
+        assert_eq!(src.decode_scratch.as_ptr(), initial_ptr);
     }
 }

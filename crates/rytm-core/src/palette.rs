@@ -22,6 +22,8 @@
 //!
 //! Unparseable input falls back to [`AdaptivePalette::default`].
 
+use std::sync::LazyLock;
+
 use crate::types::AdaptivePalette;
 
 /// Downsample target side length in pixels.
@@ -115,9 +117,14 @@ fn decode_bounded_palette_image(bytes: &[u8]) -> Result<image::DynamicImage, ima
 /// Extract an [`AdaptivePalette`] from encoded image bytes.
 pub fn extract_palette_inner(bytes: &[u8]) -> Result<AdaptivePalette, image::ImageError> {
     let image = decode_bounded_palette_image(bytes)?;
-    let rgb = image.to_rgb8();
-    let small =
-        image::imageops::resize(&rgb, SAMPLE, SAMPLE, image::imageops::FilterType::Triangle);
+    let small = match &image {
+        image::DynamicImage::ImageRgb8(rgb) => {
+            image::imageops::resize(rgb, SAMPLE, SAMPLE, image::imageops::FilterType::Triangle)
+        }
+        _ => image
+            .resize_exact(SAMPLE, SAMPLE, image::imageops::FilterType::Triangle)
+            .into_rgb8(),
+    };
 
     let mut samples: Vec<([f32; 3], f32)> = Vec::with_capacity((SAMPLE * SAMPLE) as usize);
     let mut lightness_sum = 0.0_f32;
@@ -421,20 +428,25 @@ pub fn wcag_contrast(lum1: f32, lum2: f32) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+fn srgb_channel_to_linear(channel: u8) -> f32 {
+    let channel = channel as f32 / 255.0;
+    if channel <= 0.04045 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+static SRGB_TO_LINEAR_LUT: LazyLock<[f32; 256]> =
+    LazyLock::new(|| std::array::from_fn(|i| srgb_channel_to_linear(i as u8)));
+
 /// Convert an 8-bit sRGB triple to Oklab `[L, a, b]` via linear sRGB.
 #[allow(clippy::excessive_precision)]
 pub fn srgb8_to_oklab(r: u8, g: u8, b: u8) -> [f32; 3] {
-    fn linear(channel: u8) -> f32 {
-        let channel = channel as f32 / 255.0;
-        if channel <= 0.04045 {
-            channel / 12.92
-        } else {
-            ((channel + 0.055) / 1.055).powf(2.4)
-        }
-    }
-    let r = linear(r);
-    let g = linear(g);
-    let b = linear(b);
+    let lut = &*SRGB_TO_LINEAR_LUT;
+    let r = lut[r as usize];
+    let g = lut[g as usize];
+    let b = lut[b as usize];
 
     // Linear sRGB -> LMS (M1), cube-rooted, then LMS' -> Oklab (M2).
     let l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b;
@@ -725,5 +737,39 @@ mod tests {
         assert!(matches!(alloc_err, image::ImageError::Limits(_)));
 
         assert!(decode_bounded_palette_image_with_limits(&bytes, 48, 48 * 48 * 4).is_ok());
+    }
+
+    #[test]
+    fn srgb_to_linear_lut_is_bit_exact_and_rgba_resize_matches_rgb() {
+        for v in 0u8..=255 {
+            assert_eq!(
+                SRGB_TO_LINEAR_LUT[v as usize].to_bits(),
+                srgb_channel_to_linear(v).to_bits(),
+                "channel {v}"
+            );
+        }
+
+        let mut rgb = image::RgbImage::new(96, 96);
+        let mut rgba = image::RgbaImage::new(96, 96);
+        for y in 0..96 {
+            for x in 0..96 {
+                let c = if x < 60 { [25, 70, 210] } else { [220, 60, 40] };
+                rgb.put_pixel(x, y, image::Rgb(c));
+                rgba.put_pixel(x, y, image::Rgba([c[0], c[1], c[2], 255]));
+            }
+        }
+        let mut rgb_png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut rgb_png, image::ImageFormat::Png)
+            .expect("RGB PNG");
+        let mut rgba_png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut rgba_png, image::ImageFormat::Png)
+            .expect("RGBA PNG");
+
+        assert_eq!(
+            extract_palette_from_bytes(&rgba_png.into_inner()),
+            extract_palette_from_bytes(&rgb_png.into_inner())
+        );
     }
 }

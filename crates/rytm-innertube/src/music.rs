@@ -9,7 +9,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -25,8 +24,8 @@ use crate::cards::{self, byline, item_meta, segments};
 use crate::error::{InnerTubeError, Result};
 pub use crate::search::parse_search_response;
 use crate::util::{
-    DESKTOP_UA, best_thumbnail_url, collect_by_keys, innertube_post, is_time_like, parse_hms_to_ms,
-    runs_text, split_locale, value_u64, walk,
+    best_thumbnail_url, collect_by_keys, innertube_post, is_time_like, parse_hms_to_ms, runs_text,
+    split_locale, value_u64, walk,
 };
 
 const API_BASE: &str = "https://music.youtube.com/youtubei/v1";
@@ -89,12 +88,19 @@ impl MusicClient {
     ///
     /// `loopback_only` is for tests, see [`crate::http_client_builder`].
     pub fn with_auth(locale: &str, auth: SharedAuth, loopback_only: bool) -> Self {
+        Self::with_http_and_auth(
+            locale,
+            crate::util::build_innertube_http_client(loopback_only),
+            auth,
+        )
+    }
+
+    pub(crate) fn with_http_and_auth(
+        locale: &str,
+        http: reqwest::Client,
+        auth: SharedAuth,
+    ) -> Self {
         let (hl, gl) = split_locale(locale);
-        let http = crate::http_client_builder(loopback_only)
-            .timeout(Duration::from_secs(20))
-            .user_agent(DESKTOP_UA)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             http,
             hl,
@@ -793,6 +799,7 @@ impl MusicClient {
         let first = self
             .post("browse", json!({ "browseId": "FEmusic_liked_playlists" }))
             .await?;
+        let visitor = visitor_of(&first);
         let (mut playlists, mut next_token) = parse_library_playlists_page(&first);
 
         let mut seen_ids: std::collections::HashSet<String> =
@@ -806,14 +813,17 @@ impl MusicClient {
             if !seen_tokens.insert(token.clone()) {
                 break;
             }
-            let page = self
-                .post("browse", json!({ "continuation": token }))
-                .await?;
+            let page = self.post_continuation(&token, visitor.as_deref()).await?;
             let (page_items, cont) = parse_library_playlists_page(&page);
+            let mut added = 0usize;
             for pl in page_items {
                 if seen_ids.insert(pl.id.clone()) {
                     playlists.push(pl);
+                    added += 1;
                 }
+            }
+            if added == 0 {
+                break;
             }
             next_token = cont;
         }
@@ -3888,5 +3898,122 @@ mod tests {
 
         let ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["VLPLpage1", "VLPLpage2", "VLPLpage3"]);
+    }
+
+    #[tokio::test]
+    async fn library_playlists_propagates_visitor_data_and_stops_on_duplicate_page() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let page1 = json!({
+            "responseContext": { "visitorData": "CgtLibVisitor999" },
+            "contents": { "sectionListRenderer": {
+                "contents": [{ "gridRenderer": { "items": [
+                    { "musicTwoRowItemRenderer": {
+                        "title": { "runs": [{ "text": "Playlist One" }] },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL1" } }
+                    } }
+                ] } }],
+                "continuations": [{ "nextContinuationData": { "continuation": "tok-2" } }]
+            } }
+        });
+        let page2 = json!({
+            "continuationContents": { "gridContinuation": {
+                "items": [
+                    { "musicTwoRowItemRenderer": {
+                        "title": { "runs": [{ "text": "Playlist Two" }] },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL2" } }
+                    } },
+                    { "continuationItemRenderer": {
+                        "continuationEndpoint": { "continuationCommand": { "token": "tok-3" } }
+                    } }
+                ]
+            } }
+        });
+        let page3 = json!({
+            "continuationContents": { "gridContinuation": {
+                "items": [
+                    { "musicTwoRowItemRenderer": {
+                        "title": { "runs": [{ "text": "Playlist One Again" }] },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL1" } }
+                    } },
+                    { "musicTwoRowItemRenderer": {
+                        "title": { "runs": [{ "text": "Playlist Two Again" }] },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL2" } }
+                    } },
+                    { "continuationItemRenderer": {
+                        "continuationEndpoint": { "continuationCommand": { "token": "tok-4" } }
+                    } }
+                ]
+            } }
+        });
+
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for payload in [page1, page2, page3] {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    raw.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&raw);
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let expected = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(str::trim)
+                                    .and_then(|v| v.parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= expected || n == 0 {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                captured.push(String::from_utf8_lossy(&raw).into_owned());
+                let body = payload.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+            captured
+        });
+
+        let client = MusicClient::with_auth("en-US", crate::auth::shared_auth(), true)
+            .with_api_base(format!("http://127.0.0.1:{port}"));
+        let all = client
+            .library_playlists()
+            .await
+            .expect("paginated playlists");
+        let captured = server.await.expect("mock server done");
+
+        assert_eq!(captured.len(), 3);
+        for req in &captured[1..] {
+            let (head, body) = req.split_once("\r\n\r\n").expect("http framing");
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains("x-goog-visitor-id: cgtlibvisitor999"),
+                "{head}"
+            );
+            assert!(
+                body.contains("\"visitorData\":\"CgtLibVisitor999\""),
+                "{body}"
+            );
+        }
+        let ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["VLPL1", "VLPL2"]);
     }
 }

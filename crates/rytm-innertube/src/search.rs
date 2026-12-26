@@ -168,9 +168,8 @@ fn top_card(card: &Value) -> Option<TopCard> {
         .find(|text| is_time_like(text))
         .and_then(|text| parse_hms_to_ms(&text))
         .unwrap_or(0);
-    let is_explicit = card
-        .get("subtitleBadges")
-        .is_some_and(|badges| badges.to_string().contains("EXPLICIT"));
+    let is_explicit = card.get("subtitleBadges").is_some_and(badges_are_explicit)
+        || card.get("badges").is_some_and(badges_are_explicit);
     Some(TopCard::Result(MusicSearchTop::Track(Box::new(Track {
         id,
         title,
@@ -185,6 +184,25 @@ fn top_card(card: &Value) -> Option<TopCard> {
         source: MediaSource::YouTubeMusic,
         ..Track::default()
     }))))
+}
+
+fn badges_are_explicit(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => map.iter().any(|(k, val)| {
+            let direct = match k.as_str() {
+                "iconType" | "style" => val
+                    .as_str()
+                    .is_some_and(|s| s == "MUSIC_EXPLICIT_BADGE" || s.contains("EXPLICIT")),
+                "label" => val
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("explicit")),
+                _ => false,
+            };
+            direct || badges_are_explicit(val)
+        }),
+        Value::Array(arr) => arr.iter().any(badges_are_explicit),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -305,5 +323,56 @@ mod tests {
         let names: Vec<_> = artists.artists.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["Kendrick Lamar", "J. Cole", "SZA"]);
         assert!(artists.albums.is_empty() && artists.playlists.is_empty());
+    }
+
+    #[test]
+    fn top_card_track_detects_explicit_badges_without_serialization() {
+        let card_root = |badges: Value| {
+            serde_json::json!({
+                "contents": [{
+                    "musicCardShelfRenderer": {
+                        "title": { "runs": [{ "text": "Not Like Us" }] },
+                        "subtitle": { "runs": [
+                            { "text": "Song" },
+                            { "text": " • " },
+                            { "text": "Kendrick Lamar" },
+                            { "text": " • " },
+                            { "text": "4:34" }
+                        ] },
+                        "onTap": { "watchEndpoint": { "videoId": "T6eK-2OQtew" } },
+                        "subtitleBadges": badges
+                    }
+                }]
+            })
+        };
+
+        let explicit_icon = parse_search_response(&card_root(serde_json::json!([
+            { "musicInlineBadgeRenderer": { "icon": { "iconType": "MUSIC_EXPLICIT_BADGE" } } }
+        ])));
+        let Some(MusicSearchTop::Track(track)) = explicit_icon.top else {
+            panic!("expected top track");
+        };
+        assert!(track.is_explicit);
+
+        let explicit_label = parse_search_response(&card_root(serde_json::json!([
+            { "musicInlineBadgeRenderer": {
+                "accessibilityData": { "accessibilityData": { "label": "Explicit" } }
+            } }
+        ])));
+        let Some(MusicSearchTop::Track(track)) = explicit_label.top else {
+            panic!("expected top track");
+        };
+        assert!(track.is_explicit);
+
+        let clean = parse_search_response(&card_root(serde_json::json!([
+            { "musicInlineBadgeRenderer": {
+                "icon": { "iconType": "MUSIC_PREMIUM" },
+                "trackingParams": "EXPLICIT_LOOKING_TOKEN"
+            } }
+        ])));
+        let Some(MusicSearchTop::Track(track)) = clean.top else {
+            panic!("expected top track");
+        };
+        assert!(!track.is_explicit);
     }
 }

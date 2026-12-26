@@ -1371,15 +1371,33 @@ fn decoder_thread(
             }
         }
         if tap.eof.load(Ordering::Acquire) {
+            if tap.is_cancelled() || inner.generation.load(Ordering::Acquire) != my_generation {
+                break;
+            }
+            if tap.seek_req.lock().is_some() {
+                continue;
+            }
             tap.wait_pump(Duration::from_millis(50));
             continue;
         }
         let status = inner.status.load(Ordering::Acquire);
         if status != STATUS_PLAYING && status != STATUS_LOADING {
+            if tap.is_cancelled() || inner.generation.load(Ordering::Acquire) != my_generation {
+                break;
+            }
+            if tap.seek_req.lock().is_some() {
+                continue;
+            }
             tap.wait_pump(Duration::from_millis(25));
             continue;
         }
         if tap.ring.free() < chunk {
+            if tap.is_cancelled() || inner.generation.load(Ordering::Acquire) != my_generation {
+                break;
+            }
+            if tap.seek_req.lock().is_some() {
+                continue;
+            }
             tap.ring.wait_for_free(chunk, Duration::from_millis(10));
             continue;
         }
@@ -2247,13 +2265,15 @@ impl AudioEngine {
         let _output = self.inner.stream.lock();
         let _ = self.inner.generation.fetch_add(1, Ordering::AcqRel);
         let _ = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel);
-        {
+        let active_tap = {
             let mut pipe = self.inner.pipeline.lock();
+            let active = pipe.gapless.active().cloned();
             pipe.adapter.reset();
             pipe.gapless.cancel_next();
             pipe.gapless.set_active(None);
             pipe.seek_fallback_ms = None;
-        }
+            active
+        };
         {
             let mut eq = self.inner.eq_proc.lock();
             eq.set_track_loudness_with_peak(None, None);
@@ -2283,6 +2303,9 @@ impl AudioEngine {
         *self.inner.codec_info.write() = "Idle".to_string();
         *self.inner.error.lock() = None;
         self.inner.status.store(STATUS_STOPPED, Ordering::Release);
+        if let Some(act) = active_tap.as_ref() {
+            act.notify_pump();
+        }
         self.inner.refresh_eq_stages_snapshot();
     }
 
@@ -2328,6 +2351,7 @@ impl AudioEngine {
             if let Some(req) = seek_req.as_deref_mut() {
                 *req = Some(pos_ms);
             }
+            drop(seek_req);
             if let Some(act) = tap.as_ref() {
                 if pos_ms == 0 {
                     let hint = act.effective_duration_hint_ms();
@@ -2336,6 +2360,7 @@ impl AudioEngine {
                 } else {
                     act.freeze_waveform_prefix();
                 }
+                act.notify_pump();
             }
             self.inner.seek_base_ms.store(pos_ms, Ordering::Relaxed);
             self.inner
@@ -3989,14 +4014,18 @@ mod tests {
         let mut socket = loop {
             match listener.accept() {
                 Ok((socket, _)) => break socket,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(e) => panic!("mock FFmpeg request missing: {e}"),
             }
         };
         socket.set_nonblocking(false).unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         let mut request = Vec::new();
         while !request.ends_with(b"\r\n\r\n") {
             let mut byte = [0];
@@ -4004,7 +4033,11 @@ mod tests {
             request.push(byte[0]);
         }
         let length = if mode == b'h' { 1024 } else { 2 };
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n").unwrap();
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n"
+        )
+        .unwrap();
         socket.write_all(&[mode]).unwrap();
         socket
     }
@@ -4057,7 +4090,10 @@ mod tests {
             if complete {
                 socket.write_all(b"x").unwrap();
                 await_pcm_condition(|| tap.eof.load(Ordering::Acquire));
-                assert!(!matches!(engine.snapshot_metrics().status, PlaybackStatus::Error(_)));
+                assert!(!matches!(
+                    engine.snapshot_metrics().status,
+                    PlaybackStatus::Error(_)
+                ));
             } else {
                 assert!(matches!(wait_for_error(&engine).status,
                     PlaybackStatus::Error(message) if message.contains("http pump error")));
@@ -6330,5 +6366,67 @@ mod tests {
 
         let _ = std::fs::remove_file(&wav);
         let _ = std::fs::remove_file(&next_wav);
+    }
+
+    #[test]
+    fn seek_ms_and_stop_wake_parked_tap_pump_immediately() {
+        let engine = manually_clocked_engine();
+        let tap = SourceTap::new(4_096, 2_000, "pcm".into(), None, Some("t".into()), 1, true);
+        engine
+            .inner
+            .pipeline
+            .lock()
+            .gapless
+            .set_active(Some(Arc::clone(&tap)));
+        engine.set_active_media_id(Some("t".into()));
+        engine.inner.status.store(STATUS_PAUSED, Ordering::Release);
+
+        let parked = Arc::new(AtomicBool::new(false));
+        let parked_waiter = Arc::clone(&parked);
+        let tap_waiter = Arc::clone(&tap);
+        let seek_waiter = std::thread::spawn(move || {
+            while tap_waiter.seek_req.lock().is_none() {
+                parked_waiter.store(true, Ordering::Release);
+                tap_waiter.wait_pump(Duration::from_secs(2));
+            }
+        });
+        while !parked.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+
+        let seek_started = Instant::now();
+        assert_eq!(engine.seek_ms(750), MediaSeekResult::Applied);
+        seek_waiter.join().unwrap();
+        assert!(
+            seek_started.elapsed() < Duration::from_millis(250),
+            "seek_ms did not wake parked pump promptly: {:?}",
+            seek_started.elapsed()
+        );
+        assert_eq!(tap.seek_req.lock().take(), Some(750));
+
+        let parked_stop = Arc::new(AtomicBool::new(false));
+        let parked_stop_waiter = Arc::clone(&parked_stop);
+        let tap_stop_waiter = Arc::clone(&tap);
+        let stop_waiter = std::thread::spawn(move || {
+            while !tap_stop_waiter.is_cancelled() {
+                parked_stop_waiter.store(true, Ordering::Release);
+                tap_stop_waiter.wait_pump(Duration::from_secs(2));
+            }
+        });
+        while !parked_stop.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+
+        let stop_started = Instant::now();
+        engine.stop();
+        stop_waiter.join().unwrap();
+        assert!(
+            stop_started.elapsed() < Duration::from_millis(250),
+            "stop did not wake parked pump promptly: {:?}",
+            stop_started.elapsed()
+        );
+        assert!(tap.is_cancelled());
     }
 }

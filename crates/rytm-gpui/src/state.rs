@@ -1498,10 +1498,9 @@ impl AppStore {
             .and_then(|wf| wf.next_fx_peak_after(pos_ms))
             .map(|target| target.saturating_sub(pos_ms));
 
-        let cur_track_key = active_track_id
-            .map(str::to_string)
-            .or_else(|| waveform.as_ref().map(|w| w.track_id.clone()));
-        let track_changed = cur_track_key != self.waveform_runtime.last_track_id;
+        let cur_track_key =
+            active_track_id.or_else(|| waveform.as_deref().map(|w| w.track_id.as_str()));
+        let track_changed = cur_track_key != self.waveform_runtime.last_track_id.as_deref();
         let prev_pos_ms = self.waveform_runtime.last_pos_ms;
         let large_seek =
             prev_pos_ms.is_none_or(|prev| pos_ms < prev || pos_ms.saturating_sub(prev) > 500);
@@ -1543,22 +1542,22 @@ impl AppStore {
         };
 
         if discontinuity {
+            let next_track_id = track_changed.then(|| cur_track_key.map(str::to_string));
             self.waveform_runtime.beat_pulse = 0.0;
             self.waveform_runtime.drop_impact = 0.0;
             self.waveform_runtime.last_live_beat_ms = None;
-            if track_changed {
+            if let Some(next_track_id) = next_track_id {
                 self.waveform_runtime.live_bass_baseline = 0.0;
                 self.waveform_runtime.prev_live_bass = 0.0;
                 self.waveform_runtime.last_map_revision = waveform.as_ref().map(|w| w.map.revision);
+                self.waveform_runtime.last_track_id = next_track_id;
             }
             self.waveform_runtime.last_pos_ms = Some(pos_ms);
-            self.waveform_runtime.last_track_id = cur_track_key;
             self.waveform_runtime.last_section_start = section.map(|s| s.start_ms);
         } else if !playing || fx_mode == WaveformFxMode::Off {
             self.waveform_runtime.beat_pulse = 0.0;
             self.waveform_runtime.drop_impact = 0.0;
             self.waveform_runtime.last_pos_ms = Some(pos_ms);
-            self.waveform_runtime.last_track_id = cur_track_key;
             self.waveform_runtime.last_section_start = section.map(|s| s.start_ms);
         } else {
             let prev_ms = prev_pos_ms.unwrap_or(pos_ms);
@@ -1649,7 +1648,6 @@ impl AppStore {
 
             self.waveform_runtime.last_section_start = cur_section_start;
             self.waveform_runtime.last_pos_ms = Some(pos_ms);
-            self.waveform_runtime.last_track_id = cur_track_key;
         }
 
         let (beat_pulse, drop_impact) = if !playing || fx_mode == WaveformFxMode::Off {
@@ -4142,5 +4140,67 @@ pub(crate) mod tests {
         store.reset_clock(4_005);
         store.step_waveform_frame(0.016, false);
         assert_eq!(store.waveform_frame.drop_impact, 1.0);
+    }
+
+    #[test]
+    fn step_waveform_frame_reuses_track_id_allocation_across_steady_and_seek_frames() {
+        let (_rt, mut store) = test_store();
+        store.set_playback(PlaybackSnapshot {
+            axis: AppAxis::Music,
+            status: PlaybackStatus::Playing,
+            position_ms: 0,
+            duration_ms: 10_000,
+            playback_rate: 1.0,
+            current_track: Some(mk_test_track("track-steady", 10_000)),
+            ..Default::default()
+        });
+        assert!(store.apply_waveform_update(mk_test_waveform_update("track-steady")));
+        let initial_ptr = store
+            .waveform_runtime
+            .last_track_id
+            .as_deref()
+            .unwrap()
+            .as_ptr();
+
+        for tick in 1..=60 {
+            store.reset_clock(tick * 16);
+            store.step_waveform_frame(0.016, false);
+            assert_eq!(
+                store
+                    .waveform_runtime
+                    .last_track_id
+                    .as_deref()
+                    .map(str::as_ptr),
+                Some(initial_ptr)
+            );
+        }
+
+        store.reset_clock(5_000);
+        store.step_waveform_frame(0.016, false);
+        assert_eq!(
+            store
+                .waveform_runtime
+                .last_track_id
+                .as_deref()
+                .map(str::as_ptr),
+            Some(initial_ptr)
+        );
+
+        store.step_waveform_frame(0.016, true);
+        assert_eq!(
+            store
+                .waveform_runtime
+                .last_track_id
+                .as_deref()
+                .map(str::as_ptr),
+            Some(initial_ptr)
+        );
+
+        store.playback.current_track = Some(mk_test_track("track-next", 10_000));
+        store.step_waveform_frame(0.016, false);
+        assert_eq!(
+            store.waveform_runtime.last_track_id.as_deref(),
+            Some("track-next")
+        );
     }
 }

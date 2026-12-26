@@ -689,10 +689,14 @@ impl PlayerEngineState {
 
     /// Radio songs still to come make way for the same recording at `index`.
     fn drop_radio_copies(&mut self, index: usize) {
-        let key = RecordingKey::of(&self.snapshot.queue.items[index]);
         let upcoming = self.current_index().map_or(0, |current| current + 1);
         let first = self.chosen_len().max(upcoming).max(index + 1);
-        for copy in (first..self.queue_len()).rev() {
+        let len = self.queue_len();
+        if first >= len {
+            return;
+        }
+        let key = RecordingKey::of(&self.snapshot.queue.items[index]);
+        for copy in (first..len).rev() {
             if RecordingKey::of(&self.snapshot.queue.items[copy]) == key {
                 self.take_item(copy);
             }
@@ -1302,7 +1306,12 @@ mod tests {
         count(&state, "music again", false, &mut seen);
         assert_eq!(state.snapshot.current_video.as_ref().unwrap().id, "v");
         state.show_axis(AppAxis::YouTube);
-        count(&state, "browsing videos while the song goes on", true, &mut seen);
+        count(
+            &state,
+            "browsing videos while the song goes on",
+            true,
+            &mut seen,
+        );
         state.switch_axis_preserve_session(AppAxis::YouTube, Some(video("a", 1)), None, true);
         count(&state, "the song goes on as its video", true, &mut seen);
         state.jump_to_index(0);
@@ -1563,7 +1572,11 @@ mod tests {
                 let now = state.snapshot.current_track.clone().unwrap().id;
                 assert_eq!(now, next, "seed {seed}");
             }
-            assert_eq!(ids(&state), "| [r1]", "every chosen song came before the radio");
+            assert_eq!(
+                ids(&state),
+                "| [r1]",
+                "every chosen song came before the radio"
+            );
         }
     }
 
@@ -2648,5 +2661,24 @@ mod tests {
         assert_eq!(state.current_index(), None);
         assert_eq!(state.snapshot.next_queue_index, None);
         assert_eq!(state.snapshot.prev_queue_index, None);
+    }
+
+    #[test]
+    fn drop_radio_copies_skips_when_no_upcoming_radio_and_dedups_upcoming_tail() {
+        let mut state = PlayerEngineState::new(91);
+        state.play_track(track("a", 10_000));
+        state.enqueue(track("a-copy", 10_000));
+        assert_eq!(state.queue_len(), 2);
+
+        state.append_radio(vec![track("r1", 10_000), track("r2", 10_000)]);
+        state.next();
+        state.next();
+        assert_eq!(ids(&state), "a a-copy | [r1] r2");
+
+        state.enqueue(track("r1", 10_000));
+        assert_eq!(ids(&state), "a a-copy [r1] r1 | r2");
+
+        state.enqueue(track("r2", 10_000));
+        assert_eq!(ids(&state), "a a-copy [r1] r1 r2");
     }
 }

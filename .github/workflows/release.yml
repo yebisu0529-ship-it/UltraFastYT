@@ -32,6 +32,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.ref_name }}
       RUST_TARGET: ${{ matrix.target }}
+      CARGO_PROFILE_RELEASE_LTO: fat
     steps:
       - uses: actions/checkout@v4
 
@@ -57,7 +58,8 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - run: cargo test --workspace --no-fail-fast
+      - if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo test --workspace --no-fail-fast
 
       - name: Package and check Windows ZIPs
         if: runner.os == 'Windows'

@@ -470,6 +470,7 @@
       this.container = null;
       this.bundle = null;
       this.activeIndex = -1;
+      this.appliedActiveIndex = null;
       this.currentTrackId = null;
       this.userScrollUntil = 0;
       this.onSeek = null;
@@ -1004,6 +1005,7 @@
       this.returnBtn = this.container.querySelector("[data-lyric-return]");
       this.lineSegments = [];
       this.lineEls = [];
+      this.appliedActiveIndex = null;
       this.barEls = [];
       this.chordBars = [];
       this.chordBar = null;
@@ -1663,23 +1665,60 @@
     syncActive(instant) {
       const scroller = this.listEl;
       if (!scroller) return;
-      this.lineEls.forEach((el, i) => {
-        const isActive = i === this.activeIndex;
-        el.classList.toggle("active", isActive);
-        el.classList.toggle("past", this.activeIndex >= 0 && i < this.activeIndex);
-        el.classList.toggle("upnext", this.activeIndex < 0 && i === 0);
-        if (isActive) el.setAttribute("aria-current", "true");
-        else el.removeAttribute("aria-current");
-        if (!isActive) {
-          el.classList.remove("lyric-energy-warm", "lyric-energy-peak");
-        } else if (this.lastEnergyTier !== "none") {
-          el.classList.toggle("lyric-energy-warm", this.lastEnergyTier === "warm");
-          el.classList.toggle("lyric-energy-peak", this.lastEnergyTier === "peak");
-          this.energizedLineEl = el;
+      const lineEls = this.lineEls;
+      const len = lineEls.length;
+      const prev = this.appliedActiveIndex;
+      const next = this.activeIndex;
+
+      if (len > 0) {
+        const wantUpnext = next < 0;
+        const hadUpnext = prev !== null && prev < 0;
+        if (wantUpnext !== hadUpnext) {
+          lineEls[0].classList.toggle("upnext", wantUpnext);
         }
-      });
+
+        if (prev !== null && prev >= 0 && prev < len && prev !== next) {
+          const prevEl = lineEls[prev];
+          prevEl.classList.remove("active", "lyric-energy-warm", "lyric-energy-peak");
+          prevEl.removeAttribute("aria-current");
+        }
+
+        const prevPastEnd = prev === null || prev < 0 ? 0 : Math.min(prev, len);
+        const nextPastEnd = next < 0 ? 0 : Math.min(next, len);
+        if (nextPastEnd > prevPastEnd) {
+          for (let i = prevPastEnd; i < nextPastEnd; i++) {
+            lineEls[i].classList.add("past");
+          }
+        } else if (nextPastEnd < prevPastEnd) {
+          for (let i = nextPastEnd; i < prevPastEnd; i++) {
+            lineEls[i].classList.remove("past");
+          }
+        }
+
+        const activeEl = next >= 0 && next < len ? lineEls[next] : null;
+        if (this.energizedLineEl && this.energizedLineEl !== activeEl) {
+          this.energizedLineEl.classList.remove("lyric-energy-warm", "lyric-energy-peak");
+          this.energizedLineEl = null;
+        }
+        if (activeEl) {
+          if (prev !== next) {
+            activeEl.classList.add("active");
+            activeEl.setAttribute("aria-current", "true");
+          }
+          if (this.lastEnergyTier === "none") {
+            activeEl.classList.remove("lyric-energy-warm", "lyric-energy-peak");
+            if (this.energizedLineEl === activeEl) this.energizedLineEl = null;
+          } else {
+            activeEl.classList.toggle("lyric-energy-warm", this.lastEnergyTier === "warm");
+            activeEl.classList.toggle("lyric-energy-peak", this.lastEnergyTier === "peak");
+            this.energizedLineEl = activeEl;
+          }
+        }
+      }
+
+      this.appliedActiveIndex = next;
       if (!scroller.contains?.(document.activeElement)) {
-        this.setTabStop(this.lineEls[Math.max(0, this.activeIndex)]);
+        this.setTabStop(lineEls[Math.max(0, next)]);
       }
       this.syncLineProgress();
       this.followActiveLine({ instant });

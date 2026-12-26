@@ -1326,11 +1326,7 @@ fn cap_dimensions_720p(dimensions: (u32, u32)) -> (u32, u32) {
     (even(f64::from(w) * scale), even(f64::from(h) * scale))
 }
 
-fn frame_replaces_current(
-    current: Option<(u64, u64)>,
-    session_id: u64,
-    pts_ms: u64,
-) -> bool {
+fn frame_replaces_current(current: Option<(u64, u64)>, session_id: u64, pts_ms: u64) -> bool {
     !matches!(current, Some((cur_session, cur_pts)) if cur_session == session_id && cur_pts > pts_ms)
 }
 
@@ -1349,6 +1345,7 @@ struct FfmpegFrameBackend {
     consecutive_reseeks: u8,
     downscale_fallback: bool,
     hardware: bool,
+    midstream_reconnect_available: bool,
     /// One more start is owed to the decoder that follows a start-up a restart cut short. A
     /// start right after such a cut has been seen to fail where the same start a moment later
     /// worked. A start that fails on its own gets no second try, which would only double the
@@ -1374,6 +1371,7 @@ impl FfmpegFrameBackend {
             consecutive_reseeks: 0,
             downscale_fallback: false,
             hardware: true,
+            midstream_reconnect_available: false,
             spare_start: false,
             failed: false,
         }
@@ -1403,6 +1401,7 @@ impl FfmpegFrameBackend {
         self.consecutive_reseeks = 0;
         self.downscale_fallback = false;
         self.hardware = true;
+        self.midstream_reconnect_available = false;
         self.spare_start = false;
         self.failed = false;
     }
@@ -1415,6 +1414,7 @@ impl FfmpegFrameBackend {
             .flatten()
             .any(|decoder| decoder.first_frame_at.is_none());
         self.spare_start |= cut_short;
+        self.midstream_reconnect_available = false;
         self.failed_resize = None;
         self.decoder = None;
         self.pending = None;
@@ -1571,7 +1571,11 @@ impl FfmpegFrameBackend {
                 .and_then(|c| c.try_wait().ok().flatten())
                 .is_some_and(|status| !status.success())
             {
+                let had_frame = decoder.first_frame_at.is_some();
                 self.decoder = None;
+                if had_frame && std::mem::take(&mut self.midstream_reconnect_available) {
+                    return Ok(self.current.is_some());
+                }
                 if self.hardware {
                     self.hardware = false;
                     return Ok(self.current.is_some());
@@ -1597,6 +1601,7 @@ impl FfmpegFrameBackend {
         }
         if decoder.first_frame_at.is_some() {
             self.spare_start = false;
+            self.midstream_reconnect_available = true;
         } else if decoder.exhausted {
             self.decoder = None;
             self.standby = None;
@@ -3403,6 +3408,90 @@ mod tests {
         assert!(sync(&mut backend)?);
         backend.decoder = Some(silent());
         assert!(sync(&mut backend).is_err());
+        Ok(())
+    }
+
+    fn failed_child() -> Child {
+        let mut child = if cfg!(windows) {
+            Command::new("cmd")
+                .args(["/C", "exit", "1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        } else {
+            Command::new("sh")
+                .args(["-c", "exit 1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        }
+        .expect("spawn failing child");
+        let status = child.wait().expect("wait failing child");
+        assert!(!status.success());
+        child
+    }
+
+    #[test]
+    fn midstream_disconnect_reconnects_once_with_hardware_preserved_before_falling_back()
+    -> Result<()> {
+        let dimensions = (2, 2);
+        let source = Source {
+            url: stream_endpoint("http://127.0.0.1:7890", "test", "fixture", 137).unwrap(),
+            user_agent: None,
+            format: format(137, 1080, 30, false),
+        };
+        let mut backend = FfmpegFrameBackend::new(PathBuf::new());
+        assert!(backend.hardware && !backend.midstream_reconnect_available);
+
+        let (frames, mut active) = test_decoder(Instant::now(), dimensions);
+        frames.send(RawFrame {
+            session_id: 8,
+            pts_ms: 0,
+            pixels: vec![0; 16],
+        })?;
+        drop(frames);
+        active.child = Some(failed_child());
+        backend.decoder = Some(active);
+
+        assert!(backend.sync(&source, dimensions, 0, true, 1.0, false, |_| {})?);
+        assert!(backend.midstream_reconnect_available);
+        assert!(backend.hardware && !backend.failed);
+
+        assert!(backend.sync(&source, dimensions, 33, true, 1.0, false, |_| {})?);
+        assert!(backend.decoder.is_none());
+        assert!(backend.hardware && !backend.failed);
+        assert!(!backend.midstream_reconnect_available);
+
+        let (tx2, mut second) = test_decoder(Instant::now(), dimensions);
+        drop(tx2);
+        second.exhausted = true;
+        second.first_frame_at = Some(Instant::now());
+        second.child = Some(failed_child());
+        backend.decoder = Some(second);
+        assert!(backend.sync(&source, dimensions, 66, true, 1.0, false, |_| {})?);
+        assert!(backend.decoder.is_none());
+        assert!(!backend.hardware && !backend.failed);
+
+        let (tx3, mut third) = test_decoder(Instant::now(), dimensions);
+        drop(tx3);
+        third.exhausted = true;
+        third.child = Some(failed_child());
+        backend.decoder = Some(third);
+        assert!(
+            backend
+                .sync(&source, dimensions, 99, true, 1.0, false, |_| {})
+                .is_err()
+        );
+        assert!(backend.failed);
+
+        backend.midstream_reconnect_available = true;
+        backend.begin_restart(|_| {});
+        assert!(!backend.midstream_reconnect_available);
+        backend.midstream_reconnect_available = true;
+        backend.stop(None);
+        assert!(!backend.midstream_reconnect_available && backend.hardware);
         Ok(())
     }
 

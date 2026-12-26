@@ -193,6 +193,14 @@
       if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
         try {
           this.reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+          const onMotionChange = () => {
+            if (!this.isReducedMotion()) this.ensureRunning();
+          };
+          if (typeof this.reducedMotionQuery?.addEventListener === "function") {
+            this.reducedMotionQuery.addEventListener("change", onMotionChange);
+          } else if (typeof this.reducedMotionQuery?.addListener === "function") {
+            this.reducedMotionQuery.addListener(onMotionChange);
+          }
         } catch (_) {}
       }
 
@@ -219,6 +227,23 @@
           childList: false,
           subtree: false
         });
+      }
+      if (typeof MutationObserver !== "undefined" && typeof document !== "undefined" && document.body) {
+        this.bodyStateObserver = new MutationObserver(() => {
+          const wave = typeof window !== "undefined" ? window.__rytmWaveformState : null;
+          const bodyPlaying = Boolean(document.body?.classList?.contains?.("is-playing"));
+          if (bodyPlaying || (wave?.playing && this.readFxMode(wave) !== "off")) {
+            this.ensureRunning();
+          }
+        });
+        try {
+          this.bodyStateObserver.observe(document.body, {
+            attributes: true,
+            attributeFilter: ["data-waveform-fx", "class"],
+            childList: false,
+            subtree: false
+          });
+        } catch (_) {}
       }
       if (typeof document !== "undefined" && document.addEventListener) {
         document.addEventListener("visibilitychange", () => {
@@ -311,9 +336,15 @@
     pruneDisconnected() {
       for (const [id, entry] of this.canvases.entries()) {
         if (!entry.canvas || !entry.canvas.isConnected) {
-          if (this.resizeObserver && entry.canvas) {
-            try { this.resizeObserver.unobserve(entry.canvas); } catch (_) {}
+          if (this.resizeObserver) {
+            if (entry.canvas) {
+              try { this.resizeObserver.unobserve(entry.canvas); } catch (_) {}
+            }
+            if (entry.coverEl) {
+              try { this.resizeObserver.unobserve(entry.coverEl); } catch (_) {}
+            }
           }
+          entry.panelObserver?.disconnect?.();
           this.canvases.delete(id);
         }
       }
@@ -333,8 +364,14 @@
     register(id, canvas, options = {}) {
       if (!canvas) return;
       const prev = this.canvases.get(id);
-      if (prev && prev.canvas && prev.canvas !== canvas && this.resizeObserver) {
-        try { this.resizeObserver.unobserve(prev.canvas); } catch (_) {}
+      if (prev) {
+        if (prev.canvas && prev.canvas !== canvas && this.resizeObserver) {
+          try { this.resizeObserver.unobserve(prev.canvas); } catch (_) {}
+        }
+        if (prev.coverEl && this.resizeObserver) {
+          try { this.resizeObserver.unobserve(prev.coverEl); } catch (_) {}
+        }
+        prev.panelObserver?.disconnect?.();
       }
       this.canvases.set(id, { canvas, modeOverride: options.modeOverride || null, painted: true });
       if (this.resizeObserver) {
@@ -347,16 +384,24 @@
     unregister(id) {
       const prev = this.canvases.get(id);
       this.canvases.delete(id);
-      if (prev && prev.canvas && this.resizeObserver) {
-        let stillUsed = false;
-        for (const entry of this.canvases.values()) {
-          if (entry.canvas === prev.canvas) {
-            stillUsed = true;
-            break;
+      if (prev) {
+        prev.panelObserver?.disconnect?.();
+        if (this.resizeObserver) {
+          if (prev.coverEl) {
+            try { this.resizeObserver.unobserve(prev.coverEl); } catch (_) {}
           }
-        }
-        if (!stillUsed) {
-          try { this.resizeObserver.unobserve(prev.canvas); } catch (_) {}
+          if (prev.canvas) {
+            let stillUsed = false;
+            for (const entry of this.canvases.values()) {
+              if (entry.canvas === prev.canvas) {
+                stillUsed = true;
+                break;
+              }
+            }
+            if (!stillUsed) {
+              try { this.resizeObserver.unobserve(prev.canvas); } catch (_) {}
+            }
+          }
         }
       }
       if (!this.hasActiveVisualMode()) {
@@ -598,6 +643,20 @@
       if (known === null) return null;
       const panel = typeof entry.canvas.closest === "function" ? entry.canvas.closest(".stage-left") : null;
       entry.coverEl = panel ? panel.querySelector(".stage-cover-wrap") : null;
+      if (entry.coverEl && this.resizeObserver) {
+        try { this.resizeObserver.observe(entry.coverEl); } catch (_) {}
+      }
+      if (panel && !entry.panelObserver && typeof MutationObserver !== "undefined") {
+        entry.panelObserver = new MutationObserver(() => this.ensureRunning());
+        try {
+          entry.panelObserver.observe(panel, {
+            attributes: true,
+            attributeFilter: ["class", "data-viz-mode"],
+            childList: false,
+            subtree: false
+          });
+        } catch (_) {}
+      }
       return entry.coverEl;
     }
 
@@ -725,7 +784,10 @@
         || now - this.lastAudibleAt < 2500 || mappedPlayback || this.coverHalo?.alive > 0;
       for (const item of visibleEntries) {
         const { canvas, activeMode, rect, entry } = item;
-        if (rect.width < 8 || rect.height < 8) continue;
+        if (rect.width < 8 || rect.height < 8) {
+          if (!shouldPaint) entry.painted = false;
+          continue;
+        }
         if (!shouldPaint && !entry.painted) continue;
         entry.painted = Boolean(shouldPaint);
 
@@ -779,8 +841,7 @@
         this.consecutiveErrors = 0;
       }
 
-      const watchesCover = visibleEntries.some((item) => this.findCover(item.entry));
-      if (!shouldPaint && !watchesCover) {
+      if (!shouldPaint && !visibleEntries.some((it) => it.entry.painted)) {
         this.stopLoop();
         return;
       }

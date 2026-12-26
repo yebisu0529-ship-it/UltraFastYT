@@ -2354,16 +2354,40 @@
             this.syncAbLoopUi();
             this.renderScrubMarkers();
           }
-          this.sync.anchor = {
-            media_id: snap.current_video.id,
-            sync_epoch: snap.sync_epoch || this.sync.syncEpoch,
-            seq: this.sync.anchor?.media_id === snap.current_video.id
-              && this.sync.anchor.sync_epoch === this.sync.syncEpoch ? this.sync.anchor.seq : 0,
-            media_pts_ms: Number(snap.position_ms) || 0,
-            rate: Number(snap.playback_rate) || this.playbackRate || 1.0,
-            running: isPlayingState(snap),
-            receivedPerfMs: performance.now()
-          };
+          const nextEpoch = snap.sync_epoch || this.sync.syncEpoch;
+          const nextRunning = isPlayingState(snap);
+          const nextRate = Number(snap.playback_rate) || this.playbackRate || 1.0;
+          const snapPosMs = Number(snap.position_ms) || 0;
+          const nowPerf = performance.now();
+          const prevAnchor = this.sync.anchor;
+          const sameStreamAnchor = Boolean(
+            prevAnchor
+            && prevAnchor.media_id === snap.current_video.id
+            && prevAnchor.sync_epoch === nextEpoch
+          );
+          const expectedPtsMs = sameStreamAnchor
+            ? (prevAnchor.running
+              ? prevAnchor.media_pts_ms + (nowPerf - prevAnchor.receivedPerfMs) * (prevAnchor.rate || 1.0)
+              : prevAnchor.media_pts_ms)
+            : 0;
+          const keepHighPrecisionAnchor = Boolean(
+            sameStreamAnchor
+            && prevAnchor.seq > 0
+            && prevAnchor.running === nextRunning
+            && Math.abs((prevAnchor.rate || 1.0) - nextRate) <= 0.001
+            && Math.abs(snapPosMs - expectedPtsMs) <= 600
+          );
+          if (!keepHighPrecisionAnchor) {
+            this.sync.anchor = {
+              media_id: snap.current_video.id,
+              sync_epoch: nextEpoch,
+              seq: sameStreamAnchor ? prevAnchor.seq : 0,
+              media_pts_ms: snapPosMs,
+              rate: nextRate,
+              running: nextRunning,
+              receivedPerfMs: nowPerf
+            };
+          }
         }
 
         const videoEl = this.getVideoEl();
@@ -5084,7 +5108,9 @@
         this.updateTimelineHud();
       });
       on("loadeddata", () => {
+        this.lastGlowFrame = -1;
         this.maybeAutoplayVideo(videoEl);
+        this.syncAmbientMode();
         this.syncBufferingOverlay(videoEl);
         this.updateBufferedHud();
       });
@@ -5098,8 +5124,13 @@
         this.clearStallWatchdog(videoEl);
         this.syncPlayPauseUi();
         this.ensureAudioTap();
+        this.syncAmbientMode();
         this.syncCompanionAudioState(videoEl);
         this.syncBufferingOverlay(videoEl);
+      });
+      on("seeked", () => {
+        this.lastGlowFrame = -1;
+        this.syncAmbientMode();
       });
       on("waiting", () => this.watchForStall(videoEl));
       on("stalled", () => this.watchForStall(videoEl));
@@ -5120,17 +5151,22 @@
         this.stream.pendingAutoplay = true;
         this.syncPlayPauseUi();
         this.ensureAudioTap();
+        this.syncAmbientMode();
         this.syncCompanionAudioState(videoEl);
       });
       on("pause", () => {
         this.clearStallWatchdog(videoEl);
         this.syncPlayPauseUi();
         this.stopAudioTap();
+        this.syncAmbientMode();
         this.syncCompanionAudioState(videoEl);
         this.syncBufferingOverlay(videoEl);
         this.saveCurrentProgress(true);
       });
-      on("ended", () => this.onPlaybackComplete("element"));
+      on("ended", () => {
+        this.syncAmbientMode();
+        this.onPlaybackComplete("element");
+      });
       on("error", () => this.handleVideoLoadError(videoEl));
     }
 
@@ -5757,8 +5793,25 @@
       const active = Boolean(canvas && this.axisActive && this.activeTab === "cinema" && this.prefs.ambient &&
         !this.cornerMiniActive && !this.reducedMotion?.matches && this.isDarkTheme());
       ambient?.classList.toggle("hidden", !active);
-      if (active && this.glowRaf === null) this.startGlowLoop(canvas);
-      if (!active && this.glowRaf !== null) {
+      if (!active) {
+        if (this.glowRaf !== null) {
+          cancelAnimationFrame(this.glowRaf);
+          this.glowRaf = null;
+        }
+        return;
+      }
+      const videoEl = this.getVideoEl();
+      const playing = Boolean(videoEl && !videoEl.paused && !videoEl.ended);
+      const needsStaticSample = Boolean(
+        videoEl
+        && (videoEl.paused || videoEl.ended)
+        && videoEl.readyState >= 2
+        && videoEl.videoWidth > 0
+        && videoEl.currentTime !== this.lastGlowFrame
+      );
+      if (playing || needsStaticSample) {
+        if (this.glowRaf === null) this.startGlowLoop(canvas);
+      } else if (this.glowRaf !== null) {
         cancelAnimationFrame(this.glowRaf);
         this.glowRaf = null;
       }
@@ -5767,19 +5820,23 @@
     startGlowLoop(canvas) {
       const ctx = canvas.getContext("2d");
       const step = (ts) => {
-        this.glowRaf = requestAnimationFrame(step);
-        if (!ctx || document.hidden || ts - this.lastGlowAt < 120) return;
-        this.lastGlowAt = ts;
+        this.glowRaf = null;
         const videoEl = this.getVideoEl();
-        if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth) return;
-        if (videoEl.paused && videoEl.currentTime === this.lastGlowFrame) return;
-        this.lastGlowFrame = videoEl.currentTime;
-        try {
-          // Blending each sample into the last keeps the glow drifting instead of flickering.
-          ctx.globalAlpha = 0.35;
-          ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-          ctx.globalAlpha = 1;
-        } catch (_) {}
+        const halted = !videoEl || videoEl.paused || videoEl.ended;
+        if (ctx && !document.hidden && (halted || ts - this.lastGlowAt >= 120)) {
+          this.lastGlowAt = ts;
+          if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth && videoEl.currentTime !== this.lastGlowFrame) {
+            this.lastGlowFrame = videoEl.currentTime;
+            try {
+              ctx.globalAlpha = 0.35;
+              ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+              ctx.globalAlpha = 1;
+            } catch (_) {}
+          }
+        }
+        if (!halted) {
+          this.glowRaf = requestAnimationFrame(step);
+        }
       };
       this.glowRaf = requestAnimationFrame(step);
     }

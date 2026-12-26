@@ -818,8 +818,17 @@ fn input(
     input
 }
 
+fn should_load_local(store: &AppStore) -> bool {
+    store
+        .playlist_search_keys
+        .begin_local_load(!store.liked.is_empty() && !store.playlists.is_empty())
+}
+
 fn load_local(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
-    app.run_backend(
+    if !should_load_local(&app.store) {
+        return;
+    }
+    app.run_backend_with_err(
         |backend| async move {
             Ok(tokio::join!(
                 backend.list_liked(),
@@ -828,6 +837,7 @@ fn load_local(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
             ))
         },
         |app, (liked, playlists, history), _| {
+            let all_ok = liked.is_ok() && playlists.is_ok() && history.is_ok();
             if let Ok(liked) = liked {
                 app.store.liked = liked;
             }
@@ -837,6 +847,13 @@ fn load_local(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
             if let Ok(history) = history {
                 app.store.history = history;
             }
+            let populated = !app.store.liked.is_empty() && !app.store.playlists.is_empty();
+            app.store
+                .playlist_search_keys
+                .finish_local_load(all_ok || populated);
+        },
+        |app, _| {
+            app.store.playlist_search_keys.finish_local_load(false);
         },
         cx,
     );
@@ -2584,5 +2601,35 @@ mod tests {
         }
         store.palette_query = "equalizer".into();
         assert!(!rows_for_store(&store).iter().any(opens_setup));
+    }
+
+    #[test]
+    fn local_library_load_skips_populated_store_and_does_not_refetch_empty_libraries() {
+        let (_rt, mut populated) = test_store();
+        populated.liked.push(Track {
+            id: "t1".into(),
+            ..Default::default()
+        });
+        populated.playlists.push(Playlist {
+            id: "p1".into(),
+            name: "Mix".into(),
+            description: None,
+            cover_url: None,
+            tracks: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+        assert!(!should_load_local(&populated));
+        populated.liked.clear();
+        populated.playlists.clear();
+        assert!(!should_load_local(&populated));
+
+        let (_rt, empty_user) = test_store();
+        assert!(should_load_local(&empty_user));
+        assert!(!should_load_local(&empty_user));
+        empty_user.playlist_search_keys.finish_local_load(false);
+        assert!(should_load_local(&empty_user));
+        empty_user.playlist_search_keys.finish_local_load(true);
+        assert!(!should_load_local(&empty_user));
     }
 }

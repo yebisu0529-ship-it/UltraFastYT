@@ -297,6 +297,23 @@
   const subscribers = new Set();
   let probeEl = null;
   let lastNotifiedId = null;
+  let cachedColors = null;
+  let cachedColorsKey = "";
+
+  function invalidateColorCache() {
+    cachedColors = null;
+    cachedColorsKey = "";
+  }
+
+  function themeColorCacheKey() {
+    const root = document.documentElement;
+    if (!root) return "";
+    const st = root.style;
+    const inlineVars = st && typeof st.getPropertyValue === "function"
+      ? `${st.getPropertyValue("--accent-luminous")}|${st.getPropertyValue("--accent-secondary")}|${st.getPropertyValue("--bg-canvas")}|${st.getPropertyValue("--text-primary")}|${st.getPropertyValue("--ambient-primary")}|${st.getPropertyValue("--ambient-secondary")}`
+      : "";
+    return `${root.getAttribute?.("data-theme") || ""}|${root.getAttribute?.("data-custom-theme") || ""}|${root.dataset?.adaptiveTint || ""}|${inlineVars}`;
+  }
 
   function t(key, fallback) {
     if (RYTM.i18n && typeof RYTM.i18n.t === "function") {
@@ -352,6 +369,7 @@
   }
 
   function notifySubscribers(canonicalId) {
+    invalidateColorCache();
     const meta = getMeta(canonicalId);
     lastNotifiedId = canonicalId;
     syncThemeUI(canonicalId);
@@ -370,6 +388,7 @@
     const current = document.documentElement.getAttribute("data-theme");
     if (current !== canonicalId) {
       document.documentElement.setAttribute("data-theme", canonicalId);
+      invalidateColorCache();
     }
     if (lastNotifiedId !== canonicalId) {
       notifySubscribers(canonicalId);
@@ -381,7 +400,11 @@
 
   function setAdaptiveTint(enabled) {
     const on = Boolean(enabled);
-    document.documentElement.dataset.adaptiveTint = on ? "on" : "off";
+    const nextVal = on ? "on" : "off";
+    if (document.documentElement.dataset.adaptiveTint !== nextVal) {
+      document.documentElement.dataset.adaptiveTint = nextVal;
+      invalidateColorCache();
+    }
     if (document.body) {
       document.body.classList.toggle("adaptive-tint-on", on);
     }
@@ -417,6 +440,10 @@
   }
 
   function getComputedColors() {
+    const key = themeColorCacheKey();
+    if (cachedColors && document.body && cachedColorsKey === key) {
+      return cachedColors;
+    }
     const probe = getProbeElement();
     if (document.body && probe.parentElement !== document.body) {
       document.body.appendChild(probe);
@@ -428,7 +455,7 @@
     const bgCanvas = readCssColor(probe, "--bg-canvas", "#0e0f12");
     const bgElevated = readCssColor(probe, "--bg-elevated", "#15171c");
 
-    return {
+    const colors = {
       accentLuminous,
       accentSecondary,
       textPrimary,
@@ -442,6 +469,11 @@
       canvas: bgCanvas,
       elevated: bgElevated
     };
+    if (document.body) {
+      cachedColors = colors;
+      cachedColorsKey = key;
+    }
+    return colors;
   }
 
   function escapeHtml(s) {
@@ -730,6 +762,7 @@
 
     const styleEl = ensureCustomStyleElement();
     styleEl.textContent = norm.enabled && norm.custom_css ? norm.custom_css : "";
+    invalidateColorCache();
 
     return { ...norm };
   }
@@ -1624,6 +1657,7 @@
   const themeObserver = new MutationObserver((mutations) => {
     for (const m of mutations) {
       if (m.type === "attributes" && m.attributeName === "data-theme") {
+        invalidateColorCache();
         const raw = document.documentElement.getAttribute("data-theme");
         const canonical = normalize(raw);
         if (raw !== canonical) {
@@ -1667,6 +1701,7 @@
     applyThemeVisual,
     setAdaptiveTint,
     getComputedColors,
+    invalidateColorCache,
     renderThemeStudioGrid,
     DEFAULT_CUSTOM_THEME,
     normalizeCustomTheme,

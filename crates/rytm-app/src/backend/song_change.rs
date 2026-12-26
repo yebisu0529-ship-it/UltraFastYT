@@ -181,32 +181,40 @@ impl LiveBackend {
     }
 
     /// Does what a turn asks for. The player lock is free again by now.
-    pub(super) fn follow(&self, (turn, play_gen): (Turn, u64)) -> BoxedFut<'_, ()> {
+    pub(super) fn follow(&self, turn: (Turn, u64)) -> BoxedFut<'_, ()> {
         Box::pin(async move {
-            self.reset_music_recovery();
-            match turn {
-                Turn::Start(mut track, position_ms) | Turn::Cue(mut track, position_ms) => {
-                    self.hydrate_track(&mut track);
-                    tracing::info!(track_id = %track.id, position_ms, "song starts");
-                    let announced = self.announce(play_gen, || {
-                        self.song_is_on(&track, position_ms, WaveformCaptureMode::Fresh);
-                    });
-                    if announced {
-                        self.load_song(track, play_gen).await;
-                    }
-                }
-                Turn::Rewind(track) => {
-                    self.announce(play_gen, || {
-                        self.start_song_waveform(&track, WaveformCaptureMode::Same);
-                        self.begin_listen(&track, 0);
-                    });
-                }
-                Turn::End => {
-                    self.announce(play_gen, || self.stop_waveform_pipeline());
-                    self.continue_after_queue(play_gen).await;
+            self.run_turn(turn).await;
+        })
+    }
+
+    async fn run_turn(&self, (turn, play_gen): (Turn, u64)) -> bool {
+        self.reset_music_recovery();
+        match turn {
+            Turn::Start(mut track, position_ms) | Turn::Cue(mut track, position_ms) => {
+                self.hydrate_track(&mut track);
+                tracing::info!(track_id = %track.id, position_ms, "song starts");
+                let announced = self.announce(play_gen, || {
+                    self.song_is_on(&track, position_ms, WaveformCaptureMode::Fresh);
+                });
+                if announced {
+                    self.load_song(track, play_gen).await
+                } else {
+                    false
                 }
             }
-        })
+            Turn::Rewind(track) => {
+                self.announce(play_gen, || {
+                    self.start_song_waveform(&track, WaveformCaptureMode::Same);
+                    self.begin_listen(&track, 0);
+                });
+                false
+            }
+            Turn::End => {
+                self.announce(play_gen, || self.stop_waveform_pipeline());
+                self.continue_after_queue(play_gen).await;
+                self.inner.play_generation.load(Ordering::Acquire) != play_gen
+            }
+        }
     }
 
     /// Takes a turn, follows it, and tells every client. Returns whether anything changed.
@@ -218,9 +226,11 @@ impl LiveBackend {
         let Some(turn) = self.take_turn(by, step) else {
             return false;
         };
-        self.follow(turn).await;
+        let published = self.run_turn(turn).await;
         self.persist_queue_best_effort();
-        self.publish_state();
+        if !published {
+            self.publish_state();
+        }
         true
     }
 
@@ -237,12 +247,7 @@ impl LiveBackend {
 
     /// Everything that goes with a song that just got the player: history, colours, lyrics,
     /// chords, waveform. Runs under the `gapless_state` lock, see [`Self::announce`].
-    pub(super) fn song_is_on(
-        &self,
-        track: &Track,
-        position_ms: u64,
-        capture: WaveformCaptureMode,
-    ) {
+    pub(super) fn song_is_on(&self, track: &Track, position_ms: u64, capture: WaveformCaptureMode) {
         self.expect_sponsors_of(&track.id);
         self.begin_listen(track, position_ms);
         self.note_heard(track);
@@ -268,24 +273,23 @@ impl LiveBackend {
     }
 
     /// Gets the audio of the song that has the player, and plays it.
-    async fn load_song(&self, track: Track, play_gen: u64) {
+    async fn load_song(&self, track: Track, play_gen: u64) -> bool {
         let file = track.local_path.as_deref().map(PathBuf::from);
         if track.source == MediaSource::Local && file.is_none() {
             tracing::warn!(track_id = %track.id, "local track has no file path");
             self.song_failed(track, PlayFailure::FileMissing, play_gen)
                 .await;
-            return;
+            return true;
         }
         if !self.should_use_native_audio() {
-            self.leave_to_browser(&track, play_gen);
-            return;
+            return self.leave_to_browser(&track, play_gen);
         }
         if let Some(path) = file.filter(|_| track.source == MediaSource::Local) {
             if !path.is_file() {
                 tracing::warn!(track_id = %track.id, "local audio file is missing");
                 self.song_failed(track, PlayFailure::FileMissing, play_gen)
                     .await;
-                return;
+                return true;
             }
             let extension = path.extension().and_then(|extension| extension.to_str());
             let format = extension.filter(|extension| !extension.is_empty());
@@ -295,8 +299,7 @@ impl LiveBackend {
                 loudness: None,
                 cached: false,
             };
-            self.play_loaded(track, song, play_gen).await;
-            return;
+            return self.play_loaded(track, song, play_gen).await;
         }
 
         // A cached file that broke was dropped before a reload gets here.
@@ -309,14 +312,13 @@ impl LiveBackend {
                 loudness: None,
                 cached: true,
             };
-            self.play_loaded(track, song, play_gen).await;
-            return;
+            return self.play_loaded(track, song, play_gen).await;
         }
 
         {
             let mut player = self.inner.player.write();
             if self.inner.play_generation.load(Ordering::Acquire) != play_gen {
-                return;
+                return false;
             }
             player.snapshot.cache_hit = false;
             player.snapshot.codec_info = "Resolving...".to_string();
@@ -344,14 +346,16 @@ impl LiveBackend {
             };
             bg.play_loaded(track, song, play_gen).await;
         });
+        true
     }
 
-    async fn play_loaded(&self, track: Track, song: LoadedSong, play_gen: u64) {
+    async fn play_loaded(&self, track: Track, song: LoadedSong, play_gen: u64) -> bool {
         match self.install_song(play_gen, song, track.duration_ms) {
-            Ok(false) => {}
+            Ok(false) => false,
             Ok(true) => {
                 self.announce_stand_in(&track);
                 self.publish_state();
+                true
             }
             Err(error) => {
                 tracing::warn!(track_id = %track.id, %error, "song did not open");
@@ -359,6 +363,7 @@ impl LiveBackend {
                     .last_error_handled_gen
                     .store(play_gen, Ordering::Release);
                 self.song_failed(track, PlayFailure::Broken, play_gen).await;
+                true
             }
         }
     }
@@ -402,7 +407,7 @@ impl LiveBackend {
     }
 
     /// The browser plays the song itself and only has to know which one.
-    fn leave_to_browser(&self, track: &Track, play_gen: u64) {
+    fn leave_to_browser(&self, track: &Track, play_gen: u64) -> bool {
         self.innertube().forget_bot_check(Duration::ZERO);
         if track.source != MediaSource::Local && !track.is_cached {
             self.spawn_audio_cache_lookup(track.id.clone());
@@ -410,7 +415,7 @@ impl LiveBackend {
         {
             let mut player = self.inner.player.write();
             if self.inner.play_generation.load(Ordering::Acquire) != play_gen {
-                return;
+                return false;
             }
             self.inner
                 .consecutive_skip_failures
@@ -429,6 +434,7 @@ impl LiveBackend {
             });
         }
         self.publish_state();
+        true
     }
 
     /// Loads the song that has the player once more, because its audio broke off. It goes on at
@@ -596,7 +602,13 @@ mod tests {
         let file = AudioInput::File(PathBuf::from(next.local_path.clone().unwrap()));
         let audio = &backend.inner.audio;
         audio
-            .prepare_next_with_id(file, next.duration_ms, "WAV".into(), None, Some(next.id.clone()))
+            .prepare_next_with_id(
+                file,
+                next.duration_ms,
+                "WAV".into(),
+                None,
+                Some(next.id.clone()),
+            )
             .unwrap();
         let changed = async {
             while audio.standby_health().present {
@@ -642,7 +654,10 @@ mod tests {
     fn assert_all_about_one_song(backend: &LiveBackend) {
         let id = on_screen(backend);
         let audio = &backend.inner.audio;
-        assert_eq!(audio.loudness().track_lkfs, Some(FakeYouTube::loudness(&id)));
+        assert_eq!(
+            audio.loudness().track_lkfs,
+            Some(FakeYouTube::loudness(&id))
+        );
         assert!(audio.is_carrying(&id), "{id}");
         assert_eq!(backend.inner.active_sponsors.read().media_id, id);
         let waveform = backend.inner.waveform.lock();
@@ -712,7 +727,11 @@ mod tests {
         }
         let is_on = |id: &'static str| {
             move |snap: &PlaybackSnapshot| {
-                plays(snap) && snap.current_track.as_ref().is_some_and(|track| track.id == id)
+                plays(snap)
+                    && snap
+                        .current_track
+                        .as_ref()
+                        .is_some_and(|track| track.id == id)
             }
         };
         let is_over = |snap: &PlaybackSnapshot| snap.status == PlaybackStatus::Stopped;
@@ -732,7 +751,11 @@ mod tests {
         }];
         backend.inner.config.write().sponsorblock_music_skip = true;
         bench.until("the last song plays", is_on("last")).await;
-        assert!(matches!(bench.skips(), [2_000..=2_921]), "{:?}", bench.skips());
+        assert!(
+            matches!(bench.skips(), [2_000..=2_921]),
+            "{:?}",
+            bench.skips()
+        );
 
         // Behind the last song nothing comes, and Play starts it over.
         backend.inner.player.write().snapshot.queue.autoplay_radio = false;
@@ -741,7 +764,9 @@ mod tests {
         backend.resume().await.unwrap();
         bench.until("the music is over", is_over).await;
         backend.resume().await.unwrap();
-        bench.until("the last song starts over", is_on("last")).await;
+        bench
+            .until("the last song starts over", is_on("last"))
+            .await;
         assert!(backend.current_snapshot().position_ms < 2_000);
 
         let video = quiet_video("video");
@@ -773,7 +798,10 @@ mod tests {
         let bench = open_bench();
         let backend = &bench.backend;
         bench.stream(SILENCE.to_vec());
-        backend.enqueue(list(&["one", "two", "three"])).await.unwrap();
+        backend
+            .enqueue(list(&["one", "two", "three"]))
+            .await
+            .unwrap();
         bench.until("the song plays", plays).await;
         backend.seek(u64::MAX).await.unwrap();
         end(backend).await;
@@ -795,9 +823,16 @@ mod tests {
         end(backend).await;
         let before = bench.youtube.asked_for("audio one");
         backend.seek(u64::MAX).await.unwrap();
-        bench.until("the next song plays", |snap| plays(snap) && on_screen(backend) == "two").await;
+        bench
+            .until("the next song plays", |snap| {
+                plays(snap) && on_screen(backend) == "two"
+            })
+            .await;
         assert_eq!(bench.youtube.asked_for("audio one"), before);
-        backend.set_sleep_timer("end_of_track".into(), None).await.unwrap();
+        backend
+            .set_sleep_timer("end_of_track".into(), None)
+            .await
+            .unwrap();
         backend.seek(u64::MAX).await.unwrap();
         end(backend).await;
         backend.seek(u64::MAX).await.unwrap();
@@ -832,7 +867,10 @@ mod tests {
     fn wait_for(done: impl Fn() -> bool) {
         let started = Instant::now();
         while !done() {
-            assert!(started.elapsed() < Duration::from_secs(10), "never happened");
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "never happened"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -896,7 +934,11 @@ mod tests {
         let backend = &bench.backend;
         // This file holds three seconds and says two and a half.
         let mut song = SILENCE.to_vec();
-        let length = song.windows(3).position(|id| id == [0x44, 0x89, 0x88]).unwrap() + 3;
+        let length = song
+            .windows(3)
+            .position(|id| id == [0x44, 0x89, 0x88])
+            .unwrap()
+            + 3;
         song[length..length + 8].copy_from_slice(&2_500_f64.to_be_bytes());
         bench.stream(song);
         backend.enqueue(list(&["one", "two"])).await.unwrap();
@@ -906,7 +948,11 @@ mod tests {
         end(backend).await;
         let before = bench.youtube.asked_for("audio one");
         backend.seek(u64::MAX).await.unwrap();
-        bench.until("the next song plays", |snap| plays(snap) && on_screen(backend) == "two").await;
+        bench
+            .until("the next song plays", |snap| {
+                plays(snap) && on_screen(backend) == "two"
+            })
+            .await;
         assert_eq!(bench.youtube.asked_for("audio one"), before);
     }
 
@@ -922,7 +968,11 @@ mod tests {
         backend.set_ab_loop(a, b, false).await.unwrap();
         backend.seek(3_021).await.unwrap();
         let second = |snap: &PlaybackSnapshot| {
-            plays(snap) && snap.current_track.as_ref().is_some_and(|track| track.id == "two")
+            plays(snap)
+                && snap
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|track| track.id == "two")
         };
         bench.until("the next song plays", second).await;
         let after = backend.inner.play_generation.load(Ordering::Acquire);
@@ -949,7 +999,10 @@ mod tests {
         // A video whose audio is still on its way says nothing about its loop.
         *bench.youtube.streams_hang.lock() = true;
         backend.start_youtube_synced_audio(quiet_video("late"), None, false, CinemaStart::Select);
-        backend.set_ab_loop(Some(200), Some(800), false).await.unwrap();
+        backend
+            .set_ab_loop(Some(200), Some(800), false)
+            .await
+            .unwrap();
         let epoch = backend.current_snapshot().sync_epoch;
         backend.video_ended("late".into(), epoch).await.unwrap();
         assert_eq!(backend.current_snapshot().ab_loop, Some((200, 800)));
@@ -989,7 +1042,10 @@ mod tests {
         let snap = backend.current_snapshot();
         assert_eq!(snap.current_video.unwrap().id, "one");
         let audio = &backend.inner.audio;
-        assert_eq!(audio.loudness().track_lkfs, Some(FakeYouTube::loudness("one")));
+        assert_eq!(
+            audio.loudness().track_lkfs,
+            Some(FakeYouTube::loudness("one"))
+        );
         let jumped = audio.seek_ms_for_media("one", 0);
         assert_eq!(jumped, super::super::MediaSeekResult::Applied, "video");
     }
@@ -1045,7 +1101,9 @@ mod tests {
         *bench.youtube.streams_hang.lock() = false;
         let in_the_browser =
             |snap: &PlaybackSnapshot| snap.video_mode == Some(CinemaVideoMode::MuxedBrowser);
-        bench.until("the browser has the video", in_the_browser).await;
+        bench
+            .until("the browser has the video", in_the_browser)
+            .await;
         assert_eq!(backend.current_snapshot().status, PlaybackStatus::Paused);
     }
 
@@ -1150,7 +1208,10 @@ mod tests {
         backend.handoff(AppAxis::Music, None, None).await.unwrap();
         let queue = backend.current_snapshot().queue;
         let ids: Vec<_> = queue.items.iter().map(|track| track.id.as_str()).collect();
-        assert_eq!((ids, queue.current_index), (vec!["one", "video", "two"], Some(1)));
+        assert_eq!(
+            (ids, queue.current_index),
+            (vec!["one", "video", "two"], Some(1))
+        );
         backend.inner.audio.stop();
         backend.song_ends().await;
         bench.until("it plays again", plays).await;
@@ -1172,7 +1233,10 @@ mod tests {
         backend.prev().await.unwrap();
         let snap = backend.current_snapshot();
         assert_eq!(snap.current_video.unwrap().id, "video");
-        assert_eq!(backend.inner.play_generation.load(Ordering::Acquire), before);
+        assert_eq!(
+            backend.inner.play_generation.load(Ordering::Acquire),
+            before
+        );
         assert!(backend.inner.audio.is_carrying("video"));
     }
 
@@ -1219,5 +1283,56 @@ mod tests {
             bench.until("a song plays", plays).await;
             assert_all_about_one_song(&bench.backend);
         }
+    }
+
+    #[tokio::test]
+    async fn change_song_publishes_state_once_without_back_to_back_duplicates() {
+        let bench = open_bench();
+        let backend = &bench.backend;
+        let hub = backend.inner.ws_hub.get().unwrap().upgrade().unwrap();
+        let mut rx = hub.ws.subscribe();
+        let mut drain_states = || {
+            let mut count = 0;
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, WsEvent::State(_)) {
+                    count += 1;
+                }
+            }
+            count
+        };
+
+        backend
+            .enqueue(files(&bench, &["local-1", "local-2"], 2))
+            .await
+            .unwrap();
+        assert_eq!(drain_states(), 1);
+
+        backend.next().await.unwrap();
+        assert_eq!(drain_states(), 1);
+
+        bench.until("local-2 plays", plays).await;
+        let _ = drain_states();
+        backend
+            .inner
+            .player
+            .write()
+            .set_repeat(rytm_core::RepeatMode::One);
+        backend.song_ends().await;
+        assert_eq!(drain_states(), 1);
+
+        *bench.youtube.streams_hang.lock() = true;
+        backend.play(click("remote-1")).await.unwrap();
+        assert_eq!(drain_states(), 1);
+        *bench.youtube.streams_hang.lock() = false;
+        bench.until("remote-1 plays", plays).await;
+
+        {
+            let mut player = backend.inner.player.write();
+            player.set_repeat(rytm_core::RepeatMode::Off);
+            player.snapshot.queue.autoplay_radio = false;
+        }
+        let _ = drain_states();
+        backend.next().await.unwrap();
+        assert_eq!(drain_states(), 1);
     }
 }

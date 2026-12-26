@@ -481,7 +481,7 @@ fn play_button(
                                             .child(app.store.t("Next · ", "次の曲 · ")),
                                     )
                                 })
-                                .child(names::artist_names("queue-artists", track, cx)),
+                                .child(names::artist_names(("queue-artists", index), track, cx)),
                         ),
                 ),
         )

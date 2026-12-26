@@ -20,7 +20,7 @@
 //!    True-Peak limiter with a route-specific ceiling (plus `tanh` soft-clipping safety
 //!    when disabled).
 
-use rytm_core::{EqSettings, SignalStage, EQ_FREQUENCIES_HZ};
+use rytm_core::{EQ_FREQUENCIES_HZ, EqSettings, SignalStage};
 
 use crate::meter::{ITU_BS1770_4X_FIR, TruePeak4xFir};
 
@@ -170,7 +170,12 @@ impl BiquadCoeffs {
     /// RBJ Audio EQ Cookbook "peaking EQ" coefficients.
     fn peaking(f0: f64, gain_db: f64, q: f64, sample_rate: f64) -> BiquadCoeffs {
         let sr = sanitize_sample_rate(sample_rate);
-        if !gain_db.is_finite() || gain_db.abs() < 1e-6 || !f0.is_finite() || f0 <= 0.0 || f0 >= sr * 0.49 {
+        if !gain_db.is_finite()
+            || gain_db.abs() < 1e-6
+            || !f0.is_finite()
+            || f0 <= 0.0
+            || f0 >= sr * 0.49
+        {
             return BiquadCoeffs::IDENTITY;
         }
         let a = 10f64.powf(gain_db / 40.0);
@@ -190,7 +195,12 @@ impl BiquadCoeffs {
     /// RBJ Audio EQ Cookbook "low shelf" coefficients (shelf slope S = 1).
     fn low_shelf(f0: f64, gain_db: f64, sample_rate: f64) -> BiquadCoeffs {
         let sr = sanitize_sample_rate(sample_rate);
-        if !gain_db.is_finite() || gain_db.abs() < 1e-6 || !f0.is_finite() || f0 <= 0.0 || f0 >= sr * 0.49 {
+        if !gain_db.is_finite()
+            || gain_db.abs() < 1e-6
+            || !f0.is_finite()
+            || f0 <= 0.0
+            || f0 >= sr * 0.49
+        {
             return BiquadCoeffs::IDENTITY;
         }
         let a = 10f64.powf(gain_db / 40.0);
@@ -354,7 +364,10 @@ impl BiquadFilter {
 
     /// Update low-shelf coefficients smoothly per sample without clearing filter delay state (click-free).
     pub fn update_low_shelf(&mut self, f0: f64, gain_db: f64, sample_rate: f64) {
-        self.ramp_coeffs(BiquadCoeffs::low_shelf(f0, gain_db, sample_rate), sample_rate);
+        self.ramp_coeffs(
+            BiquadCoeffs::low_shelf(f0, gain_db, sample_rate),
+            sample_rate,
+        );
     }
 
     /// Clear filter state (on seek / restart).
@@ -608,6 +621,8 @@ struct TruePeakLimiter {
     input_tail: StereoFirTail,
     output_tail: StereoFirTail,
     gain_env: f64,
+    tail_frame_unity: [bool; TRUE_PEAK_FIR_TAIL],
+    tail_is_unity: bool,
     release_coef: f64,
     output_limit: f64,
     safe_sample_peak: f64,
@@ -638,6 +653,8 @@ impl TruePeakLimiter {
             input_tail: [[0.0; 2]; TRUE_PEAK_FIR_TAIL],
             output_tail: [[0.0; 2]; TRUE_PEAK_FIR_TAIL],
             gain_env: 1.0,
+            tail_frame_unity: [true; TRUE_PEAK_FIR_TAIL],
+            tail_is_unity: true,
             release_coef: smoothing_coef(TRUE_PEAK_RELEASE_TAU_SECS, sample_rate),
             output_limit,
             safe_sample_peak: Self::safe_peak(output_limit),
@@ -651,6 +668,8 @@ impl TruePeakLimiter {
         self.input_tail.fill([0.0; 2]);
         self.output_tail.fill([0.0; 2]);
         self.gain_env = 1.0;
+        self.tail_frame_unity = [true; TRUE_PEAK_FIR_TAIL];
+        self.tail_is_unity = true;
     }
 
     /// Apply true-peak limiting across a stereo buffer.
@@ -672,6 +691,18 @@ impl TruePeakLimiter {
         self.append_tail_peaks(work.len());
         let peaks = &self.peak_scratch[..work.len() + TRUE_PEAK_FIR_TAIL];
 
+        if self.tail_is_unity
+            && self.gain_env == 1.0
+            && peaks.iter().copied().all(|p| p <= self.output_limit)
+        {
+            remember_stereo_tail(&mut self.output_tail, work);
+            return;
+        }
+
+        let tail_count = TRUE_PEAK_FIR_TAIL.min(work.len());
+        let tail_start = work.len() - tail_count;
+        self.tail_frame_unity.rotate_left(tail_count);
+
         for (f, frame) in work.iter_mut().enumerate() {
             let support_end = f + TRUE_PEAK_FIR_TAIL + 1;
             let lookahead_end = (f + TRUE_PEAK_LOOKAHEAD).min(peaks.len());
@@ -686,10 +717,17 @@ impl TruePeakLimiter {
             } else {
                 self.gain_env =
                     (self.gain_env + self.release_coef * (1.0 - self.gain_env)).min(target_gain);
+                if target_gain == 1.0 && 1.0 - self.gain_env <= 1e-9 {
+                    self.gain_env = 1.0;
+                }
             }
             self.gain_env = self.gain_env.min(self.output_limit / peak_in_support);
             frame[0] *= self.gain_env;
             frame[1] *= self.gain_env;
+            if f >= tail_start {
+                self.tail_frame_unity[TRUE_PEAK_FIR_TAIL - tail_count + (f - tail_start)] =
+                    self.gain_env == 1.0;
+            }
         }
 
         let peak = self.output_peak_bound(work, 1.0, work.len() + TRUE_PEAK_FIR_TAIL);
@@ -700,10 +738,12 @@ impl TruePeakLimiter {
                 for sample in work.iter_mut().flatten() {
                     *sample *= gain;
                 }
+                self.tail_frame_unity[TRUE_PEAK_FIR_TAIL - tail_count..].fill(false);
             } else {
-                self.enforce_output_ceiling(work);
+                self.enforce_output_ceiling(work, tail_start, tail_count);
             }
         }
+        self.tail_is_unity = self.tail_frame_unity.iter().all(|&u| u);
         remember_stereo_tail(&mut self.output_tail, work);
     }
 
@@ -766,7 +806,12 @@ impl TruePeakLimiter {
             .fold(0.0, f64::max)
     }
 
-    fn enforce_output_ceiling(&self, work: &mut [[f64; 2]]) {
+    fn enforce_output_ceiling(
+        &mut self,
+        work: &mut [[f64; 2]],
+        tail_start: usize,
+        tail_count: usize,
+    ) {
         let mut pending = [[[0.0; TRUE_PEAK_FIR_TAPS]; ITU_BS1770_4X_FIR.len()]; 2];
         let advance = |pending: &mut [[f64; TRUE_PEAK_FIR_TAPS]; ITU_BS1770_4X_FIR.len()],
                        sample| {
@@ -780,7 +825,7 @@ impl TruePeakLimiter {
             advance(&mut pending[0], frame[0]);
             advance(&mut pending[1], frame[1]);
         }
-        for frame in work.iter_mut() {
+        for (f, frame) in work.iter_mut().enumerate() {
             let mut gain = 1.0_f64;
             // Keep every unfinished FIR phase safe if the following samples are silent.
             for (channel, &sample) in pending.iter().zip(frame.iter()) {
@@ -797,6 +842,9 @@ impl TruePeakLimiter {
             }
             frame[0] *= gain;
             frame[1] *= gain;
+            if f >= tail_start && gain != 1.0 {
+                self.tail_frame_unity[TRUE_PEAK_FIR_TAIL - tail_count + (f - tail_start)] = false;
+            }
             advance(&mut pending[0], frame[0]);
             advance(&mut pending[1], frame[1]);
         }
@@ -816,11 +864,7 @@ fn soft_clip(x: f64) -> f64 {
     }
     let u = (ax - LIMITER_KNEE) / (1.0 - LIMITER_KNEE);
     let shaped = LIMITER_KNEE + (1.0 - LIMITER_KNEE) * u.tanh();
-    if x < 0.0 {
-        -shaped
-    } else {
-        shaped
-    }
+    if x < 0.0 { -shaped } else { shaped }
 }
 
 /// One-pole smoothing coefficient for an envelope with time constant `tau`.
@@ -929,8 +973,12 @@ impl EqProcessor {
             sample_rate: sr,
             dc_blocker: [DcBlocker::new(sr), DcBlocker::new(sr)],
             bands: [
-                (0..EQ_FREQUENCIES_HZ.len()).map(|_| BiquadFilter::identity()).collect(),
-                (0..EQ_FREQUENCIES_HZ.len()).map(|_| BiquadFilter::identity()).collect(),
+                (0..EQ_FREQUENCIES_HZ.len())
+                    .map(|_| BiquadFilter::identity())
+                    .collect(),
+                (0..EQ_FREQUENCIES_HZ.len())
+                    .map(|_| BiquadFilter::identity())
+                    .collect(),
             ],
             shelf: [BiquadFilter::identity(), BiquadFilter::identity()],
             k_weight: [KWeighting::new(sr), KWeighting::new(sr)],
@@ -1246,8 +1294,11 @@ impl EqProcessor {
                     self.rms_env += self.rms_window * (p - self.rms_env);
                     let target_gain =
                         (TARGET_RMS / self.rms_env.max(RMS_FLOOR).sqrt()).clamp(GAIN_MIN, GAIN_MAX);
-                    let gcoef =
-                        if target_gain > self.gain_env { self.gain_attack } else { self.gain_release };
+                    let gcoef = if target_gain > self.gain_env {
+                        self.gain_attack
+                    } else {
+                        self.gain_release
+                    };
                     self.gain_env += gcoef * (target_gain - self.gain_env);
                     self.static_gain.snap(self.gain_env);
                     self.gain_env
@@ -1377,7 +1428,10 @@ mod tests {
         let input = vec![0.4_f32; 256];
         let mut out = input.clone();
         direct.process(&mut out);
-        assert_eq!(out, input, "Pure Direct must bypass the DC blocker bit-exactly");
+        assert_eq!(
+            out, input,
+            "Pure Direct must bypass the DC blocker bit-exactly"
+        );
     }
 
     #[test]
@@ -1431,7 +1485,10 @@ mod tests {
         let input = sine(1000.0, 0.4, 0.5, SR);
         let rms_flat = processed_rms(&mut flat, &input);
         let rms_cut = processed_rms(&mut cut, &input);
-        assert!(rms_cut < rms_flat * 0.5, "cut ratio too high: {rms_cut} vs {rms_flat}");
+        assert!(
+            rms_cut < rms_flat * 0.5,
+            "cut ratio too high: {rms_cut} vs {rms_flat}"
+        );
     }
 
     #[test]
@@ -1475,7 +1532,10 @@ mod tests {
 
         for (name, rms) in [("quiet", quiet_out), ("loud", loud_out)] {
             let err = (rms - target).abs() / target;
-            assert!(err < 0.10, "{name} loudness off target: rms={rms} target={target}");
+            assert!(
+                err < 0.10,
+                "{name} loudness off target: rms={rms} target={target}"
+            );
         }
     }
 
@@ -1524,11 +1584,16 @@ mod tests {
             out.push(filter.process(s));
         }
         let tail = &out[out.len() / 2..];
-        let rms_out = (tail.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>() / tail.len() as f64).sqrt();
+        let rms_out = (tail.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>()
+            / tail.len() as f64)
+            .sqrt();
         // RMS of a sine is amp / sqrt(2); the biquad alone must deliver the
         // full analytic boost (|H(f0)| = 10^(gain_db/20)).
         let expected = 0.5_f64 * 10f64.powf(6.0 / 20.0) / std::f64::consts::SQRT_2;
-        assert!((rms_out - expected).abs() / expected < 0.05, "gain {rms_out} vs {expected}");
+        assert!(
+            (rms_out - expected).abs() / expected < 0.05,
+            "gain {rms_out} vs {expected}"
+        );
     }
 
     #[test]
@@ -1663,7 +1728,10 @@ mod tests {
         proc.process(&mut second_half);
         // State preserved -> continuous waveform with bounded step at 1 kHz / 48 kHz.
         let delta = (second_half[0] - prev_l).abs();
-        assert!(delta < 0.12, "filter state reset caused discontinuity: {delta}");
+        assert!(
+            delta < 0.12,
+            "filter state reset caused discontinuity: {delta}"
+        );
     }
 
     #[test]
@@ -1682,7 +1750,10 @@ mod tests {
             proc.process(&mut out);
             flat.process(&mut flat_out);
             for (a, b) in flat_out.iter().zip(out.iter()) {
-                assert!((a - b).abs() < 1e-5, "mono coloration at {freq}Hz: {a} vs {b}");
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "mono coloration at {freq}Hz: {a} vs {b}"
+                );
             }
         }
 
@@ -1706,7 +1777,10 @@ mod tests {
             rms_r += f64::from(f[1]) * f64::from(f[1]);
         }
         let ratio_db = 20.0 * (rms_l.sqrt() / rms_r.sqrt()).log10();
-        assert!((ratio_db - 4.5).abs() < 0.3, "expected ~4.5 dB crossfeed separation, got {ratio_db}");
+        assert!(
+            (ratio_db - 4.5).abs() < 0.3,
+            "expected ~4.5 dB crossfeed separation, got {ratio_db}"
+        );
     }
 
     #[test]
@@ -1725,7 +1799,10 @@ mod tests {
         proc.process(&mut out_q);
         no_lim.process(&mut out_nolim);
         for (a, b) in out_nolim.iter().zip(out_q.iter()) {
-            assert!((a - b).abs() < 1e-6, "true-peak limiter altered quiet sample: {a} vs {b}");
+            assert!(
+                (a - b).abs() < 1e-6,
+                "true-peak limiter altered quiet sample: {a} vs {b}"
+            );
         }
 
         // Worst-case Nyquist/2 sequence [-1.0, +1.0, +1.0, -1.0] (~+3.05 dBTP true peak)
@@ -2074,7 +2151,10 @@ mod tests {
 
         // After 10 ms (480 frames), tail RMS converges to -14 LUFS (+6 dB over 0.4).
         let tail = &seam_buf[500 * 2..];
-        let tail_rms = (tail.iter().map(|s| f64::from(*s) * f64::from(*s)).sum::<f64>()
+        let tail_rms = (tail
+            .iter()
+            .map(|s| f64::from(*s) * f64::from(*s))
+            .sum::<f64>()
             / tail.len() as f64)
             .sqrt();
         let expected_rms = (0.4 * 10f64.powf(6.0 / 20.0)) / std::f64::consts::SQRT_2;
@@ -2110,7 +2190,10 @@ mod tests {
             "subsequent audio remained non-finite"
         );
         let tail = &clean[clean.len() / 2..];
-        let tail_rms = (tail.iter().map(|s| f64::from(*s) * f64::from(*s)).sum::<f64>()
+        let tail_rms = (tail
+            .iter()
+            .map(|s| f64::from(*s) * f64::from(*s))
+            .sum::<f64>()
             / tail.len() as f64)
             .sqrt();
         assert!(
@@ -2204,7 +2287,10 @@ mod tests {
         proc.apply_settings(&eq);
         let mut buf = sine(1_000.0, 0.5, 0.1, 8_000);
         proc.process(&mut buf);
-        assert!(buf.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            buf.iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
     }
 
     #[test]
@@ -2219,9 +2305,7 @@ mod tests {
 
         let mut buf = sine(1_000.0, 0.8, 0.1, SR);
         proc.process(&mut buf);
-        let peak_out = buf
-            .iter()
-            .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        let peak_out = buf.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
         assert!(
             peak_out <= 1.02,
             "ReplayGain boost with peak clamp should not clip past unity: {peak_out}"
@@ -2252,5 +2336,110 @@ mod tests {
             (peak_before - peak_after).abs() < 0.01 && peak_after <= 0.28,
             "peak cap dropped on reset_state: before={peak_before}, after={peak_after}"
         );
+    }
+
+    fn measured_true_peak_f64(stereo: &[[f64; 2]]) -> f64 {
+        let mut fir = [TruePeak4xFir::new(), TruePeak4xFir::new()];
+        stereo
+            .iter()
+            .chain(std::iter::repeat_n(&[0.0; 2], TRUE_PEAK_FIR_TAIL))
+            .map(|frame| fir[0].process(frame[0]).max(fir[1].process(frame[1])))
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn true_peak_limiter_unity_fast_path_is_bit_exact_and_recovers_after_limiting() {
+        let quiet_frame = |i: usize| -> [f64; 2] {
+            let t = i as f64 / SR as f64;
+            let l = 0.34 * (std::f64::consts::TAU * 997.0 * t).sin()
+                + 0.11 * (std::f64::consts::TAU * 3_133.0 * t).cos();
+            let r = -0.29 * (std::f64::consts::TAU * 1_423.0 * t).sin()
+                + 0.07 * (std::f64::consts::TAU * 5_270.0 * t).cos();
+            [l, r]
+        };
+
+        for block_frames in [1_usize, 3, 11, 47, 512] {
+            let mut lim = TruePeakLimiter::new(SR as f64);
+            assert!(lim.tail_is_unity);
+
+            let quiet_in: Vec<[f64; 2]> = (0..1_024).map(quiet_frame).collect();
+            let mut quiet_out = quiet_in.clone();
+            for chunk in quiet_out.chunks_mut(block_frames) {
+                lim.process_stereo_f64(chunk);
+            }
+            assert!(lim.tail_is_unity);
+            assert_eq!(lim.gain_env, 1.0);
+            for (got, want) in quiet_out.iter().zip(quiet_in.iter()) {
+                assert_eq!(got[0].to_bits(), want[0].to_bits());
+                assert_eq!(got[1].to_bits(), want[1].to_bits());
+            }
+
+            let isp_pattern = [-1.05_f64, 1.05, 1.05, -1.05];
+            let mut stream: Vec<[f64; 2]> = Vec::with_capacity(75_000);
+            stream.extend((0..256).map(|i| {
+                let v = isp_pattern[i % 4];
+                [v, -0.5 * v]
+            }));
+            let recovery_start = stream.len();
+            let recovery_len = (SR as usize * 3) / 2;
+            stream.extend((0..recovery_len).map(|i| quiet_frame(2_000 + i)));
+            let post_quiet_start = stream.len();
+            let post_quiet_in: Vec<[f64; 2]> = (0..512).map(|i| quiet_frame(100_000 + i)).collect();
+            stream.extend_from_slice(&post_quiet_in);
+
+            let mut saw_non_unity_tail = false;
+            let mut unity_frames_since_gain_recovered = 0_usize;
+            for (chunk_idx, chunk) in stream.chunks_mut(block_frames).enumerate() {
+                lim.process_stereo_f64(chunk);
+                if !lim.tail_is_unity {
+                    saw_non_unity_tail = true;
+                }
+                if block_frames == 1 && chunk_idx >= recovery_start && chunk_idx < post_quiet_start
+                {
+                    if lim.gain_env == 1.0 {
+                        unity_frames_since_gain_recovered += 1;
+                        if unity_frames_since_gain_recovered < TRUE_PEAK_FIR_TAIL {
+                            assert!(
+                                !lim.tail_is_unity,
+                                "tail_is_unity became true after only {unity_frames_since_gain_recovered} unity frames"
+                            );
+                        } else {
+                            assert!(lim.tail_is_unity);
+                        }
+                    } else {
+                        unity_frames_since_gain_recovered = 0;
+                        assert!(!lim.tail_is_unity);
+                    }
+                }
+            }
+
+            assert!(saw_non_unity_tail);
+            assert!(
+                lim.tail_is_unity,
+                "block={block_frames} did not recover tail_is_unity"
+            );
+            assert_eq!(
+                lim.gain_env, 1.0,
+                "block={block_frames} did not recover unity gain"
+            );
+            let tp = measured_true_peak_f64(&stream);
+            assert!(
+                tp <= lim.output_limit + 1e-12,
+                "block={block_frames} exceeded true-peak limit: {tp} > {}",
+                lim.output_limit
+            );
+            for (got, want) in stream[post_quiet_start..].iter().zip(post_quiet_in.iter()) {
+                assert_eq!(
+                    got[0].to_bits(),
+                    want[0].to_bits(),
+                    "post-recovery L not bit-exact for block={block_frames}"
+                );
+                assert_eq!(
+                    got[1].to_bits(),
+                    want[1].to_bits(),
+                    "post-recovery R not bit-exact for block={block_frames}"
+                );
+            }
+        }
     }
 }

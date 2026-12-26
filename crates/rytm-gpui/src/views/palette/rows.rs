@@ -1,6 +1,10 @@
 //! What a search lists, in the order it is shown. The keyboard walks the same order.
 
-use std::{cell::RefCell, collections::HashSet, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    rc::Rc,
+};
 
 use rytm_core::{
     AlbumCard, AppAxis, ArtistCard, MusicSearchResults, MusicSearchTop, Playlist, Track, VideoItem,
@@ -282,7 +286,14 @@ fn track_fields(track: &Track) -> [&str; 3] {
 }
 
 #[derive(Default)]
-pub(crate) struct PlaylistSearchKeys(RefCell<Rc<PlaylistKeys>>);
+pub(crate) struct PlaylistSearchKeys {
+    playlists: RefCell<Rc<PlaylistKeys>>,
+    liked: RefCell<Rc<TrackKeys>>,
+    history: RefCell<Rc<TrackKeys>>,
+    queue: RefCell<Rc<TrackKeys>>,
+    local_loaded: Cell<bool>,
+    local_loading: Cell<bool>,
+}
 
 #[derive(Default)]
 struct PlaylistKeys {
@@ -290,17 +301,81 @@ struct PlaylistKeys {
     tracks: Vec<String>,
 }
 
+#[derive(Default)]
+struct TrackKeys {
+    len: usize,
+    fingerprint: u64,
+    texts: Vec<String>,
+}
+
 struct PlaylistKey {
     id: String,
     updated_at: String,
     name: String,
+    lower_name: String,
     track_count: usize,
     text: String,
 }
 
+fn mix_track_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let step = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(K);
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for &word in chunks {
+        hash = step(hash, u64::from_le_bytes(word));
+    }
+    for &byte in tail {
+        hash = step(hash, u64::from(byte));
+    }
+    step(hash, bytes.len() as u64)
+}
+
+fn tracks_fingerprint(tracks: &[Track]) -> u64 {
+    tracks.iter().fold(tracks.len() as u64, |hash, track| {
+        let hash = mix_track_bytes(hash, track.id.as_bytes());
+        let hash = mix_track_bytes(hash, track.title.as_bytes());
+        let hash = mix_track_bytes(hash, track.artist.as_bytes());
+        mix_track_bytes(hash, track.album.as_deref().unwrap_or("").as_bytes())
+    })
+}
+
+fn for_track_slice(slot: &RefCell<Rc<TrackKeys>>, tracks: &[Track]) -> Rc<TrackKeys> {
+    let fingerprint = tracks_fingerprint(tracks);
+    let mut keys = slot.borrow_mut();
+    if keys.len != tracks.len() || keys.fingerprint != fingerprint {
+        *keys = Rc::new(TrackKeys {
+            len: tracks.len(),
+            fingerprint,
+            texts: tracks
+                .iter()
+                .map(|track| track_fields(track).join(" ").to_lowercase())
+                .collect(),
+        });
+    }
+    Rc::clone(&keys)
+}
+
 impl PlaylistSearchKeys {
+    pub(super) fn begin_local_load(&self, has_liked_and_playlists: bool) -> bool {
+        if self.local_loaded.get() || self.local_loading.get() || has_liked_and_playlists {
+            if has_liked_and_playlists {
+                self.local_loaded.set(true);
+            }
+            return false;
+        }
+        self.local_loading.set(true);
+        true
+    }
+
+    pub(super) fn finish_local_load(&self, succeeded: bool) {
+        self.local_loading.set(false);
+        if succeeded {
+            self.local_loaded.set(true);
+        }
+    }
+
     fn for_library(&self, library: &[Playlist]) -> Rc<PlaylistKeys> {
-        let mut keys = self.0.borrow_mut();
+        let mut keys = self.playlists.borrow_mut();
         let same_revision = keys.playlists.len() == library.len()
             && keys.playlists.iter().zip(library).all(|(key, playlist)| {
                 key.id == playlist.id
@@ -312,12 +387,17 @@ impl PlaylistSearchKeys {
             *keys = Rc::new(PlaylistKeys {
                 playlists: library
                     .iter()
-                    .map(|playlist| PlaylistKey {
-                        id: playlist.id.clone(),
-                        updated_at: playlist.updated_at.clone(),
-                        name: playlist.name.clone(),
-                        track_count: playlist.tracks.len(),
-                        text: format!("{} playlist プレイリスト", playlist.name).to_lowercase(),
+                    .map(|playlist| {
+                        let lower_name = playlist.name.to_lowercase();
+                        let text = format!("{lower_name} playlist プレイリスト");
+                        PlaylistKey {
+                            id: playlist.id.clone(),
+                            updated_at: playlist.updated_at.clone(),
+                            name: playlist.name.clone(),
+                            lower_name,
+                            track_count: playlist.tracks.len(),
+                            text,
+                        }
                     })
                     .collect(),
                 tracks: library
@@ -328,6 +408,18 @@ impl PlaylistSearchKeys {
             });
         }
         keys.clone()
+    }
+
+    fn for_liked(&self, liked: &[Track]) -> Rc<TrackKeys> {
+        for_track_slice(&self.liked, liked)
+    }
+
+    fn for_history(&self, history: &[Track]) -> Rc<TrackKeys> {
+        for_track_slice(&self.history, history)
+    }
+
+    fn for_queue(&self, queue: &[Track]) -> Rc<TrackKeys> {
+        for_track_slice(&self.queue, queue)
     }
 }
 
@@ -347,6 +439,31 @@ const HISTORY_SEARCHED: usize = 100;
 
 fn matching_tracks<'a>(store: &'a AppStore, query: &'a str) -> impl Iterator<Item = &'a Track> {
     let keys = store.playlist_search_keys.for_library(&store.playlists);
+    let liked_keys = store.playlist_search_keys.for_liked(&store.liked);
+    let history_slice = &store.history[..store.history.len().min(HISTORY_SEARCHED)];
+    let history_keys = store.playlist_search_keys.for_history(history_slice);
+    let queue_keys = store
+        .playlist_search_keys
+        .for_queue(&store.playback.queue.items);
+    let liked_tracks = store
+        .liked
+        .iter()
+        .enumerate()
+        .filter(move |(index, _)| matches_key(query, &liked_keys.texts[*index]))
+        .map(|(_, track)| track);
+    let history_tracks = history_slice
+        .iter()
+        .enumerate()
+        .filter(move |(index, _)| matches_key(query, &history_keys.texts[*index]))
+        .map(|(_, track)| track);
+    let queue_tracks = store
+        .playback
+        .queue
+        .items
+        .iter()
+        .enumerate()
+        .filter(move |(index, _)| matches_key(query, &queue_keys.texts[*index]))
+        .map(|(_, track)| track);
     let playlist_tracks = store
         .playlists
         .iter()
@@ -354,12 +471,9 @@ fn matching_tracks<'a>(store: &'a AppStore, query: &'a str) -> impl Iterator<Ite
         .enumerate()
         .filter(move |(index, _)| matches_key(query, &keys.tracks[*index]))
         .map(|(_, track)| track);
-    store
-        .liked
-        .iter()
-        .chain(store.history.iter().take(HISTORY_SEARCHED))
-        .chain(&store.playback.queue.items)
-        .filter(move |track| is_match(query, &track_fields(track)))
+    liked_tracks
+        .chain(history_tracks)
+        .chain(queue_tracks)
         .chain(playlist_tracks)
         .chain(found(store).into_iter().flat_map(|found| &found.tracks))
 }
@@ -532,10 +646,13 @@ fn music(store: &AppStore, query: &str) -> Vec<ResultRow> {
 /// so on the music side they come before everything that has to be searched for.
 fn own_playlists<'a>(store: &'a AppStore, query: &'a str) -> impl Iterator<Item = &'a Playlist> {
     let first = store.axis == AppAxis::Music && !query.is_empty();
+    let keys = store.playlist_search_keys.for_library(&store.playlists);
     store
         .playlists
         .iter()
-        .filter(move |playlist| first && playlist.name.to_lowercase().starts_with(query))
+        .enumerate()
+        .filter(move |(index, _)| first && keys.playlists[*index].lower_name.starts_with(query))
+        .map(|(_, playlist)| playlist)
         .take(OWN_PLAYLISTS)
 }
 
@@ -718,6 +835,71 @@ mod tests {
         assert!(!Rc::ptr_eq(
             &keys,
             &store.playlist_search_keys.for_library(&store.playlists)
+        ));
+    }
+
+    #[test]
+    fn liked_and_history_search_keys_memoize_across_steady_frames_and_cap_history_window() {
+        let (_runtime, mut store) = crate::state::tests::test_store();
+        store.liked = (0..10_000)
+            .map(|index| Track {
+                id: format!("liked-{index}"),
+                title: format!("Liked Song {index}"),
+                artist: "YOASOBI".into(),
+                album: Some("THE BOOK".into()),
+                ..Default::default()
+            })
+            .collect();
+        store.history = (0..150)
+            .map(|index| Track {
+                id: format!("hist-{index}"),
+                title: format!("History Track {index}"),
+                artist: "Yorushika".into(),
+                ..Default::default()
+            })
+            .collect();
+
+        let liked_first = store.playlist_search_keys.for_liked(&store.liked);
+        let history_first = store
+            .playlist_search_keys
+            .for_history(&store.history[..HISTORY_SEARCHED]);
+        assert_eq!(
+            matching_tracks(&store, "yoasobi 9999").next().unwrap().id,
+            "liked-9999"
+        );
+        assert_eq!(
+            matching_tracks(&store, "yorushika 99").next().unwrap().id,
+            "hist-99"
+        );
+        assert!(matching_tracks(&store, "yorushika 120").next().is_none());
+        assert!(Rc::ptr_eq(
+            &liked_first,
+            &store.playlist_search_keys.for_liked(&store.liked)
+        ));
+        assert!(Rc::ptr_eq(
+            &history_first,
+            &store
+                .playlist_search_keys
+                .for_history(&store.history[..HISTORY_SEARCHED])
+        ));
+
+        store.liked[0].is_cached = true;
+        assert!(Rc::ptr_eq(
+            &liked_first,
+            &store.playlist_search_keys.for_liked(&store.liked)
+        ));
+
+        store.liked[5_000].title = "Unique Midnight Anthem".into();
+        assert_eq!(
+            matching_tracks(&store, "midnight anthem")
+                .next()
+                .unwrap()
+                .id,
+            "liked-5000"
+        );
+        assert!(!Rc::ptr_eq(
+            &liked_first,
+            &store.playlist_search_keys.for_liked(&store.liked)
         ));
     }
 }

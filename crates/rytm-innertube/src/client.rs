@@ -5,11 +5,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::auth::{shared_auth, YouTubeAuthSession};
+use crate::auth::{YouTubeAuthSession, shared_auth};
 use crate::error::Result;
 use crate::music::{MusicClient, RemotePlaylist};
 use crate::resolver::{ResolvedStream, ResolverConfig, StreamResolver};
-use crate::url_parser::{parse_url, ParsedUrl};
+use crate::url_parser::{ParsedUrl, parse_url};
 use rytm_core::{
     MusicChartsData, MusicHomeData, MusicSearchResults, MusicShelfPlaylist, Track,
     VideoStreamCatalog,
@@ -44,10 +44,14 @@ impl InnerTubeClient {
     /// sign-in / sign-out effective on the very next request anywhere.
     pub fn with_config(locale: &str, config: ResolverConfig) -> Self {
         let auth = shared_auth();
+        let http = crate::util::build_innertube_http_client(config.loopback_only);
         Self {
-            music: MusicClient::with_auth(locale, auth.clone(), config.loopback_only),
             #[cfg(feature = "rustyoutube")]
-            youtube: YouTubeClient::with_auth(locale, auth.clone(), config.loopback_only),
+            music: MusicClient::with_http_and_auth(locale, http.clone(), auth.clone()),
+            #[cfg(not(feature = "rustyoutube"))]
+            music: MusicClient::with_http_and_auth(locale, http, auth.clone()),
+            #[cfg(feature = "rustyoutube")]
+            youtube: YouTubeClient::with_http_and_auth(locale, http, auth.clone()),
             resolver: StreamResolver::with_auth(config, auth),
         }
     }
@@ -199,7 +203,10 @@ impl InnerTubeClient {
         token: &str,
         hide_shorts: bool,
     ) -> Result<YouTubeHomeData> {
-        let (items, continuation) = self.youtube.home_feed_continuation(token, hide_shorts).await?;
+        let (items, continuation) = self
+            .youtube
+            .home_feed_continuation(token, hide_shorts)
+            .await?;
         let sections = if items.is_empty() {
             Vec::new()
         } else {
@@ -216,11 +223,7 @@ impl InnerTubeClient {
 
     /// YouTube search; `hide_shorts` filters shorts out of the results.
     #[cfg(feature = "rustyoutube")]
-    pub async fn youtube_search(
-        &self,
-        query: &str,
-        hide_shorts: bool,
-    ) -> Result<Vec<VideoItem>> {
+    pub async fn youtube_search(&self, query: &str, hide_shorts: bool) -> Result<Vec<VideoItem>> {
         self.youtube.search_videos(query, hide_shorts).await
     }
 
@@ -301,11 +304,7 @@ impl InnerTubeClient {
     }
 
     /// Fetch closed-caption subtitles for `video_id` as `WEBVTT` text.
-    pub async fn fetch_captions_vtt(
-        &self,
-        video_id: &str,
-        lang: Option<&str>,
-    ) -> Result<String> {
+    pub async fn fetch_captions_vtt(&self, video_id: &str, lang: Option<&str>) -> Result<String> {
         self.resolver.fetch_captions_vtt(video_id, lang).await
     }
 
@@ -382,5 +381,71 @@ mod tests {
         assert!(!client.resolver.is_authenticated());
         #[cfg(feature = "rustyoutube")]
         assert!(!client.youtube.is_authenticated());
+    }
+
+    #[cfg(feature = "rustyoutube")]
+    #[tokio::test]
+    async fn music_and_youtube_share_http_connection_pool() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("single connection");
+            drop(listener);
+
+            for keep_alive in [true, false] {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    raw.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&raw);
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let expected = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(str::trim)
+                                    .and_then(|v| v.parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= expected || n == 0 {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: {conn_hdr}\r\n\r\n{{}}"
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let mut client = InnerTubeClient::with_config(
+            "en-US",
+            ResolverConfig {
+                loopback_only: true,
+                ..ResolverConfig::default()
+            },
+        );
+        client.music = client.music.with_api_base(&base);
+        client.youtube = client.youtube.with_api_base(&base);
+
+        client.music.home().await.expect("music request");
+        client
+            .youtube
+            .search_videos("rust", true)
+            .await
+            .expect("youtube reuses music keep-alive connection");
+        server.await.expect("server completed on single socket");
     }
 }

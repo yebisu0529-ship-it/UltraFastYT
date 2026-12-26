@@ -1,6 +1,6 @@
 //! The chord chart on the stage, four bars to a row, and what stands in for it before one exists.
 
-use std::time::Instant;
+use std::{rc::Rc, time::Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -197,6 +197,36 @@ pub(super) fn summary_pill(
     Some(pill.into_any_element())
 }
 
+#[derive(Default)]
+struct ChordLinesCache {
+    track_id: String,
+    is_ja: bool,
+    chart: Option<TrackChordChart>,
+    lines: Rc<[ChordChartLineView]>,
+}
+
+impl ChordLinesCache {
+    fn layout(
+        &mut self,
+        track_id: &str,
+        chart: &TrackChordChart,
+        is_ja: bool,
+    ) -> Rc<[ChordChartLineView]> {
+        if self.track_id == track_id && self.is_ja == is_ja && self.chart.as_ref() == Some(chart) {
+            return Rc::clone(&self.lines);
+        }
+        if self.track_id != track_id {
+            self.track_id.clear();
+            self.track_id.push_str(track_id);
+        }
+        self.is_ja = is_ja;
+        self.chart = Some(chart.clone());
+        let laid_out: Rc<[ChordChartLineView]> = layout_chord_chart_lines(chart, is_ja).into();
+        self.lines = Rc::clone(&laid_out);
+        laid_out
+    }
+}
+
 /// The chord view's body and the overlay drawn over it.
 pub(super) fn render(
     app: &UltraFastApp,
@@ -220,7 +250,10 @@ pub(super) fn render(
         store.config.sheetsage.enabled,
     );
     if let ChartPane::Chart(chart) = pane {
-        let lines = layout_chord_chart_lines(chart, store.locale == Locale::Ja);
+        let is_ja = store.locale == Locale::Ja;
+        let lines_cache =
+            window.use_keyed_state("stage-chord-lines", cx, |_, _| ChordLinesCache::default());
+        let lines = lines_cache.update(cx, |cache, _| cache.layout(&track.id, chart, is_ja));
         if !lines.is_empty() {
             return render_lines(app, window, cx, layout, &lines);
         }
@@ -450,6 +483,14 @@ fn within(start_ms: u32, end_ms: u32, pos_ms: u32) -> bool {
     start_ms <= pos_ms && pos_ms < end_ms
 }
 
+fn active_line_index(lines: &[ChordChartLineView], pos_ms: u32) -> Option<usize> {
+    let index = lines.partition_point(|line| line.end_ms <= pos_ms);
+    lines
+        .get(index)
+        .filter(|line| within(line.start_ms, line.end_ms, pos_ms))
+        .map(|_| index)
+}
+
 fn render_lines(
     app: &UltraFastApp,
     window: &mut Window,
@@ -461,9 +502,7 @@ fn render_lines(
     let store = &app.store;
     let track_id = store.playback.current_track.as_ref().map(|track| &track.id);
     let pos_ms = u32::try_from(store.playback_position_ms()).unwrap_or(u32::MAX);
-    let active = lines
-        .iter()
-        .position(|line| within(line.start_ms, line.end_ms, pos_ms));
+    let active = active_line_index(lines, pos_ms);
     let reduce_motion = cx.reduce_motion();
     let scroll_entity = window.use_keyed_state("stage-chord-scroll", cx, |_, _| {
         LyricScroll::new(reduce_motion)
@@ -1035,5 +1074,81 @@ mod tests {
         assert_eq!(line_opacity(&line, 999, false), 0.38);
         assert_eq!(line_opacity(&line, 2_000, false), 0.24);
         assert_eq!(line_opacity(&line, 2_000, true), 0.75);
+    }
+
+    #[test]
+    fn active_line_index_matches_linear_lookup_across_intros_gaps_boundaries_and_tails() {
+        assert_eq!(active_line_index(&[], 0), None);
+        let lines: Vec<ChordChartLineView> = [(500, 1_500), (1_500, 2_500), (3_000, 4_000)]
+            .into_iter()
+            .enumerate()
+            .map(|(line_index, (start_ms, end_ms))| ChordChartLineView {
+                line_index,
+                section_label: String::new(),
+                start_ms,
+                end_ms,
+                pitch_min: 60,
+                pitch_max: 72,
+                bars: Vec::new(),
+            })
+            .collect();
+
+        for pos_ms in [
+            0,
+            499,
+            500,
+            1_499,
+            1_500,
+            2_499,
+            2_500,
+            2_750,
+            2_999,
+            3_000,
+            3_999,
+            4_000,
+            u32::MAX,
+        ] {
+            let expected = lines
+                .iter()
+                .position(|line| within(line.start_ms, line.end_ms, pos_ms));
+            assert_eq!(active_line_index(&lines, pos_ms), expected, "{pos_ms}");
+        }
+    }
+
+    #[test]
+    fn chord_lines_cache_reuses_layout_until_track_locale_or_chart_changes() {
+        use rytm_core::{ChordSectionSpan, ChordSegment};
+
+        let mut chart = TrackChordChart {
+            duration_ms: 8_000,
+            downbeats_ms: vec![0, 2_000, 4_000, 6_000],
+            chords: vec![ChordSegment {
+                start_ms: 0,
+                end_ms: 8_000,
+                label: "C:maj".into(),
+            }],
+            sections: vec![ChordSectionSpan {
+                start_ms: 0,
+                end_ms: 8_000,
+                label: "Chorus".into(),
+            }],
+            ..TrackChordChart::default()
+        };
+        let mut cache = ChordLinesCache::default();
+        let en = cache.layout("track-1", &chart, false);
+        assert_eq!(en.len(), 1);
+        assert!(Rc::ptr_eq(&en, &cache.layout("track-1", &chart, false)));
+
+        let ja = cache.layout("track-1", &chart, true);
+        assert!(!Rc::ptr_eq(&en, &ja));
+        assert_ne!(en[0].section_label, ja[0].section_label);
+
+        let other_track = cache.layout("track-2", &chart, true);
+        assert!(!Rc::ptr_eq(&ja, &other_track));
+
+        chart.chords[0].label = "A:min".into();
+        let updated = cache.layout("track-2", &chart, true);
+        assert!(!Rc::ptr_eq(&other_track, &updated));
+        assert_eq!(updated[0].bars[0].chords[0].label, "A:min");
     }
 }

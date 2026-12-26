@@ -85,6 +85,35 @@ fn share_link(
     Some((link, seconds))
 }
 
+fn next_window_placement(
+    current: &rytm_core::WindowPlacementConfig,
+    rect: crate::RectF32,
+    maximized: bool,
+    mini_mode: bool,
+) -> Option<rytm_core::WindowPlacementConfig> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.w.is_finite()
+        || !rect.h.is_finite()
+        || rect.w < 100.0
+        || rect.h < 60.0
+    {
+        return None;
+    }
+    let mut next_wp = current.clone();
+    if mini_mode {
+        next_wp.mini_x = Some(rect.x.round());
+        next_wp.mini_y = Some(rect.y.round());
+    } else {
+        next_wp.x = Some(rect.x.round());
+        next_wp.y = Some(rect.y.round());
+        next_wp.width = Some(rect.w.round());
+        next_wp.height = Some(rect.h.round());
+        next_wp.maximized = maximized;
+    }
+    (next_wp != *current).then_some(next_wp)
+}
+
 pub(crate) fn finite_clamped_alpha(value: f32, min: f32, max: f32, default: f32) -> f32 {
     if value.is_finite() {
         value.clamp(min, max)
@@ -2084,43 +2113,24 @@ impl UltraFastApp {
         if window.is_fullscreen() {
             return;
         }
-        let wb = window.window_bounds();
-        let (bounds, maximized) = match wb {
+        let (bounds, maximized) = match window.window_bounds() {
             WindowBounds::Windowed(bounds) => (bounds, false),
             WindowBounds::Maximized(bounds) => (bounds, true),
             WindowBounds::Fullscreen(_) => return,
         };
-        let rect = crate::rect_from_bounds(bounds);
-        if !rect.x.is_finite()
-            || !rect.y.is_finite()
-            || !rect.w.is_finite()
-            || !rect.h.is_finite()
-            || rect.w < 100.0
-            || rect.h < 60.0
-        {
+        let Some(next_wp) = next_window_placement(
+            &self.store.config.window_placement,
+            crate::rect_from_bounds(bounds),
+            maximized,
+            self.store.mini_mode,
+        ) else {
             return;
-        }
-        let mut next_wp = self.store.config.window_placement.clone();
-        if self.store.mini_mode {
-            next_wp.mini_x = Some(rect.x.round());
-            next_wp.mini_y = Some(rect.y.round());
-        } else {
-            next_wp.x = Some(rect.x.round());
-            next_wp.y = Some(rect.y.round());
-            next_wp.width = Some(rect.w.round());
-            next_wp.height = Some(rect.h.round());
-            next_wp.maximized = maximized;
-        }
-        if next_wp == self.store.config.window_placement {
-            return;
-        }
+        };
         self.store.config.window_placement = next_wp;
-        let runtime = self.store.runtime.clone();
         self.placement_save_task = Some(cx.spawn(async move |view, cx| {
-            let sleep = runtime.spawn(async move {
-                tokio::time::sleep(PLACEMENT_SAVE_DEBOUNCE).await;
-            });
-            let _ = sleep.await;
+            cx.background_executor()
+                .timer(PLACEMENT_SAVE_DEBOUNCE)
+                .await;
             cx.update(|cx| {
                 let _ = view.update(cx, |app, _| {
                     let placement = app.store.config.window_placement.clone();
@@ -3913,5 +3923,94 @@ mod tests {
         };
         assert_eq!(visual_ticker_delay_ms(playing_youtube_home), 200);
         assert!(should_visual_ticker_notify(playing_youtube_home));
+    }
+
+    #[test]
+    fn next_window_placement_rounds_rejects_degenerate_bounds_and_skips_unchanged_saves() {
+        use super::next_window_placement;
+        use crate::RectF32;
+        use rytm_core::WindowPlacementConfig;
+
+        let initial = WindowPlacementConfig::default();
+        assert!(
+            next_window_placement(
+                &initial,
+                RectF32 {
+                    x: 99.0,
+                    y: 40.0,
+                    w: 99.9,
+                    h: 500.0
+                },
+                false,
+                false,
+            )
+            .is_none()
+        );
+        assert!(
+            next_window_placement(
+                &initial,
+                RectF32 {
+                    x: f32::NAN,
+                    y: 40.0,
+                    w: 1280.0,
+                    h: 820.0
+                },
+                false,
+                false,
+            )
+            .is_none()
+        );
+
+        let normal = next_window_placement(
+            &initial,
+            RectF32 {
+                x: 120.4,
+                y: 80.6,
+                w: 1280.2,
+                h: 819.8,
+            },
+            false,
+            false,
+        )
+        .expect("normal placement");
+        assert_eq!(
+            (
+                normal.x,
+                normal.y,
+                normal.width,
+                normal.height,
+                normal.maximized
+            ),
+            (Some(120.0), Some(81.0), Some(1280.0), Some(820.0), false)
+        );
+        assert!(
+            next_window_placement(
+                &normal,
+                RectF32 {
+                    x: 120.1,
+                    y: 80.9,
+                    w: 1280.4,
+                    h: 819.6
+                },
+                false,
+                false,
+            )
+            .is_none()
+        );
+
+        let mini = next_window_placement(
+            &normal,
+            RectF32 {
+                x: 32.7,
+                y: 64.2,
+                w: 360.0,
+                h: 112.0,
+            },
+            false,
+            true,
+        )
+        .expect("mini placement");
+        assert_eq!((mini.mini_x, mini.mini_y), (Some(33.0), Some(64.0)));
+        assert_eq!((mini.width, mini.height), (Some(1280.0), Some(820.0)));
     }
 }

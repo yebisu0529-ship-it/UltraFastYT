@@ -122,23 +122,40 @@ struct NormalizedBins {
     vocal: Vec<u8>,
 }
 
+#[inline]
+fn compute_next_bin_frame(bin_idx: usize, bin_width_ms: u64, sample_rate: u32) -> u64 {
+    if sample_rate == 0 || bin_width_ms == 0 {
+        return u64::MAX;
+    }
+    let num = (bin_idx as u128 + 1)
+        .saturating_mul(u128::from(bin_width_ms))
+        .saturating_mul(u128::from(sample_rate));
+    u64::try_from(num.div_ceil(1_000)).unwrap_or(u64::MAX)
+}
+
 struct BinBuffer {
     bins: Vec<AccumBin>,
     bin_count: usize,
     bin_width_ms: u64,
     total_frames: u64,
     sample_rate: u32,
+    cur_bin_idx: usize,
+    next_bin_frame: u64,
 }
 
 impl BinBuffer {
     fn new(sample_rate: u32, bin_width_ms: u64) -> Self {
-        Self {
+        let mut out = Self {
             bins: vec![AccumBin::default(); MAX_WAVEFORM_BINS],
             bin_count: 0,
             bin_width_ms: bin_width_ms.max(HOP_MS),
             total_frames: 0,
             sample_rate: sample_rate.max(8_000),
-        }
+            cur_bin_idx: 0,
+            next_bin_frame: 0,
+        };
+        out.sync_cursor();
+        out
     }
 
     fn reset(&mut self, sample_rate: u32, bin_width_ms: u64) {
@@ -147,6 +164,21 @@ impl BinBuffer {
         self.bin_width_ms = bin_width_ms.max(HOP_MS);
         self.total_frames = 0;
         self.sample_rate = sample_rate.max(8_000);
+        self.sync_cursor();
+    }
+
+    #[inline]
+    fn sync_cursor(&mut self) {
+        let sr = u128::from(self.sample_rate.max(1));
+        let t_ms = (u128::from(self.total_frames) * 1_000 / sr) as u64;
+        let idx = (t_ms / self.bin_width_ms.max(1)) as usize;
+        if idx < MAX_WAVEFORM_BINS {
+            self.cur_bin_idx = idx;
+            self.next_bin_frame = compute_next_bin_frame(idx, self.bin_width_ms, self.sample_rate);
+        } else {
+            self.cur_bin_idx = MAX_WAVEFORM_BINS - 1;
+            self.next_bin_frame = self.total_frames;
+        }
     }
 
     fn covered_ms(&self) -> u64 {
@@ -165,6 +197,7 @@ impl BinBuffer {
         }
         self.bins[new_count..].fill(AccumBin::default());
         self.bin_count = new_count;
+        self.sync_cursor();
     }
 
     fn rebucket_to(&mut self, new_width_ms: u64) {
@@ -176,6 +209,7 @@ impl BinBuffer {
         let old_count = self.bin_count;
         self.bin_width_ms = new_w;
         if old_count == 0 {
+            self.sync_cursor();
             return;
         }
         let mut new_count = 0usize;
@@ -188,6 +222,7 @@ impl BinBuffer {
             new_count = new_count.max(dst + 1);
         }
         self.bin_count = new_count;
+        self.sync_cursor();
     }
 
     #[inline]
@@ -201,12 +236,19 @@ impl BinBuffer {
         vmid: f32,
         vside: f32,
     ) {
-        let t_ms = (self.total_frames * 1_000) / u64::from(self.sample_rate);
-        let mut bin_idx = (t_ms / self.bin_width_ms) as usize;
-        while bin_idx >= MAX_WAVEFORM_BINS {
-            self.halve_bins();
-            bin_idx = (t_ms / self.bin_width_ms) as usize;
+        if self.total_frames >= self.next_bin_frame {
+            let sr = u128::from(self.sample_rate.max(1));
+            let t_ms = (u128::from(self.total_frames) * 1_000 / sr) as u64;
+            let mut bin_idx = (t_ms / self.bin_width_ms) as usize;
+            while bin_idx >= MAX_WAVEFORM_BINS {
+                self.halve_bins();
+                bin_idx = (t_ms / self.bin_width_ms) as usize;
+            }
+            self.cur_bin_idx = bin_idx;
+            self.next_bin_frame =
+                compute_next_bin_frame(bin_idx, self.bin_width_ms, self.sample_rate);
         }
+        let bin_idx = self.cur_bin_idx;
         self.bin_count = self.bin_count.max(bin_idx + 1);
         let bin = &mut self.bins[bin_idx];
         bin.stereo_sq += f64::from(stereo_sq);
@@ -1755,7 +1797,13 @@ mod tests {
         assert_eq!(wf.mid.len(), wf.peaks.len());
         assert_eq!(wf.high.len(), wf.peaks.len());
         assert_eq!(wf.vocal.len(), wf.peaks.len());
-        assert!(analysis.vocal_envelope.samples.iter().all(|v| v.is_finite()));
+        assert!(
+            analysis
+                .vocal_envelope
+                .samples
+                .iter()
+                .all(|v| v.is_finite())
+        );
 
         let mut live = LiveWaveformAccumulator::new(sr, 7_000);
         live.push_interleaved_stereo(&pcm);
@@ -1779,5 +1827,93 @@ mod tests {
             "capped analysis must not mark waveform is_complete"
         );
         assert!(!capped.waveform.peaks.is_empty());
+    }
+
+    #[test]
+    fn bin_buffer_fast_path_matches_naive_division_across_halving_and_rates() {
+        assert_eq!(compute_next_bin_frame(0, 20, 0), u64::MAX);
+        assert_eq!(compute_next_bin_frame(0, 0, 48_000), u64::MAX);
+        assert_eq!(
+            compute_next_bin_frame(usize::MAX, u64::MAX, u32::MAX),
+            u64::MAX
+        );
+
+        let target_ms = (MAX_WAVEFORM_BINS as u64) * HOP_MS * 2 + 500;
+        for sr in [44_100_u32, 48_000, 96_000] {
+            let total_test_frames = (target_ms * u64::from(sr)) / 1_000;
+            let mut fast = BinBuffer::new(sr, HOP_MS);
+            let mut ref_bins = vec![AccumBin::default(); MAX_WAVEFORM_BINS];
+            let mut ref_count = 0_usize;
+            let mut ref_width_ms = HOP_MS;
+
+            for f in 0..total_test_frames {
+                let sample_val = ((f % 97) as f32 + 1.0) * 0.01;
+                fast.push_sample(
+                    sample_val * sample_val,
+                    sample_val,
+                    sample_val * 0.5,
+                    sample_val * 0.25,
+                    sample_val * 0.75,
+                    sample_val * 0.125,
+                );
+
+                let t_ms = (f * 1_000) / u64::from(sr);
+                let mut ref_idx = (t_ms / ref_width_ms) as usize;
+                while ref_idx >= MAX_WAVEFORM_BINS {
+                    ref_width_ms = ref_width_ms.saturating_mul(2);
+                    let new_count = ref_count.div_ceil(2);
+                    for pair in 0..new_count {
+                        let mut merged = ref_bins[pair * 2];
+                        if pair * 2 + 1 < ref_count {
+                            merged.merge_from(&ref_bins[pair * 2 + 1]);
+                        }
+                        ref_bins[pair] = merged;
+                    }
+                    ref_bins[new_count..].fill(AccumBin::default());
+                    ref_count = new_count;
+                    ref_idx = (t_ms / ref_width_ms) as usize;
+                }
+                ref_count = ref_count.max(ref_idx + 1);
+                let rb = &mut ref_bins[ref_idx];
+                rb.stereo_sq += f64::from(sample_val * sample_val);
+                rb.low_sq += f64::from(sample_val * sample_val);
+                rb.mid_sq += f64::from((sample_val * 0.5) * (sample_val * 0.5));
+                rb.high_sq += f64::from((sample_val * 0.25) * (sample_val * 0.25));
+                rb.vmid_sq += f64::from((sample_val * 0.75) * (sample_val * 0.75));
+                rb.vside_sq += f64::from((sample_val * 0.125) * (sample_val * 0.125));
+                rb.frames += 1;
+
+                assert_eq!(fast.cur_bin_idx, ref_idx, "sr={sr} frame={f}");
+                assert_eq!(fast.bin_width_ms, ref_width_ms, "sr={sr} frame={f}");
+            }
+
+            assert!(
+                fast.bin_width_ms >= HOP_MS * 4,
+                "expected at least two halvings"
+            );
+            assert_eq!(fast.bin_count, ref_count);
+            for i in 0..ref_count {
+                assert_eq!(fast.bins[i].frames, ref_bins[i].frames, "sr={sr} bin={i}");
+                assert_eq!(
+                    fast.bins[i].stereo_sq.to_bits(),
+                    ref_bins[i].stereo_sq.to_bits(),
+                    "sr={sr} bin={i}"
+                );
+            }
+
+            fast.rebucket_to(fast.bin_width_ms * 2);
+            let post_rebucket_frame = fast.total_frames;
+            let expected_idx =
+                (((post_rebucket_frame * 1_000) / u64::from(sr)) / fast.bin_width_ms) as usize;
+            fast.push_sample(0.25, 0.5, 0.5, 0.5, 0.5, 0.5);
+            assert_eq!(fast.cur_bin_idx, expected_idx);
+
+            fast.reset(sr, 25);
+            assert_eq!(fast.cur_bin_idx, 0);
+            assert_eq!(fast.bin_count, 0);
+            fast.push_sample(0.25, 0.5, 0.5, 0.5, 0.5, 0.5);
+            assert_eq!(fast.cur_bin_idx, 0);
+            assert_eq!(fast.bin_count, 1);
+        }
     }
 }

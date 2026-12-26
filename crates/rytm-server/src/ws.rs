@@ -8,8 +8,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use rytm_core::{PlaybackStatus, WsEvent};
 use tokio::sync::broadcast;
@@ -34,6 +34,9 @@ impl WsBroadcaster {
 
     /// Broadcast an event to all connected sessions (no-op when nobody listens).
     pub fn send(&self, event: WsEvent) {
+        if !self.has_listeners() {
+            return;
+        }
         let _ = self.tx.send(event);
     }
 
@@ -144,9 +147,9 @@ async fn pump_session(socket: &mut WebSocket, state: &ServerState) {
     let mut events = state.ws.subscribe();
 
     // Push the current snapshot immediately so the UI boots into a known state.
-    if send_snapshot(socket, state).await.is_err() {
+    let Ok(mut is_playing) = send_snapshot(socket, state).await else {
         return;
-    }
+    };
 
     let broadcasts_spectrum = state.backend.broadcasts_spectrum();
     let mut ticker = tokio::time::interval(SPECTRUM_INTERVAL);
@@ -156,6 +159,9 @@ async fn pump_session(socket: &mut WebSocket, state: &ServerState) {
         tokio::select! {
             event = events.recv() => match event {
                 Ok(event) => {
+                    if let WsEvent::State(ref snapshot) = event {
+                        is_playing = snapshot.status == PlaybackStatus::Playing;
+                    }
                     if send_event(socket, event).await.is_err() {
                         break;
                     }
@@ -167,8 +173,14 @@ async fn pump_session(socket: &mut WebSocket, state: &ServerState) {
                         state.backend.snapshot(),
                         state.backend.sleep_timer_status()
                     );
+                    if snapshot.is_err() {
+                        is_playing = false;
+                    }
                     let mut replay = pending.replay(snapshot.ok(), timer.ok());
                     while let Some(event) = replay.pop_front() {
+                        if let WsEvent::State(ref snapshot) = event {
+                            is_playing = snapshot.status == PlaybackStatus::Playing;
+                        }
                         if send_event(socket, event).await.is_err() {
                             return;
                         }
@@ -176,11 +188,12 @@ async fn pump_session(socket: &mut WebSocket, state: &ServerState) {
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            _ = ticker.tick(), if !broadcasts_spectrum => {
+            _ = ticker.tick(), if !broadcasts_spectrum && is_playing => {
                 let playing = matches!(
                     state.backend.snapshot().await.map(|snapshot| snapshot.status),
                     Ok(PlaybackStatus::Playing)
                 );
+                is_playing = playing;
                 if playing {
                     if let Ok(frame) = state.backend.spectrum().await {
                         let event = WsEvent::Spectrum {
@@ -203,11 +216,13 @@ async fn pump_session(socket: &mut WebSocket, state: &ServerState) {
     }
 }
 
-async fn send_snapshot(socket: &mut WebSocket, state: &ServerState) -> Result<(), axum::Error> {
+async fn send_snapshot(socket: &mut WebSocket, state: &ServerState) -> Result<bool, axum::Error> {
     if let Ok(snapshot) = state.backend.snapshot().await {
+        let playing = snapshot.status == PlaybackStatus::Playing;
         send_event(socket, WsEvent::State(snapshot)).await?;
+        return Ok(playing);
     }
-    Ok(())
+    Ok(false)
 }
 
 async fn send_event(socket: &mut WebSocket, event: WsEvent) -> Result<(), axum::Error> {
@@ -428,6 +443,89 @@ mod tests {
 
         let mut late = connect(port).await;
         assert_eq!(read_frame(&mut late).await, (8, Vec::new()));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_session_suppresses_spectrum_polling_and_zero_listeners_short_circuit() {
+        let ws = WsBroadcaster::new();
+        assert!(!ws.has_listeners());
+        ws.send(WsEvent::RecommendationsInvalidated);
+        let rx = ws.subscribe();
+        assert!(ws.has_listeners());
+        drop(rx);
+        assert!(!ws.has_listeners());
+
+        let state = test_state();
+        let (port, server) = start_server(state.clone(), 0).await.unwrap();
+        let mut socket = connect(port).await;
+        let (_, initial) = read_frame(&mut socket).await;
+        assert!(matches!(
+            serde_json::from_slice::<WsEvent>(&initial).unwrap(),
+            WsEvent::State(s) if s.status != PlaybackStatus::Playing
+        ));
+
+        let playing = state
+            .backend
+            .play(crate::backend::PlayRequest {
+                video_id: Some("AbCd0123-_Z".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(playing.status, PlaybackStatus::Playing);
+        assert!(
+            tokio::time::timeout(
+                SPECTRUM_INTERVAL + Duration::from_millis(120),
+                socket.fill_buf()
+            )
+            .await
+            .is_err()
+        );
+
+        state.ws.send(WsEvent::State(playing.clone()));
+        let (_, state_frame) = read_frame(&mut socket).await;
+        assert_eq!(
+            serde_json::from_slice::<WsEvent>(&state_frame).unwrap(),
+            WsEvent::State(playing)
+        );
+        let (_, spectrum_frame) = read_frame(&mut socket).await;
+        assert!(matches!(
+            serde_json::from_slice::<WsEvent>(&spectrum_frame).unwrap(),
+            WsEvent::Spectrum { .. }
+        ));
+
+        let paused = state.backend.pause().await.unwrap();
+        state.ws.send(WsEvent::State(paused.clone()));
+        loop {
+            let (_, frame) = read_frame(&mut socket).await;
+            if serde_json::from_slice::<WsEvent>(&frame).unwrap() == WsEvent::State(paused.clone())
+            {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::timeout(
+                SPECTRUM_INTERVAL + Duration::from_millis(120),
+                socket.fill_buf()
+            )
+            .await
+            .is_err()
+        );
+
+        let _ = state.backend.resume().await.unwrap();
+        let mut late_playing = connect(port).await;
+        let (_, snap_frame) = read_frame(&mut late_playing).await;
+        assert!(matches!(
+            serde_json::from_slice::<WsEvent>(&snap_frame).unwrap(),
+            WsEvent::State(s) if s.status == PlaybackStatus::Playing
+        ));
+        let (_, late_spectrum) = read_frame(&mut late_playing).await;
+        assert!(matches!(
+            serde_json::from_slice::<WsEvent>(&late_spectrum).unwrap(),
+            WsEvent::Spectrum { .. }
+        ));
+
         server.abort();
     }
 }

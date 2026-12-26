@@ -5,7 +5,7 @@
 //! normalized to `0.0..=1.0`, smoothed with a fast attack / graceful decay and
 //! reduced to a scalar peak.
 
-use rustfft::{num_complex::Complex, Fft, FftPlanner};
+use rustfft::{Fft, FftPlanner, num_complex::Complex};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -41,6 +41,7 @@ pub struct SpectrumAnalyzer {
     /// Mixed-down mono history (bounded ring in a deque).
     mono: VecDeque<f32>,
     scratch: Vec<Complex<f32>>,
+    fft_scratch: Vec<Complex<f32>>,
     channel_count: usize,
     sample_rate: u32,
     band_magnitudes: Vec<f32>,
@@ -59,6 +60,7 @@ impl SpectrumAnalyzer {
         let channel_count = channel_count.max(1);
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(FFT_SIZE);
+        let fft_scratch = vec![Complex::new(0.0, 0.0); fft.get_inplace_scratch_len()];
         let window: Vec<f32> = (0..FFT_SIZE)
             .map(|n| {
                 let t = std::f64::consts::TAU * (n as f64) / ((FFT_SIZE - 1) as f64);
@@ -70,6 +72,7 @@ impl SpectrumAnalyzer {
             window,
             mono: VecDeque::with_capacity(FFT_SIZE * 2),
             scratch: vec![Complex::new(0.0, 0.0); FFT_SIZE],
+            fft_scratch,
             channel_count,
             sample_rate,
             band_magnitudes: vec![0.0; NUM_BANDS],
@@ -136,7 +139,8 @@ impl SpectrumAnalyzer {
             self.scratch[i] = Complex::new(v * w, 0.0);
         }
 
-        self.fft.process(&mut self.scratch);
+        self.fft
+            .process_with_scratch(&mut self.scratch, &mut self.fft_scratch);
 
         // Fold bins into log-spaced bands; keep the strongest bin per band, and
         // linearly interpolate adjacent bins when a low band is narrower than a bin.
@@ -147,9 +151,9 @@ impl SpectrumAnalyzer {
         if bin_hz > 0.0 && f_max >= F_MIN_HZ {
             let max_bin = FFT_SIZE / 2 - 1;
             let band_step = BAND_RATIO.powf(1.0 / NUM_BANDS as f64);
-            let bin_mag = |idx: usize| -> f32 {
+            let bin_mag_sq = |idx: usize| -> f32 {
                 let c = self.scratch[idx];
-                (c.re * c.re + c.im * c.im).sqrt()
+                c.re * c.re + c.im * c.im
             };
             let mut lo_hz = F_MIN_HZ;
             for band in 0..NUM_BANDS {
@@ -161,21 +165,22 @@ impl SpectrumAnalyzer {
                 let first_bin = ((lo_hz / bin_hz).ceil() as usize).max(1);
                 let last_bin = ((hi_clamped / bin_hz).floor() as usize).min(max_bin);
                 if first_bin <= last_bin {
-                    let mut best = 0.0_f32;
+                    let mut best_sq = 0.0_f32;
                     for bin in first_bin..=last_bin {
-                        let mag = bin_mag(bin);
-                        if mag > best {
-                            best = mag;
+                        let mag_sq = bin_mag_sq(bin);
+                        if mag_sq > best_sq {
+                            best_sq = mag_sq;
                         }
                     }
-                    self.band_magnitudes[band] = best;
+                    self.band_magnitudes[band] = best_sq.sqrt();
                 } else {
                     let center_bin =
                         ((lo_hz * hi_clamped).sqrt() / bin_hz).clamp(0.0, max_bin as f64);
                     let k0 = center_bin.floor() as usize;
                     let k1 = (k0 + 1).min(max_bin);
                     let frac = (center_bin - k0 as f64) as f32;
-                    self.band_magnitudes[band] = bin_mag(k0) * (1.0 - frac) + bin_mag(k1) * frac;
+                    self.band_magnitudes[band] =
+                        bin_mag_sq(k0).sqrt() * (1.0 - frac) + bin_mag_sq(k1).sqrt() * frac;
                 }
                 lo_hz = hi_hz;
             }
@@ -391,6 +396,39 @@ mod tests {
             bands[..20].iter().all(|&b| b > 0.0),
             "sub-bass bands contain zero gaps: {:?}",
             &bands[..20]
+        );
+    }
+
+    #[test]
+    fn reusable_fft_scratch_preserves_capacity_and_high_band_max_magnitude() {
+        let mut an = SpectrumAnalyzer::new(SR);
+        let expected_scratch_len = an.fft.get_inplace_scratch_len();
+        let initial_ptr = an.fft_scratch.as_ptr();
+        let initial_cap = an.fft_scratch.capacity();
+        assert_eq!(an.fft_scratch.len(), expected_scratch_len);
+
+        let dual_tone: Vec<f32> = stereo_sine(8_000.0, 0.25, 0.25, SR)
+            .into_iter()
+            .zip(stereo_sine(8_350.0, 0.70, 0.25, SR))
+            .map(|(a, b)| a + b)
+            .collect();
+        for _ in 0..4 {
+            an.analyze(&dual_tone);
+        }
+        assert_eq!(an.fft_scratch.len(), expected_scratch_len);
+        assert_eq!(an.fft_scratch.capacity(), initial_cap);
+        assert_eq!(an.fft_scratch.as_ptr(), initial_ptr);
+
+        let mut stronger_only = SpectrumAnalyzer::new(SR);
+        for _ in 0..4 {
+            stronger_only.analyze(&stereo_sine(8_350.0, 0.70, 0.25, SR));
+        }
+        let target_band = band_index_for(8_350.0, SR);
+        assert!(
+            (an.bands()[target_band] - stronger_only.bands()[target_band]).abs() < 0.05,
+            "multi-bin band max drifted: {} vs {}",
+            an.bands()[target_band],
+            stronger_only.bands()[target_band]
         );
     }
 }

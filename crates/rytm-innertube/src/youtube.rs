@@ -4,23 +4,25 @@
 //! shorts detection, video details with chapter extraction (description lines
 //! and player overlay markers), and a clean RSS channel feed reader.
 
-use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use reqwest::header::{HeaderMap, HeaderValue};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use rytm_core::{
-    filter_shorts, ChannelVideosPage, Chapter, VideoDetails, VideoItem, YouTubeComment,
-    YouTubeHomeData, YouTubeSection,
+    ChannelVideosPage, Chapter, VideoDetails, VideoItem, YouTubeComment, YouTubeHomeData,
+    YouTubeSection, filter_shorts,
 };
 
 use crate::auth::{SharedAuth, YouTubeAuthSession};
 use crate::error::{InnerTubeError, Result};
 use crate::resolver::extract_captions_from_player;
 use crate::util::{
-    best_thumbnail_url, collect_by_keys, innertube_post, parse_hms_to_ms, runs_text,
-    split_locale, value_u64, walk, DESKTOP_UA,
+    best_thumbnail_url, collect_by_keys, innertube_post, parse_hms_to_ms, runs_text, split_locale,
+    value_u64, walk,
 };
 
 const API_BASE: &str = "https://www.youtube.com/youtubei/v1";
@@ -31,6 +33,8 @@ const CLIENT_VERSION: &str = "2.20250609.01.00";
 const CLIENT_INDEX: &str = "1";
 /// Auth / header origin for every `WEB` request.
 const ORIGIN: &str = "https://www.youtube.com";
+const COMMENTS_TOKEN_CACHE_CAP: usize = 16;
+const COMMENTS_TOKEN_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// YouTube `WEB` client.
 #[derive(Debug, Clone)]
@@ -38,9 +42,11 @@ pub struct YouTubeClient {
     http: reqwest::Client,
     hl: String,
     gl: String,
+    api_base: String,
     /// Live sign-in slot; shared with the other rytm clients when wired
     /// through [`crate::client::InnerTubeClient`].
     auth: SharedAuth,
+    comments_tokens: Arc<Mutex<VecDeque<(String, String, Instant)>>>,
 }
 
 /// Curated fallback search sections when `FEwhat_to_watch` and `FEtrending`
@@ -62,13 +68,35 @@ impl YouTubeClient {
     ///
     /// `loopback_only` is for tests, see [`crate::http_client_builder`].
     pub fn with_auth(locale: &str, auth: SharedAuth, loopback_only: bool) -> Self {
+        Self::with_http_and_auth(
+            locale,
+            crate::util::build_innertube_http_client(loopback_only),
+            auth,
+        )
+    }
+
+    pub(crate) fn with_http_and_auth(
+        locale: &str,
+        http: reqwest::Client,
+        auth: SharedAuth,
+    ) -> Self {
         let (hl, gl) = split_locale(locale);
-        let http = crate::http_client_builder(loopback_only)
-            .timeout(Duration::from_secs(20))
-            .user_agent(DESKTOP_UA)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http, hl, gl, auth }
+        Self {
+            http,
+            hl,
+            gl,
+            api_base: API_BASE.to_string(),
+            auth,
+            comments_tokens: Arc::new(Mutex::new(VecDeque::with_capacity(
+                COMMENTS_TOKEN_CACHE_CAP,
+            ))),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_api_base(mut self, base: impl Into<String>) -> Self {
+        self.api_base = base.into().trim_end_matches('/').to_string();
+        self
     }
 
     /// Replace the live auth session (sign-in / sign-out).
@@ -120,14 +148,17 @@ impl YouTubeClient {
             HeaderValue::from_static(CLIENT_VERSION),
         );
         let _ = h.insert("X-Origin", HeaderValue::from_static(ORIGIN));
-        let _ = h.insert("Referer", HeaderValue::from_static("https://www.youtube.com/"));
+        let _ = h.insert(
+            "Referer",
+            HeaderValue::from_static("https://www.youtube.com/"),
+        );
         h
     }
 
     async fn post(&self, endpoint: &str, body: Value) -> Result<Value> {
         innertube_post(
             &self.http,
-            API_BASE,
+            &self.api_base,
             API_KEY,
             &self.headers(),
             endpoint,
@@ -137,6 +168,38 @@ impl YouTubeClient {
             ORIGIN,
         )
         .await
+    }
+
+    fn cache_comments_token(&self, video_id: &str, token: String) {
+        let id = video_id.trim();
+        if id.is_empty() || token.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut cache = self.comments_tokens.lock();
+        cache.retain(|(vid, _, ts)| {
+            now.saturating_duration_since(*ts) < COMMENTS_TOKEN_CACHE_TTL && vid != id
+        });
+        if cache.len() >= COMMENTS_TOKEN_CACHE_CAP {
+            cache.pop_front();
+        }
+        cache.push_back((id.to_string(), token, now));
+    }
+
+    fn cached_comments_token(&self, video_id: &str) -> Option<String> {
+        let now = Instant::now();
+        let mut cache = self.comments_tokens.lock();
+        cache.retain(|(_, _, ts)| now.saturating_duration_since(*ts) < COMMENTS_TOKEN_CACHE_TTL);
+        cache
+            .iter()
+            .find(|(vid, _, _)| vid == video_id)
+            .map(|(_, tok, _)| tok.clone())
+    }
+
+    fn evict_comments_token(&self, video_id: &str) {
+        self.comments_tokens
+            .lock()
+            .retain(|(vid, _, _)| vid != video_id);
     }
 
     /// Subscriptions feed for the signed-in account
@@ -221,7 +284,10 @@ impl YouTubeClient {
             return Ok(home);
         }
 
-        if let Ok(trending_root) = self.post("browse", json!({ "browseId": "FEtrending" })).await {
+        if let Ok(trending_root) = self
+            .post("browse", json!({ "browseId": "FEtrending" }))
+            .await
+        {
             let trending = parse_home_feed(&trending_root, hide_shorts);
             if trending.sections.iter().any(|s| !s.items.is_empty()) {
                 return Ok(trending);
@@ -267,7 +333,9 @@ impl YouTubeClient {
         token: &str,
         hide_shorts: bool,
     ) -> Result<(Vec<VideoItem>, Option<String>)> {
-        let root = self.post("browse", json!({ "continuation": token })).await?;
+        let root = self
+            .post("browse", json!({ "continuation": token }))
+            .await?;
         let mut seen_ids = HashSet::new();
         let items = parse_home_continuation(&root, hide_shorts, &mut seen_ids);
         let next = extract_continuation_token(&root);
@@ -299,11 +367,17 @@ impl YouTubeClient {
     }
 
     pub async fn video_details(&self, video_id: &str) -> Result<VideoDetails> {
+        let id = video_id.trim();
         let (player, next) = tokio::join!(
-            self.player_response(video_id),
-            self.post("next", json!({ "videoId": video_id.trim() })),
+            self.player_response(id),
+            self.post("next", json!({ "videoId": id })),
         );
-        Ok(parse_video_details(&player?, &next.unwrap_or_default()))
+        let player = player?;
+        let next = next.unwrap_or_default();
+        if let Some(token) = extract_comments_continuation(&next) {
+            self.cache_comments_token(id, token);
+        }
+        Ok(parse_video_details(&player, &next))
     }
 
     /// Channel uploads via the public RSS feed — no InnerTube needed, which
@@ -313,7 +387,14 @@ impl YouTubeClient {
             "https://www.youtube.com/feeds/videos.xml?channel_id={}",
             urlencoding::encode(channel_id.trim())
         );
-        let text = self.http.get(&url).send().await?.error_for_status()?.text().await?;
+        let text = self
+            .http
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
         Ok(parse_rss_feed(&text))
     }
 
@@ -392,11 +473,23 @@ impl YouTubeClient {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        if let Some(cached_token) = self.cached_comments_token(id) {
+            match self
+                .post("next", json!({ "continuation": cached_token }))
+                .await
+            {
+                Ok(comments_root) => return Ok(parse_video_comments(&comments_root, limit)),
+                Err(_) => {
+                    self.evict_comments_token(id);
+                }
+            }
+        }
         let next = self.post("next", json!({ "videoId": id })).await?;
         let Some(token) = extract_comments_continuation(&next) else {
             return Ok(Vec::new());
         };
-        let comments_root = self.post("next", json!({ "continuation": token })).await?;
+        let comments_root = self.post("next", json!({ "continuation": &token })).await?;
+        self.cache_comments_token(id, token);
         Ok(parse_video_comments(&comments_root, limit))
     }
 }
@@ -427,8 +520,8 @@ pub fn parse_search_response(root: &Value, hide_shorts: bool) -> Vec<VideoItem> 
     }
     if !hide_shorts {
         for r in reels {
-            if let Some(item) = video_item_from_reel_item(r)
-                .or_else(|| video_item_from_shorts_lockup(r))
+            if let Some(item) =
+                video_item_from_reel_item(r).or_else(|| video_item_from_shorts_lockup(r))
             {
                 out.push(item);
             }
@@ -442,7 +535,11 @@ pub fn parse_search_response(root: &Value, hide_shorts: bool) -> Vec<VideoItem> 
 /// duplicated ids.
 pub fn parse_authenticated_feed(root: &Value) -> Vec<VideoItem> {
     let mut renderers = Vec::new();
-    collect_by_keys(root, &["videoRenderer", "gridVideoRenderer"], &mut renderers);
+    collect_by_keys(
+        root,
+        &["videoRenderer", "gridVideoRenderer"],
+        &mut renderers,
+    );
     let mut compact = Vec::new();
     collect_by_keys(
         root,
@@ -589,17 +686,17 @@ pub fn parse_home_feed(root: &Value, hide_shorts: bool) -> YouTubeHomeData {
 pub fn extract_continuation_token(root: &Value) -> Option<String> {
     let mut markers = Vec::new();
     collect_by_keys(root, &["continuationItemRenderer"], &mut markers);
-    markers
-        .iter()
-        .rev()
-        .find_map(|marker| {
-            walk(marker, &["continuationEndpoint", "continuationCommand", "token"])
-                .or_else(|| walk(marker, &["continuationCommand", "token"]))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-        })
+    markers.iter().rev().find_map(|marker| {
+        walk(
+            marker,
+            &["continuationEndpoint", "continuationCommand", "token"],
+        )
+        .or_else(|| walk(marker, &["continuationCommand", "token"]))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+    })
 }
 
 /// Items from one Home continuation response
@@ -665,7 +762,10 @@ fn collect_home_items_in(
 }
 
 fn extract_home_video_item(node: &Value) -> Option<VideoItem> {
-    if let Some(inner) = node.get("videoRenderer").or_else(|| node.get("gridVideoRenderer")) {
+    if let Some(inner) = node
+        .get("videoRenderer")
+        .or_else(|| node.get("gridVideoRenderer"))
+    {
         return video_item_from_video_renderer(inner);
     }
     if let Some(inner) = node.get("lockupViewModel") {
@@ -686,34 +786,41 @@ fn extract_home_video_item(node: &Value) -> Option<VideoItem> {
 
 /// Parse a Channel Videos `browse` response (`richItemRenderer` / `lockupViewModel` /
 /// `videoRenderer` / `gridVideoRenderer`), enforcing `hide_shorts`.
-pub fn parse_channel_videos(root: &Value, channel_id: &str, hide_shorts: bool) -> ChannelVideosPage {
+pub fn parse_channel_videos(
+    root: &Value,
+    channel_id: &str,
+    hide_shorts: bool,
+) -> ChannelVideosPage {
     let mut seen_ids = HashSet::new();
     let mut items = collect_home_items_in(root, hide_shorts, &mut seen_ids);
 
-    let channel_name = non_empty_text(walk(root, &["metadata", "channelMetadataRenderer", "title"]))
-        .or_else(|| non_empty_text(walk(root, &["header", "c4TabbedHeaderRenderer", "title"])))
-        .or_else(|| {
-            non_empty_text(walk(
-                root,
-                &[
-                    "header",
-                    "pageHeaderRenderer",
-                    "content",
-                    "pageHeaderViewModel",
-                    "title",
-                    "dynamicTextViewModel",
-                    "text",
-                ],
-            ))
-        })
-        .or_else(|| non_empty_text(walk(root, &["header", "pageHeaderRenderer", "pageTitle"])))
-        .or_else(|| {
-            items
-                .first()
-                .map(|v| v.channel.clone())
-                .filter(|c| !c.is_empty() && c != "Unknown channel")
-        })
-        .unwrap_or_else(|| "Unknown channel".to_string());
+    let channel_name = non_empty_text(walk(
+        root,
+        &["metadata", "channelMetadataRenderer", "title"],
+    ))
+    .or_else(|| non_empty_text(walk(root, &["header", "c4TabbedHeaderRenderer", "title"])))
+    .or_else(|| {
+        non_empty_text(walk(
+            root,
+            &[
+                "header",
+                "pageHeaderRenderer",
+                "content",
+                "pageHeaderViewModel",
+                "title",
+                "dynamicTextViewModel",
+                "text",
+            ],
+        ))
+    })
+    .or_else(|| non_empty_text(walk(root, &["header", "pageHeaderRenderer", "pageTitle"])))
+    .or_else(|| {
+        items
+            .first()
+            .map(|v| v.channel.clone())
+            .filter(|c| !c.is_empty() && c != "Unknown channel")
+    })
+    .unwrap_or_else(|| "Unknown channel".to_string());
 
     for item in &mut items {
         if item.channel.is_empty() || item.channel == "Unknown channel" {
@@ -782,8 +889,11 @@ pub fn parse_video_comments(root: &Value, limit: usize) -> Vec<YouTubeComment> {
 
     let mut by_key: HashMap<String, &Value> = HashMap::new();
     let mut ordered_payloads: Vec<&Value> = Vec::new();
-    if let Some(mutations) =
-        walk(root, &["frameworkUpdates", "entityBatchUpdate", "mutations"]).and_then(Value::as_array)
+    if let Some(mutations) = walk(
+        root,
+        &["frameworkUpdates", "entityBatchUpdate", "mutations"],
+    )
+    .and_then(Value::as_array)
     {
         for m in mutations {
             if let Some(payload) = walk(m, &["payload", "commentEntityPayload"]) {
@@ -791,7 +901,9 @@ pub fn parse_video_comments(root: &Value, limit: usize) -> Vec<YouTubeComment> {
                 if let Some(k) = payload.get("key").and_then(Value::as_str) {
                     by_key.insert(k.to_string(), payload);
                 }
-                if let Some(cid) = walk(payload, &["properties", "commentId"]).and_then(Value::as_str) {
+                if let Some(cid) =
+                    walk(payload, &["properties", "commentId"]).and_then(Value::as_str)
+                {
                     by_key.insert(cid.to_string(), payload);
                 }
             }
@@ -909,7 +1021,10 @@ fn comment_from_entity_payload(p: &Value) -> Option<YouTubeComment> {
 
     let toolbar = p.get("toolbar");
     let like_count_text = toolbar
-        .and_then(|t| t.get("likeCountNotliked").or_else(|| t.get("likeCountLiked")))
+        .and_then(|t| {
+            t.get("likeCountNotliked")
+                .or_else(|| t.get("likeCountLiked"))
+        })
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("")
@@ -1007,10 +1122,13 @@ pub fn parse_video_details(player: &Value, next: &Value) -> VideoDetails {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    let published = walk(player, &["microformat", "playerMicroformatRenderer", "publishDate"])
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
+    let published = walk(
+        player,
+        &["microformat", "playerMicroformatRenderer", "publishDate"],
+    )
+    .and_then(Value::as_str)
+    .filter(|s| !s.is_empty())
+    .map(String::from);
     let thumbnail_url = walk(player, &["videoDetails", "thumbnail", "thumbnails"])
         .and_then(best_thumbnail_url)
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
@@ -1018,14 +1136,16 @@ pub fn parse_video_details(player: &Value, next: &Value) -> VideoDetails {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    let category = walk(player, &["microformat", "playerMicroformatRenderer", "category"])
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let category = walk(
+        player,
+        &["microformat", "playerMicroformatRenderer", "category"],
+    )
+    .and_then(Value::as_str)
+    .unwrap_or("");
     let captions = extract_captions_from_player(player);
 
     let (primary_views, like_count_text, primary_is_live) = extract_primary_info(next);
-    let (desc_header_views, desc_like_text, desc_avatar) =
-        extract_description_header_info(next);
+    let (desc_header_views, desc_like_text, desc_avatar) = extract_description_header_info(next);
     let (channel_avatar_owner, subscriber_count_text) = extract_owner_info(next);
 
     let views = primary_views.or(desc_header_views).or(player_views);
@@ -1059,12 +1179,19 @@ pub fn parse_video_details(player: &Value, next: &Value) -> VideoDetails {
     // Shorts are effectively always <= 60s; the player page has no other signal.
     let is_short = duration_ms > 0 && duration_ms <= 60_000;
 
-    let related_root = walk(next, &["contents", "twoColumnWatchNextResults", "secondaryResults"])
-        .unwrap_or(next);
+    let related_root = walk(
+        next,
+        &["contents", "twoColumnWatchNextResults", "secondaryResults"],
+    )
+    .unwrap_or(next);
     let mut raw_related = Vec::new();
     collect_by_keys(
         related_root,
-        &["compactVideoRenderer", "videoWithContextRenderer", "lockupViewModel"],
+        &[
+            "compactVideoRenderer",
+            "videoWithContextRenderer",
+            "lockupViewModel",
+        ],
         &mut raw_related,
     );
     let mut seen_related = HashSet::new();
@@ -1112,8 +1239,11 @@ fn extract_primary_info(next: &Value) -> (Option<String>, Option<String>, bool) 
     let Some(p) = primaries.first().copied() else {
         return (None, None, false);
     };
-    let views = non_empty_text(walk(p, &["viewCount", "videoViewCountRenderer", "viewCount"]))
-        .or_else(|| non_empty_text(p.get("viewCount")));
+    let views = non_empty_text(walk(
+        p,
+        &["viewCount", "videoViewCountRenderer", "viewCount"],
+    ))
+    .or_else(|| non_empty_text(p.get("viewCount")));
     let is_live = walk(p, &["viewCount", "videoViewCountRenderer", "isLive"])
         .and_then(Value::as_bool)
         .unwrap_or(false);
@@ -1122,8 +1252,8 @@ fn extract_primary_info(next: &Value) -> (Option<String>, Option<String>, bool) 
 }
 
 fn extract_like_count_from_primary(p: &Value) -> Option<String> {
-    let buttons = walk(p, &["videoActions", "menuRenderer", "topLevelButtons"])
-        .and_then(Value::as_array)?;
+    let buttons =
+        walk(p, &["videoActions", "menuRenderer", "topLevelButtons"]).and_then(Value::as_array)?;
     for btn in buttons {
         if let Some(title) = walk(
             btn,
@@ -1190,7 +1320,9 @@ fn extract_description_header_info(
     if let Some(factoids) = hdr.get("factoid").and_then(Value::as_array) {
         for f in factoids {
             let fr = f.get("factoidRenderer").unwrap_or(f);
-            let label = non_empty_text(fr.get("label")).unwrap_or_default().to_ascii_lowercase();
+            let label = non_empty_text(fr.get("label"))
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             if label.contains("like") || label.contains("高評価") {
                 if let Some(val) = non_empty_text(fr.get("value")) {
                     likes = Some(val);
@@ -1312,7 +1444,11 @@ pub fn parse_rss_feed(xml: &str) -> Vec<VideoItem> {
 
 /// Heuristic shorts detection for a `videoRenderer` / `gridVideoRenderer`.
 pub fn video_renderer_is_short(v: &Value) -> bool {
-    let title = v.get("title").map(runs_text).unwrap_or_default().to_lowercase();
+    let title = v
+        .get("title")
+        .map(runs_text)
+        .unwrap_or_default()
+        .to_lowercase();
     if title.contains("#shorts") {
         return true;
     }
@@ -1475,8 +1611,12 @@ fn video_item_from_reel_item(v: &Value) -> Option<VideoItem> {
             .map(runs_text)
             .filter(|s| !s.is_empty()),
         published_text: None,
-        thumbnail_url: best_thumbnail_url(v)
-            .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", v.get("videoId").and_then(Value::as_str).unwrap_or(""))),
+        thumbnail_url: best_thumbnail_url(v).unwrap_or_else(|| {
+            format!(
+                "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                v.get("videoId").and_then(Value::as_str).unwrap_or("")
+            )
+        }),
         description: None,
         is_short: true,
         chapters: Vec::new(),
@@ -1484,10 +1624,18 @@ fn video_item_from_reel_item(v: &Value) -> Option<VideoItem> {
 }
 
 fn video_item_from_shorts_lockup(v: &Value) -> Option<VideoItem> {
-    let id = walk(v, &["onTap", "innertubeCommand", "reelWatchEndpoint", "videoId"])
-        .or_else(|| walk(v, &["onTap", "diolynxShortsWatchEndpointRenderer", "videoId"]))
-        .and_then(Value::as_str)?
-        .to_string();
+    let id = walk(
+        v,
+        &["onTap", "innertubeCommand", "reelWatchEndpoint", "videoId"],
+    )
+    .or_else(|| {
+        walk(
+            v,
+            &["onTap", "diolynxShortsWatchEndpointRenderer", "videoId"],
+        )
+    })
+    .and_then(Value::as_str)?
+    .to_string();
     let title = walk(v, &["overlayMetadata", "primaryText", "content"])
         .and_then(Value::as_str)?
         .to_string();
@@ -1557,7 +1705,9 @@ pub fn video_item_from_compact(v: &Value) -> Option<VideoItem> {
             .map(runs_text)
             .filter(|s| !s.is_empty()),
         thumbnail_url: best_thumbnail_url(v).unwrap_or(fallback_thumb),
-        description: walk(v, &["descriptionSnippet"]).map(runs_text).filter(|s| !s.is_empty()),
+        description: walk(v, &["descriptionSnippet"])
+            .map(runs_text)
+            .filter(|s| !s.is_empty()),
         is_short: video_renderer_is_short(v),
         chapters: Vec::new(),
     })
@@ -1601,10 +1751,13 @@ pub fn video_item_from_lockup(v: &Value) -> Option<VideoItem> {
         return None;
     }
 
-    let thumbnail_url = walk(v, &["contentImage", "thumbnailViewModel", "image", "sources"])
-        .and_then(best_thumbnail_url)
-        .or_else(|| best_thumbnail_url(v))
-        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+    let thumbnail_url = walk(
+        v,
+        &["contentImage", "thumbnailViewModel", "image", "sources"],
+    )
+    .and_then(best_thumbnail_url)
+    .or_else(|| best_thumbnail_url(v))
+    .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
 
     let mut duration_ms = 0u64;
     let mut is_short = title.to_ascii_lowercase().contains("#shorts")
@@ -1678,8 +1831,10 @@ pub fn video_item_from_lockup(v: &Value) -> Option<VideoItem> {
         let label = walk(v, &["rendererContext", "accessibilityContext", "label"])
             .and_then(Value::as_str)
             .or_else(|| {
-                meta.and_then(|m| walk(m, &["title", "accessibility", "accessibilityData", "label"]))
-                    .and_then(Value::as_str)
+                meta.and_then(|m| {
+                    walk(m, &["title", "accessibility", "accessibilityData", "label"])
+                })
+                .and_then(Value::as_str)
             });
         if let Some(ms) = label.and_then(parse_duration_from_label) {
             duration_ms = ms;
@@ -1710,9 +1865,7 @@ pub fn video_item_from_lockup(v: &Value) -> Option<VideoItem> {
             for t in texts {
                 let lower = t.to_ascii_lowercase();
                 if view_count_text.is_none()
-                    && (lower.contains("view")
-                        || lower.contains("watching")
-                        || t.contains("視聴"))
+                    && (lower.contains("view") || lower.contains("watching") || t.contains("視聴"))
                 {
                     view_count_text = Some(t);
                 } else if published_text.is_none()
@@ -1946,9 +2099,18 @@ fn byline_channel(v: &Value) -> (String, Option<String>) {
         if let Some(obj) = v.get(key) {
             let name = runs_text(obj);
             if !name.is_empty() {
-                let channel_id = walk(obj, &["runs", "0", "navigationEndpoint", "browseEndpoint", "browseId"])
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                let channel_id = walk(
+                    obj,
+                    &[
+                        "runs",
+                        "0",
+                        "navigationEndpoint",
+                        "browseEndpoint",
+                        "browseId",
+                    ],
+                )
+                .and_then(Value::as_str)
+                .map(str::to_string);
                 return (name, channel_id);
             }
         }
@@ -2014,8 +2176,8 @@ fn entry_to_video(entry: &str) -> Option<VideoItem> {
     let description = xml_tag_text(entry, "media:description");
     let thumbnail_url = rss_thumbnail(entry)
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
-    let view_count_text = xml_tag_attr(entry, "media:statistics", "views")
-        .map(|v| format!("{v} views"));
+    let view_count_text =
+        xml_tag_attr(entry, "media:statistics", "views").map(|v| format!("{v} views"));
 
     Some(VideoItem {
         id,
@@ -2113,7 +2275,8 @@ fn xml_unescape(s: &str) -> String {
                     "quot" => Some('"'),
                     "apos" => Some('\''),
                     _ => {
-                        if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                        if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X"))
+                        {
                             u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
                         } else if let Some(dec) = ent.strip_prefix('#') {
                             dec.parse::<u32>().ok().and_then(char::from_u32)
@@ -2145,7 +2308,6 @@ fn xml_unescape(s: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
-
 
     #[test]
     fn parses_description_chapters() {
@@ -2248,7 +2410,12 @@ mod tests {
         assert_eq!(filtered[0].channel_id.as_deref(), Some("UCchannel11111"));
         assert_eq!(filtered[0].view_count_text.as_deref(), Some("1,234 views"));
         assert_eq!(filtered[0].published_text.as_deref(), Some("2 days ago"));
-        assert!(filtered[0].description.as_deref().is_some_and(|d| d.contains("About")));
+        assert!(
+            filtered[0]
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("About"))
+        );
         assert!(!filtered[0].is_short);
     }
 
@@ -2364,14 +2531,22 @@ mod tests {
         assert_eq!(first.id, "dQw4w9WgXcQ");
         assert_eq!(first.title, "Rick & roll — \"Never\"");
         assert_eq!(first.channel, "Rick Astley");
-        assert_eq!(first.channel_id.as_deref(), Some("UCuAXFkgcl1RQn6otC_SGg_w"));
+        assert_eq!(
+            first.channel_id.as_deref(),
+            Some("UCuAXFkgcl1RQn6otC_SGg_w")
+        );
         assert_eq!(first.published_text.as_deref(), Some("2009-10-25"));
-        assert_eq!(first.thumbnail_url, "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg");
+        assert_eq!(
+            first.thumbnail_url,
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+        );
         assert_eq!(first.view_count_text.as_deref(), Some("1500000000 views"));
-        assert!(first
-            .description
-            .as_deref()
-            .is_some_and(|d| d.contains("'description'") && d.contains("<tags>")));
+        assert!(
+            first
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("'description'") && d.contains("<tags>"))
+        );
         assert_eq!(items[1].title, "Second clip");
         assert_eq!(items[1].channel, "Channel Two");
     }
@@ -2496,10 +2671,19 @@ mod tests {
         });
 
         let details = parse_video_details(&player, &next);
-        assert_eq!(details.video.view_count_text.as_deref(), Some("987,654 views"));
-        assert_eq!(details.video.channel_avatar.as_deref(), Some("https://avatar-owner"));
+        assert_eq!(
+            details.video.view_count_text.as_deref(),
+            Some("987,654 views")
+        );
+        assert_eq!(
+            details.video.channel_avatar.as_deref(),
+            Some("https://avatar-owner")
+        );
         assert_eq!(details.like_count_text.as_deref(), Some("42K"));
-        assert_eq!(details.subscriber_count_text.as_deref(), Some("1.5M subscribers"));
+        assert_eq!(
+            details.subscriber_count_text.as_deref(),
+            Some("1.5M subscribers")
+        );
         assert!(details.is_live);
         assert_eq!(details.captions.len(), 1);
         assert_eq!(details.captions[0].lang_code, "ja");
@@ -2509,8 +2693,14 @@ mod tests {
         assert_eq!(details.related[0].title, "Modern Lockup Related");
         assert_eq!(details.related[0].channel, "Lockup Channel");
         assert_eq!(details.related[0].duration_ms, 270_000);
-        assert_eq!(details.related[0].view_count_text.as_deref(), Some("88K views"));
-        assert_eq!(details.related[0].published_text.as_deref(), Some("1 day ago"));
+        assert_eq!(
+            details.related[0].view_count_text.as_deref(),
+            Some("88K views")
+        );
+        assert_eq!(
+            details.related[0].published_text.as_deref(),
+            Some("1 day ago")
+        );
         assert_eq!(details.related[0].thumbnail_url, "https://lockup-thumb");
     }
 
@@ -2861,7 +3051,10 @@ mod tests {
         assert_eq!(parse_duration_from_label("1時間2分3秒"), Some(3_723_000));
         assert_eq!(parse_duration_from_label("45 秒"), Some(45_000));
         // Published-time phrases never count as durations (no seconds part).
-        assert_eq!(parse_duration_from_label("Fresh upload 5 minutes ago"), None);
+        assert_eq!(
+            parse_duration_from_label("Fresh upload 5 minutes ago"),
+            None
+        );
         assert_eq!(parse_duration_from_label("Streamed 3 hours ago"), None);
         assert_eq!(parse_duration_from_label("1,234 views"), None);
         assert_eq!(parse_duration_from_label(""), None);
@@ -2930,5 +3123,213 @@ mod tests {
         assert!(all.iter().any(|i| i.id == "contShort001" && i.is_short));
 
         assert!(parse_home_continuation(&json!({}), true, &mut HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn comments_token_cache_bounds_capacity_and_updates_existing() {
+        let client = YouTubeClient::new("en-US");
+        for i in 0..20 {
+            client.cache_comments_token(&format!("vid-{i:02}"), format!("tok-{i:02}"));
+        }
+        assert_eq!(
+            client.comments_tokens.lock().len(),
+            COMMENTS_TOKEN_CACHE_CAP
+        );
+        assert_eq!(client.cached_comments_token("vid-00"), None);
+        assert_eq!(client.cached_comments_token("vid-03"), None);
+        assert_eq!(
+            client.cached_comments_token("vid-04").as_deref(),
+            Some("tok-04")
+        );
+
+        client.cache_comments_token("vid-04", "tok-04-updated".to_string());
+        client.cache_comments_token("vid-20", "tok-20".to_string());
+        assert_eq!(
+            client.comments_tokens.lock().len(),
+            COMMENTS_TOKEN_CACHE_CAP
+        );
+        assert_eq!(
+            client.cached_comments_token("vid-04").as_deref(),
+            Some("tok-04-updated")
+        );
+        assert_eq!(client.cached_comments_token("vid-05"), None);
+
+        if let Some(expired) =
+            Instant::now().checked_sub(COMMENTS_TOKEN_CACHE_TTL + Duration::from_secs(1))
+        {
+            client.comments_tokens.lock().push_back((
+                "vid-expired".to_string(),
+                "tok-old".to_string(),
+                expired,
+            ));
+            assert_eq!(client.cached_comments_token("vid-expired"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn video_details_plus_video_comments_reuses_cached_continuation_and_falls_back_on_error()
+    {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let recorded_srv = recorded.clone();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let recorded_conn = recorded_srv.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (req_line, body) = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        raw.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&raw);
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let expected = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(str::trim)
+                                        .and_then(|v| v.parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= expected || n == 0 {
+                                let first_line = head.lines().next().unwrap_or("").to_string();
+                                break (first_line, body.to_string());
+                            }
+                        }
+                        if n == 0 {
+                            break (String::new(), String::new());
+                        }
+                    };
+                    recorded_conn.lock().push((req_line.clone(), body.clone()));
+
+                    let (status, payload) = if req_line.starts_with("POST /player?") {
+                        (
+                            "200 OK",
+                            json!({
+                                "videoDetails": {
+                                    "videoId": "vidCache001",
+                                    "title": "Cached Video",
+                                    "author": "Channel A",
+                                    "lengthSeconds": "120"
+                                }
+                            }),
+                        )
+                    } else if body.contains("\"continuation\":\"TOK_EXPIRED\"") {
+                        ("400 Bad Request", json!({}))
+                    } else if body.contains("\"continuation\":\"TOK_CACHED_1\"") {
+                        (
+                            "200 OK",
+                            json!({
+                                "frameworkUpdates": { "entityBatchUpdate": { "mutations": [
+                                    { "payload": { "commentEntityPayload": {
+                                        "key": "K1",
+                                        "properties": {
+                                            "commentId": "c1",
+                                            "content": { "content": "Cached path comment" },
+                                            "publishedTime": "1h ago"
+                                        },
+                                        "author": { "displayName": "Alice" }
+                                    } } }
+                                ] } }
+                            }),
+                        )
+                    } else if body.contains("\"continuation\":\"TOK_FRESH_2\"") {
+                        (
+                            "200 OK",
+                            json!({
+                                "frameworkUpdates": { "entityBatchUpdate": { "mutations": [
+                                    { "payload": { "commentEntityPayload": {
+                                        "key": "K2",
+                                        "properties": {
+                                            "commentId": "c2",
+                                            "content": { "content": "Fallback comment" },
+                                            "publishedTime": "just now"
+                                        },
+                                        "author": { "displayName": "Bob" }
+                                    } } }
+                                ] } }
+                            }),
+                        )
+                    } else if body.contains("\"videoId\":\"vidStale002\"") {
+                        (
+                            "200 OK",
+                            json!({
+                                "engagementPanels": [{ "engagementPanelSectionListRenderer": {
+                                    "panelIdentifier": "engagement-panel-comments-section",
+                                    "content": { "continuationItemRenderer": {
+                                        "continuationCommand": { "token": "TOK_FRESH_2" }
+                                    } }
+                                } }]
+                            }),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            json!({
+                                "engagementPanels": [{ "engagementPanelSectionListRenderer": {
+                                    "panelIdentifier": "engagement-panel-comments-section",
+                                    "content": { "continuationItemRenderer": {
+                                        "continuationCommand": { "token": "TOK_CACHED_1" }
+                                    } }
+                                } }]
+                            }),
+                        )
+                    };
+
+                    let body_str = payload.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                        body_str.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let client = YouTubeClient::with_auth("en-US", crate::auth::shared_auth(), true)
+            .with_api_base(format!("http://127.0.0.1:{port}"));
+
+        let details = client.video_details("vidCache001").await.expect("details");
+        assert_eq!(details.video.id, "vidCache001");
+
+        let comments = client
+            .video_comments("vidCache001", 10)
+            .await
+            .expect("comments");
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].text, "Cached path comment");
+
+        {
+            let calls = recorded.lock();
+            let next_video_id_calls = calls
+                .iter()
+                .filter(|(line, body)| {
+                    line.starts_with("POST /next?") && body.contains("\"videoId\":\"vidCache001\"")
+                })
+                .count();
+            assert_eq!(next_video_id_calls, 1);
+        }
+
+        client.cache_comments_token("vidStale002", "TOK_EXPIRED".to_string());
+        let recovered = client
+            .video_comments("vidStale002", 10)
+            .await
+            .expect("fallback comments");
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].text, "Fallback comment");
+        assert_eq!(
+            client.cached_comments_token("vidStale002").as_deref(),
+            Some("TOK_FRESH_2")
+        );
+
+        server.abort();
     }
 }

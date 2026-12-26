@@ -46,7 +46,7 @@ jobs:
       - name: Check JavaScript and shell scripts
         shell: bash
         run: |
-          find ui -type f -name '*.js' -print0 | xargs -0 -n 1 node --check
+          find ui -type f -name '*.js' -exec node -e 'const fs = require("node:fs"), vm = require("node:vm"); for (const f of process.argv.slice(1)) new vm.Script(fs.readFileSync(f, "utf8").replace(/^\uFEFF/, ""), { filename: f });' {} +
           for script in install.sh uninstall.sh scripts/*.sh; do
             bash -n "$script"
           done

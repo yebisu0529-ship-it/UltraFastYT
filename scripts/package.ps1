@@ -61,8 +61,8 @@ if (-not $SkipBuild) {
             Write-Host 'Building the music only binary (cargo build --release --no-default-features --features desktop -p rytm-app --bin UltraFastYT)...'
             cargo build --release --no-default-features --features desktop -p rytm-app --bin UltraFastYT
         } else {
-            Write-Host 'Building the full dual axis workspace (cargo build --release --workspace)...'
-            cargo build --release --workspace
+            Write-Host 'Building the full dual axis binary (cargo build --release -p rytm-app --bin UltraFastYT)...'
+            cargo build --release -p rytm-app --bin UltraFastYT
         }
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"

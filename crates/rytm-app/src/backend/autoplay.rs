@@ -178,13 +178,15 @@ impl LiveBackend {
     pub(super) fn switch_autoplay(&self, on: bool) -> BackendResult<QueueState> {
         {
             let _change = self.inner.output_change.lock();
-            let mut config = self.inner.config.write();
-            if config.autoplay_radio != on {
-                let mut next = config.clone();
+            let _save = self.inner.config_save_lock.lock();
+            let mut next = self.inner.config.read().clone();
+            if next.autoplay_radio != on {
                 next.autoplay_radio = on;
                 self.inner.config_manager.save(&next).map_err(|error| {
                     BackendError::internal(format!("failed to save autoplay: {error}"))
                 })?;
+                let mut config = self.inner.config.write();
+                next.eq = config.eq.clone();
                 *config = next;
             }
         }
@@ -629,10 +631,7 @@ mod tests {
             })
             .await;
         let late = load_slowly();
-        backend
-            .handoff(AppAxis::YouTube, None, None)
-            .await
-            .unwrap();
+        backend.handoff(AppAxis::YouTube, None, None).await.unwrap();
         backend.enqueue(late).await.unwrap();
         assert_eq!(backend.current_snapshot().current_video.unwrap().id, "x");
 
@@ -690,5 +689,22 @@ mod tests {
             .until("the song plays", |snap| snap.position_ms > 300)
             .await;
         assert_eq!(bench.youtube.asked_for("radio"), 0);
+    }
+
+    #[tokio::test]
+    async fn autoplay_save_failure_leaves_config_uncommitted_and_readers_unblocked() {
+        let bench = Bench::new(6);
+        {
+            let _save = bench.backend.inner.config_save_lock.lock();
+            assert!(bench.backend.inner.config.try_read().is_some());
+        }
+        let path = bench.dir.join("config.toml");
+        if path.is_file() {
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::create_dir(&path).unwrap();
+        assert!(bench.backend.set_autoplay(false).await.is_err());
+        assert!(bench.backend.config_snapshot().autoplay_radio);
+        assert!(bench.backend.current_snapshot().queue.autoplay_radio);
     }
 }

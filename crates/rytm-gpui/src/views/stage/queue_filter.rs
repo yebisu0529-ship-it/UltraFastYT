@@ -310,7 +310,7 @@ fn fingerprint(items: &[Track]) -> u64 {
 /// The snapshot of the queue an index was last checked against.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
-    received_at: Instant,
+    revision: u64,
     len: usize,
 }
 
@@ -400,14 +400,14 @@ impl FilterCore {
             .map(|hits| Rc::clone(&hits.rows))
     }
 
-    /// Brings the hits up to date with the query and the queue snapshot `items`, received at
-    /// `received_at`, and returns them. Without a query it returns `None` and does no work.
-    fn sync(&mut self, items: &[Track], received_at: Instant) -> Option<Rc<[u32]>> {
+    /// Brings the hits up to date with the query and the queue snapshot `items` at `revision`,
+    /// and returns them. Without a query it returns `None` and does no work.
+    fn sync(&mut self, items: &[Track], revision: u64) -> Option<Rc<[u32]>> {
         if !self.has_query() {
             return None;
         }
         let stamp = Stamp {
-            received_at,
+            revision,
             len: items.len(),
         };
         let stale = match (&self.index, self.stamp) {
@@ -623,12 +623,9 @@ pub(super) fn locate(
 
 fn play_selected(app: &mut UltraFastApp, window: &mut Window, cx: &mut Context<UltraFastApp>) {
     let core = &mut cx.global_mut::<QueueFilter>().core;
-    core.sync(
-        &app.store.playback.queue.items,
-        app.store.playback_received_at,
-    );
+    let revision = app.store.playback.queue.revision;
+    core.sync(&app.store.playback.queue.items, revision);
     if let Some(index) = core.selection() {
-        let revision = app.store.playback.queue.revision;
         app.playback(PlaybackCommand::JumpQueue(index, revision), cx);
         finish(app, Some(index), window, cx);
     }
@@ -693,7 +690,7 @@ fn on_search_key(
     let core = &mut cx.global_mut::<QueueFilter>().core;
     core.sync(
         &app.store.playback.queue.items,
-        app.store.playback_received_at,
+        app.store.playback.queue.revision,
     );
     if let Some(row) = core.step(step) {
         app.queue_scroll.scroll_to_item(row, ScrollStrategy::Center);
@@ -773,9 +770,8 @@ pub(super) fn frame(
         return Frame::default();
     }
 
-    let received_at = app.store.playback_received_at;
     let queue = &app.store.playback.queue;
-    let hits = filter.core.sync(&queue.items, received_at);
+    let hits = filter.core.sync(&queue.items, queue.revision);
     let selected = filter.core.selection();
     match std::mem::take(&mut filter.scroll) {
         ScrollIntent::Top if hits.as_ref().is_some_and(|hits| !hits.is_empty()) => {
@@ -930,15 +926,7 @@ pub(super) fn search_button(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> B
 
 #[cfg(test)]
 mod tests {
-    use std::sync::LazyLock;
-
     use super::*;
-
-    /// A distinct queue snapshot arrival time for each `n`.
-    fn tick(n: u64) -> Instant {
-        static BASE: LazyLock<Instant> = LazyLock::new(Instant::now);
-        *BASE + Duration::from_millis(n)
-    }
 
     fn track(title: &str, artist: &str, album: Option<&str>) -> Track {
         Track {
@@ -960,8 +948,8 @@ mod tests {
         QueueIndex::build(items).search(&Needle::parse(query), None)
     }
 
-    fn hits(core: &mut FilterCore, items: &[Track], at: u64) -> Vec<u32> {
-        core.sync(items, tick(at))
+    fn hits(core: &mut FilterCore, items: &[Track], revision: u64) -> Vec<u32> {
+        core.sync(items, revision)
             .expect("a query applies")
             .to_vec()
     }
@@ -1091,10 +1079,10 @@ mod tests {
     fn core_does_no_work_without_a_query() {
         let items = queue(&[("a", "b", None); 3]);
         let mut core = FilterCore::default();
-        assert!(core.sync(&items, tick(1)).is_none());
+        assert!(core.sync(&items, 1).is_none());
         assert!(!core.set_query("   "));
         assert!(!core.set_query("・　"));
-        assert!(core.sync(&items, tick(2)).is_none());
+        assert!(core.sync(&items, 2).is_none());
         assert_eq!(core.work, Work::default());
         assert!(core.index.is_none() && core.current_hits().is_none());
     }
@@ -1108,13 +1096,10 @@ mod tests {
         ]);
         let mut core = FilterCore::default();
         assert!(core.set_query("alp"));
-        let first = core.sync(&items, tick(1)).expect("hits");
+        let first = core.sync(&items, 1).expect("hits");
         assert_eq!(&*first, [0, 2]);
         for _ in 0..50 {
-            assert!(Rc::ptr_eq(
-                &first,
-                &core.sync(&items, tick(1)).expect("hits")
-            ));
+            assert!(Rc::ptr_eq(&first, &core.sync(&items, 1).expect("hits")));
         }
         assert_eq!(
             core.work,
@@ -1125,10 +1110,7 @@ mod tests {
             }
         );
         assert!(!core.set_query("ＡＬＰ"));
-        assert!(Rc::ptr_eq(
-            &first,
-            &core.sync(&items, tick(1)).expect("hits")
-        ));
+        assert!(Rc::ptr_eq(&first, &core.sync(&items, 1).expect("hits")));
         assert_eq!(core.work.full_scans, 1);
     }
 
@@ -1209,14 +1191,14 @@ mod tests {
         assert_eq!(core.step(1), Some(1));
         assert_eq!(core.step(1), Some(1));
         items[1].is_liked = true;
-        core.sync(&items, tick(2));
+        core.sync(&items, 2);
         assert_eq!(core.selection(), Some(3));
         items.pop();
-        core.sync(&items, tick(3));
+        core.sync(&items, 3);
         assert_eq!(core.selection(), Some(1));
         core.set_query("none");
         assert_eq!(core.selection(), None);
-        core.sync(&items, tick(3));
+        core.sync(&items, 3);
         assert_eq!(core.step(1), None);
         assert_eq!(core.selection(), None);
     }
@@ -1269,7 +1251,7 @@ mod tests {
         let items = queue(&[("a", "b", None)]);
         let mut core = FilterCore::default();
         core.set_query("zzz");
-        let none = core.sync(&items, tick(1)).expect("hits");
+        let none = core.sync(&items, 1).expect("hits");
         assert!(none.is_empty());
         assert_eq!(position_of(Some(&none[..]), 0), None);
     }
@@ -1279,12 +1261,12 @@ mod tests {
         let items = queue(&[("a", "b", None)]);
         let mut core = FilterCore::default();
         core.set_query("a");
-        core.sync(&items, tick(1));
+        core.sync(&items, 1);
         assert!(core.index.is_some());
         assert!(core.set_query(""));
         assert!(core.index.is_none() && core.hits.is_none());
         assert!(core.current_hits().is_none());
-        assert!(core.sync(&items, tick(2)).is_none());
+        assert!(core.sync(&items, 2).is_none());
         assert_eq!(core.work.builds, 1);
     }
 
@@ -1383,5 +1365,26 @@ mod tests {
             .collect();
         assert_eq!(hits(&mut core, &items, 1), narrowed);
         assert_eq!(core.work.narrowed_scans, 1);
+    }
+
+    #[test]
+    fn matching_revision_and_len_skips_fingerprint_across_playback_ticks_while_len_change_rebuilds()
+    {
+        let mut items = queue(&[("Alpha", "a", None), ("Beta", "b", None)]);
+        let mut core = FilterCore::default();
+        core.set_query("a");
+        assert_eq!(hits(&mut core, &items, 7), [0, 1]);
+        assert_eq!((core.work.builds, core.work.fingerprints), (1, 0));
+
+        items[0].duration_ms = 180_000;
+        items[1].is_liked = true;
+        for _ in 0..100 {
+            assert_eq!(hits(&mut core, &items, 7), [0, 1]);
+        }
+        assert_eq!((core.work.builds, core.work.fingerprints), (1, 0));
+
+        items.push(track("Gamma", "c", None));
+        assert_eq!(hits(&mut core, &items, 7), [0, 1, 2]);
+        assert_eq!((core.work.builds, core.work.fingerprints), (2, 1));
     }
 }

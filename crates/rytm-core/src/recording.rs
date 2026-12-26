@@ -3,6 +3,7 @@
 //! YouTube Music offers one recording under several IDs: the song, its video, an upload on the
 //! artist's own channel. Comparing IDs alone lets the same song play twice in a row.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use icu_normalizer::ComposingNormalizerBorrowed;
@@ -50,7 +51,7 @@ impl RecordingKey {
         };
         Self {
             title,
-            artist: base_text(&lead_artist(track)),
+            artist: base_text_normalized(&lead_artist_normalized(track)),
         }
     }
 }
@@ -58,17 +59,29 @@ impl RecordingKey {
 /// The first credited artist. The list of credits wins over the line of text, because a name
 /// like "Tyler, The Creator" contains a separator of its own.
 pub fn lead_artist(track: &Track) -> String {
-    let credited = track.artists.first().map(|artist| nfkc(&artist.name));
-    let name = credited
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| first_credit(&nfkc(&track.artist)).to_owned());
-    without_topic(&name).to_owned()
+    lead_artist_normalized(track).into_owned()
+}
+
+fn lead_artist_normalized(track: &Track) -> Cow<'_, str> {
+    if let Some(first) = track.artists.first() {
+        let norm = nfkc(&first.name);
+        if !norm.trim().is_empty() {
+            return match norm {
+                Cow::Borrowed(s) => Cow::Borrowed(without_topic(s)),
+                Cow::Owned(s) => Cow::Owned(without_topic(&s).to_owned()),
+            };
+        }
+    }
+    match nfkc(&track.artist) {
+        Cow::Borrowed(s) => Cow::Borrowed(without_topic(first_credit(s))),
+        Cow::Owned(s) => Cow::Owned(without_topic(first_credit(&s)).to_owned()),
+    }
 }
 
 /// What two spellings of one artist name share. Full-width letters, case, spacing,
 /// punctuation, bracketed parts and the " - Topic" of upload channels do not count.
 pub fn name_key(name: &str) -> String {
-    base_text(without_topic(&nfkc(name)))
+    base_text_normalized(without_topic(&nfkc(name)))
 }
 
 fn without_topic(name: &str) -> &str {
@@ -104,8 +117,24 @@ fn are_namesakes(a: &Track, b: &Track) -> bool {
 fn title_details(track: &Track) -> BTreeSet<String> {
     const NOT_THE_SONG: [&str; 7] = ["feat", "ft", "featuring", "with", "prod", "from", "公式"];
     const KIND_OF_UPLOAD: [&str; 18] = [
-        "official", "music", "video", "audio", "lyric", "lyrics", "visualizer", "visualiser", "mv",
-        "m", "v", "pv", "hd", "hq", "4k", "remaster", "remastered", "explicit",
+        "official",
+        "music",
+        "video",
+        "audio",
+        "lyric",
+        "lyrics",
+        "visualizer",
+        "visualiser",
+        "mv",
+        "m",
+        "v",
+        "pv",
+        "hd",
+        "hq",
+        "4k",
+        "remaster",
+        "remastered",
+        "explicit",
     ];
     let is_year = |word: &str| word.len() == 4 && word.bytes().all(|b| b.is_ascii_digit());
     let title = nfkc(&track.title).to_lowercase();
@@ -115,7 +144,10 @@ fn title_details(track: &Track) -> BTreeSet<String> {
             .split(|c: char| !c.is_alphanumeric())
             .filter(|word| !word.is_empty())
             .collect();
-        if words.first().is_some_and(|word| NOT_THE_SONG.contains(word)) {
+        if words
+            .first()
+            .is_some_and(|word| NOT_THE_SONG.contains(word))
+        {
             continue;
         }
         let remastered = words.iter().any(|word| word.starts_with("remaster"));
@@ -141,25 +173,37 @@ fn version_marks(track: &Track) -> [bool; VERSION_MARKS.len()] {
     })
 }
 
-fn nfkc(text: &str) -> String {
-    ComposingNormalizerBorrowed::new_nfkc()
-        .normalize(text)
-        .into_owned()
+fn nfkc(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        Cow::Borrowed(text)
+    } else {
+        ComposingNormalizerBorrowed::new_nfkc().normalize(text)
+    }
 }
 
 /// Lowercase letters and digits only, without the bracketed parts. Text made of brackets or
 /// symbols alone keeps them, so "!!!" does not equal every other nameless title.
 fn base_text(text: &str) -> String {
-    let text = nfkc(text).to_lowercase();
+    base_text_normalized(&nfkc(text))
+}
+
+fn base_text_normalized(nfkc_text: &str) -> String {
+    let text = nfkc_text.to_lowercase();
     let letters = |s: &str| {
         s.chars()
             .filter(|c| c.is_alphanumeric())
             .collect::<String>()
     };
-    [letters(&split_brackets(&text).0), letters(&text)]
-        .into_iter()
-        .find(|kept| !kept.is_empty())
-        .unwrap_or_else(|| text.trim().to_owned())
+    let outside = split_brackets(&text).0;
+    let kept = letters(&outside);
+    if !kept.is_empty() {
+        return kept;
+    }
+    let fallback = letters(&text);
+    if !fallback.is_empty() {
+        return fallback;
+    }
+    text.trim().to_owned()
 }
 
 /// The text outside of brackets, and what each bracket holds. A bracket that never closes is
@@ -428,7 +472,11 @@ mod tests {
             ("Song", "Song (2011 Remaster)", true),
             ("Song 【Official Music Video】 [4K]", "Song", true),
             ("Song (feat. Someone Else)", "Song", true),
-            ("Blue in Green (From \"Kind of Blue\")", "Blue in Green", true),
+            (
+                "Blue in Green (From \"Kind of Blue\")",
+                "Blue in Green",
+                true,
+            ),
             // A reading, but nobody can tell it from the names of other versions.
             ("奏", "奏(かなで)", false),
             ("夜", "夜 (からおけ)", false),
@@ -487,5 +535,32 @@ mod tests {
         let mut half_linked = by("half linked", None);
         half_linked.artist_id = Some("UC-two".into());
         assert!(!can_stand_in(&wanted, &half_linked));
+    }
+
+    #[test]
+    fn ascii_fast_path_and_lazy_base_text_match_icu_nfkc_and_fallbacks() {
+        let all_ascii: String = (0u8..=127).map(char::from).collect();
+        let icu = ComposingNormalizerBorrowed::new_nfkc();
+        assert!(matches!(nfkc(&all_ascii), Cow::Borrowed(_)));
+        assert_eq!(
+            nfkc(&all_ascii).as_ref(),
+            icu.normalize(&all_ascii).as_ref()
+        );
+
+        assert_eq!(base_text("Song (Bonus)"), "song");
+        assert_eq!(base_text("(2026)"), "2026");
+        assert_eq!(base_text("  [???]  "), "[???]");
+        assert_eq!(name_key("ＹＯＡＳＯＢＩ - Topic"), "yoasobi");
+        assert_eq!(name_key("SixTONES (Official) - Topic"), "sixtones");
+
+        let mut blank_credit = track("id-1", "Swallows (Live)", "Hara Noda - Topic", 180);
+        blank_credit.artists = vec![ArtistRef {
+            name: "   ".into(),
+            id: None,
+        }];
+        assert_eq!(
+            RecordingKey::of(&blank_credit),
+            RecordingKey::of(&track("id-2", "swallows", "Hara Noda", 180))
+        );
     }
 }

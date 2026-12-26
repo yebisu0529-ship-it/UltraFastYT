@@ -30,16 +30,7 @@ pub fn probe_host_hardware(target_dir: &Path) -> HostHardwareSnapshot {
             gpus: Vec::new(),
         })
         .clone();
-    snapshot.gpus = if let Some(gpus) = GPUS.get() {
-        gpus.clone()
-    } else {
-        let gpus = platform::gpus();
-        if !gpus.is_empty() {
-            GPUS.get_or_init(|| gpus).clone()
-        } else {
-            gpus
-        }
-    };
+    snapshot.gpus = GPUS.get_or_init(platform::gpus).clone();
     let target_dir = std::path::absolute(target_dir).ok();
     snapshot.free_disk_mb = target_dir
         .as_deref()
@@ -527,5 +518,7 @@ mod tests {
             assert!(host.total_ram_mb > 0);
             assert!(host.free_disk_mb.is_some());
         }
+        let second = probe_host_hardware(&std::env::temp_dir());
+        assert_eq!(second.gpus, host.gpus);
     }
 }

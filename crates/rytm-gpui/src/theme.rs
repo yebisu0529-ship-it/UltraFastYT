@@ -916,7 +916,19 @@ fn danger_colors(palette: &RytmThemePalette, colors: &mut ThemeColor) {
         rgb(mix_accent(palette.danger, palette.foreground, 0.3)).into();
 }
 
+fn pick_japanese_font<S: AsRef<str>>(
+    stack: &[&'static str],
+    font_names: &[S],
+) -> Option<&'static str> {
+    stack.iter().copied().find(|family| {
+        font_names
+            .iter()
+            .any(|name| name.as_ref().eq_ignore_ascii_case(family))
+    })
+}
+
 pub fn sync_gpui_theme(palette: &RytmThemePalette, cx: &mut App) {
+    static RESOLVED_JA_FONT: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
     let mode = if palette.dark {
         ThemeMode::Dark
     } else {
@@ -925,11 +937,9 @@ pub fn sync_gpui_theme(palette: &RytmThemePalette, cx: &mut App) {
     if !cx.has_global::<Theme>() || Theme::global(cx).mode != mode {
         Theme::change(mode, None, cx);
     }
-    let font_names = cx.text_system().all_font_names();
-    let font = JAPANESE_FONT_STACK.iter().copied().find(|family| {
-        font_names
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(family))
+    let font = *RESOLVED_JA_FONT.get_or_init(|| {
+        let font_names = cx.text_system().all_font_names();
+        pick_japanese_font(JAPANESE_FONT_STACK, &font_names)
     });
     Theme::update(cx, |theme| {
         if let Some(font) = font {
@@ -1365,5 +1375,23 @@ mod tests {
         assert_eq!(shadows.len(), 1);
         assert!((shadows[0].color.a - 0.5).abs() < 1e-6);
         assert_eq!(shadows[0].blur_radius, px(12.0));
+    }
+
+    #[test]
+    fn pick_japanese_font_prefers_earlier_stack_entries_case_insensitively() {
+        let stack = &["Yu Gothic UI", "Meiryo", "Segoe UI"];
+        assert_eq!(
+            pick_japanese_font(stack, &["segoe ui", "MEIRYO"]),
+            Some("Meiryo")
+        );
+        assert_eq!(
+            pick_japanese_font(stack, &["Segoe UI", "yu gothic ui", "Meiryo"]),
+            Some("Yu Gothic UI")
+        );
+        assert_eq!(pick_japanese_font(stack, &["Arial", "Consolas"]), None);
+        assert_eq!(
+            pick_japanese_font(JAPANESE_FONT_STACK, JAPANESE_FONT_STACK),
+            JAPANESE_FONT_STACK.first().copied()
+        );
     }
 }

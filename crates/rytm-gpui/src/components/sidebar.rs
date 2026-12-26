@@ -326,6 +326,74 @@ fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     app.active_palette()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct DiagnosticsLabels {
+    engine: String,
+    output_summary: String,
+    cache: String,
+    codec: Option<String>,
+    buffer: Option<String>,
+    lufs: Option<String>,
+    memory: Option<String>,
+}
+
+fn format_diagnostics_labels(store: &AppStore, pos_ms: u64) -> DiagnosticsLabels {
+    let pb = &store.playback;
+    let engine = if pb.wasapi_exclusive_active {
+        format!("{} · {}", pb.audio_engine, store.t("Exclusive", "排他"))
+    } else {
+        pb.audio_engine.clone()
+    };
+    let output_summary = pb
+        .signal_path
+        .as_ref()
+        .map(|sp| sp.output_summary.as_str())
+        .filter(|s| !s.is_empty())
+        .or(pb.output_device.as_deref())
+        .or((!store.audio_output.active_device.is_empty())
+            .then_some(store.audio_output.active_device.as_str()))
+        .unwrap_or_else(|| store.t("System Default · 48 kHz", "システム既定 · 48 kHz"))
+        .to_string();
+    let cache_use = if pb.cache_hit {
+        store.t("In use", "使用中")
+    } else {
+        store.t("Not in use", "未使用")
+    };
+    let cache = match &store.cache_summary {
+        Some(summary) => {
+            let mb = summary.total_bytes as f64 / (1024.0 * 1024.0);
+            format!("{cache_use} · {mb:.0} MB")
+        }
+        None => cache_use.to_owned(),
+    };
+    let codec =
+        (!pb.codec_info.is_empty() && pb.codec_info != "Idle").then(|| pb.codec_info.clone());
+    let dur_ms = pb.duration_ms;
+    let buf_ms = pb.buffered_ms;
+    // The engine does not report every buffer, and "0 %" would look like a problem.
+    let buffer = (dur_ms > 0 && buf_ms > pos_ms).then(|| {
+        let share = (buf_ms as f64 / dur_ms as f64 * 100.0).min(100.0);
+        let ahead = (buf_ms - pos_ms) as f64 / 1000.0;
+        format!("{share:.0}% (+{ahead:.1}s)")
+    });
+    let lufs = pb.loudness.map(|l| {
+        format!(
+            "{:.1} LUFS · {:.1} dBTP",
+            l.short_term_lufs, l.true_peak_dbtp
+        )
+    });
+    let memory = (pb.ram_mb > 0.1).then(|| format!("{:.0} MB", pb.ram_mb));
+    DiagnosticsLabels {
+        engine,
+        output_summary,
+        cache,
+        codec,
+        buffer,
+        lufs,
+        memory,
+    }
+}
+
 fn section_header(compact: bool, label: &'static str, fg_muted: gpui::Rgba) -> impl IntoElement {
     if compact {
         return div().h(px(1.0)).mx_1().mb_1().bg(fg_muted.alpha(0.25));
@@ -566,55 +634,7 @@ pub fn render(
         return root.child(div().flex().justify_center().py_2().child(shortcuts));
     }
     let pb = &app.store.playback;
-    let memory = (pb.ram_mb > 0.1).then(|| format!("{:.0} MB", pb.ram_mb));
-    let codec = Some(pb.codec_info.clone()).filter(|codec| !codec.is_empty() && codec != "Idle");
-    let output_summary = pb
-        .signal_path
-        .as_ref()
-        .map(|sp| sp.output_summary.clone())
-        .filter(|s| !s.is_empty())
-        .or_else(|| pb.output_device.clone())
-        .or_else(|| {
-            (!app.store.audio_output.active_device.is_empty())
-                .then(|| app.store.audio_output.active_device.clone())
-        })
-        .unwrap_or_else(|| {
-            app.store
-                .t("System Default · 48 kHz", "システム既定 · 48 kHz")
-                .to_string()
-        });
-
     let pos_ms = app.store.playback_position_ms();
-    let dur_ms = pb.duration_ms;
-    let buf_ms = pb.buffered_ms;
-    // The engine does not report every buffer, and "0 %" would look like a problem.
-    let buffer = (dur_ms > 0 && buf_ms > pos_ms).then(|| {
-        let share = (buf_ms as f64 / dur_ms as f64 * 100.0).min(100.0);
-        let ahead = (buf_ms - pos_ms) as f64 / 1000.0;
-        format!("{share:.0}% (+{ahead:.1}s)")
-    });
-
-    let cache_use = if pb.cache_hit {
-        app.store.t("In use", "使用中")
-    } else {
-        app.store.t("Not in use", "未使用")
-    };
-    let cache_label = match &app.store.cache_summary {
-        Some(summary) => {
-            let mb = summary.total_bytes as f64 / (1024.0 * 1024.0);
-            format!("{cache_use} · {mb:.0} MB")
-        }
-        None => cache_use.to_owned(),
-    };
-
-    let engine_label = pb.audio_engine.clone();
-    let exclusive = pb.wasapi_exclusive_active;
-    let lufs_label = pb.loudness.map(|l| {
-        format!(
-            "{:.1} LUFS · {:.1} dBTP",
-            l.short_term_lufs, l.true_peak_dbtp
-        )
-    });
 
     let telemetry_footer = div()
         .flex_none()
@@ -624,6 +644,7 @@ pub fn render(
         .flex_col()
         .gap(px(space::XS))
         .when(diag_open, |footer| {
+            let diag = format_diagnostics_labels(&app.store, pos_ms);
             footer.child(
                 div()
                     .p(px(OUTSET))
@@ -650,14 +671,7 @@ pub fn render(
                                     .font_weight(FontWeight::MEDIUM)
                                     .min_w_0()
                                     .truncate()
-                                    .child(if exclusive {
-                                        format!(
-                                            "{engine_label} · {}",
-                                            app.store.t("Exclusive", "排他")
-                                        )
-                                    } else {
-                                        engine_label.clone()
-                                    }),
+                                    .child(diag.engine),
                             ),
                     )
                     .child(
@@ -677,7 +691,7 @@ pub fn render(
                                     .text_color(fg_sec)
                                     .min_w_0()
                                     .truncate()
-                                    .child(output_summary.clone()),
+                                    .child(diag.output_summary),
                             ),
                     )
                     .child(
@@ -693,15 +707,15 @@ pub fn render(
                             .child(
                                 div()
                                     .text_color(if pb.cache_hit { accent } else { fg_sec })
-                                    .child(cache_label.clone()),
+                                    .child(diag.cache),
                             ),
                     )
                     .children(
                         [
-                            (app.store.t("Format", "形式"), codec),
-                            (app.store.t("Buffer", "バッファ"), buffer),
-                            ("LUFS", lufs_label),
-                            (app.store.t("Memory", "メモリ"), memory),
+                            (app.store.t("Format", "形式"), diag.codec),
+                            (app.store.t("Buffer", "バッファ"), diag.buffer),
+                            ("LUFS", diag.lufs),
+                            (app.store.t("Memory", "メモリ"), diag.memory),
                         ]
                         .into_iter()
                         .filter_map(|(name, value)| {
@@ -1156,5 +1170,60 @@ mod tests {
         assert_eq!(bpm_only.tag_label, None);
         assert!(!bpm_only.in_climax);
         assert_eq!(bpm_only.jump_label, None);
+    }
+
+    #[test]
+    fn format_diagnostics_labels_resolves_fallbacks_and_hides_idle_or_zero_metrics() {
+        use rytm_core::{CacheSummary, LoudnessMeterSnapshot};
+
+        let (_runtime, mut store) = crate::state::tests::test_store();
+        store.locale = Locale::En;
+        assert_eq!(
+            format_diagnostics_labels(&store, 0),
+            DiagnosticsLabels {
+                engine: "rust-cpal-symphonia".into(),
+                output_summary: "System Default · 48 kHz".into(),
+                cache: "Not in use".into(),
+                codec: None,
+                buffer: None,
+                lufs: None,
+                memory: None,
+            }
+        );
+
+        store.locale = Locale::Ja;
+        store.playback.wasapi_exclusive_active = true;
+        store.playback.output_device = Some("USB DAC · 96 kHz".into());
+        store.playback.cache_hit = true;
+        store.cache_summary = Some(CacheSummary {
+            entry_count: 4,
+            total_bytes: 128 * 1024 * 1024,
+            max_bytes: 1024 * 1024 * 1024,
+            cache_dir: String::new(),
+        });
+        store.playback.codec_info = "Opus 251 · 48 kHz".into();
+        store.playback.duration_ms = 200_000;
+        store.playback.buffered_ms = 100_000;
+        store.playback.loudness = Some(LoudnessMeterSnapshot {
+            momentary_lufs: -14.0,
+            short_term_lufs: -13.6,
+            true_peak_dbtp: -1.2,
+            headroom_db: 0.0,
+            track_lkfs: Some(-14.2),
+        });
+        store.playback.ram_mb = 84.4;
+
+        assert_eq!(
+            format_diagnostics_labels(&store, 40_000),
+            DiagnosticsLabels {
+                engine: "rust-cpal-symphonia · 排他".into(),
+                output_summary: "USB DAC · 96 kHz".into(),
+                cache: "使用中 · 128 MB".into(),
+                codec: Some("Opus 251 · 48 kHz".into()),
+                buffer: Some("50% (+60.0s)".into()),
+                lufs: Some("-13.6 LUFS · -1.2 dBTP".into()),
+                memory: Some("84 MB".into()),
+            }
+        );
     }
 }

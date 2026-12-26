@@ -20,19 +20,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use rytm_core::{CaptionTrack, VideoFormatInfo, VideoStreamCatalog};
 
 use crate::auth::{SharedAuth, YouTubeAuthSession};
 use crate::error::{InnerTubeError, Result};
-use crate::util::{runs_text, split_mime, value_u64, walk, DESKTOP_UA};
+use crate::util::{DESKTOP_UA, runs_text, split_mime, value_u64, walk};
 
 const YT_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 /// InnerTube player endpoint for YouTube Music (`WEB_REMIX` axis).
-const YT_MUSIC_PLAYER_URL: &str =
-    "https://music.youtube.com/youtubei/v1/player?prettyPrint=false";
+const YT_MUSIC_PLAYER_URL: &str = "https://music.youtube.com/youtubei/v1/player?prettyPrint=false";
 const YT_SW_JS_DATA_URL: &str = "https://www.youtube.com/sw.js_data";
 /// Auth origin for the InnerTube player tier (`WEB` axis).
 const YT_WEB_ORIGIN: &str = "https://www.youtube.com";
@@ -181,7 +180,12 @@ impl Refusals {
             self.bot_check = true;
         } else if logged_in && is_premium_members_error(&error) {
             self.premium.get_or_insert(error);
-        } else if logged_in && error.to_string().to_ascii_lowercase().contains("unplayable") {
+        } else if logged_in
+            && error
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("unplayable")
+        {
             self.unplayable.get_or_insert(error);
         } else {
             self.other = Some(error);
@@ -290,7 +294,8 @@ impl<V: Clone> SingleFlight<V> {
             match role {
                 Role::Leader(tx) => {
                     struct Guard<'a, V: Clone> {
-                        flights: &'a Mutex<HashMap<String, watch::Receiver<Option<FlightResult<V>>>>>,
+                        flights:
+                            &'a Mutex<HashMap<String, watch::Receiver<Option<FlightResult<V>>>>>,
                         key: String,
                         completed: bool,
                     }
@@ -657,20 +662,13 @@ impl StreamResolver {
             return Err(InnerTubeError::InvalidUrl("empty video id".into()));
         }
         let catalog = self.resolve_video_catalog(id).await?;
-        let track = select_caption_track_preferred(
-            &catalog.captions,
-            preferred_langs,
-            allow_any_fallback,
-        );
+        let track =
+            select_caption_track_preferred(&catalog.captions, preferred_langs, allow_any_fallback);
         self.fetch_selected_caption_vtt(id, track).await
     }
 
     /// Fetch the selected caption track as `WEBVTT` text.
-    pub async fn fetch_captions_vtt(
-        &self,
-        video_id: &str,
-        lang: Option<&str>,
-    ) -> Result<String> {
+    pub async fn fetch_captions_vtt(&self, video_id: &str, lang: Option<&str>) -> Result<String> {
         let id = video_id.trim();
         if id.is_empty() {
             return Err(InnerTubeError::InvalidUrl("empty video id".into()));
@@ -822,22 +820,22 @@ impl StreamResolver {
                 };
                 // yt-dlp asks from the same connection. Without a login it only adds to the
                 // questions that made YouTube suspicious.
-                let logged_in = self.auth_snapshot().is_some() || self.config.cookies_path.is_some();
-                let ytdlp_err = if bot_check
-                    || matches!(first_err, InnerTubeError::BotCheck) && !logged_in
-                {
-                    InnerTubeError::BotCheck
-                } else {
-                    match self.resolve_ytdlp_candidates(video_id).await {
-                        Ok(candidates) if !candidates.is_empty() => {
-                            let entry = self.make_catalog_entry(candidates, Vec::new());
-                            self.catalog_cache_store(video_id.to_string(), entry.clone());
-                            return Ok(entry);
+                let logged_in =
+                    self.auth_snapshot().is_some() || self.config.cookies_path.is_some();
+                let ytdlp_err =
+                    if bot_check || matches!(first_err, InnerTubeError::BotCheck) && !logged_in {
+                        InnerTubeError::BotCheck
+                    } else {
+                        match self.resolve_ytdlp_candidates(video_id).await {
+                            Ok(candidates) if !candidates.is_empty() => {
+                                let entry = self.make_catalog_entry(candidates, Vec::new());
+                                self.catalog_cache_store(video_id.to_string(), entry.clone());
+                                return Ok(entry);
+                            }
+                            Ok(_) => InnerTubeError::NoStream(video_id.to_string()),
+                            Err(e) => e,
                         }
-                        Ok(_) => InnerTubeError::NoStream(video_id.to_string()),
-                        Err(e) => e,
-                    }
-                };
+                    };
                 if let Ok(candidates) = self.resolve_invidious_candidates(video_id).await {
                     if !candidates.is_empty() {
                         let entry = self.make_catalog_entry(candidates, Vec::new());
@@ -950,7 +948,10 @@ impl StreamResolver {
             "context": { "client": player_client_context(spec, visitor_data) },
         });
         let mut headers = HeaderMap::new();
-        let _ = headers.insert(reqwest::header::USER_AGENT, HeaderValue::from_static(spec.ua));
+        let _ = headers.insert(
+            reqwest::header::USER_AGENT,
+            HeaderValue::from_static(spec.ua),
+        );
         let _ = headers.insert(
             "X-YouTube-Client-Name",
             HeaderValue::from_static(spec.client_name),
@@ -987,7 +988,13 @@ impl StreamResolver {
             let reason = walk(&root, &["playabilityStatus", "reason"])
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            tracing::debug!(client = spec.client, status, reason, video_id, "player not playable");
+            tracing::debug!(
+                client = spec.client,
+                status,
+                reason,
+                video_id,
+                "player not playable"
+            );
             // Every language of the sentence has the word. Private and age-restricted videos ask
             // for a login too, but not because of a bot.
             if status == "LOGIN_REQUIRED" && reason.to_lowercase().contains("bot") {
@@ -1028,6 +1035,18 @@ impl StreamResolver {
             }
             req
         };
+        if let Some(total) = content_length.filter(|&len| len > 65_536) {
+            let tail = total - 1;
+            let tail_range = format!("bytes={tail}-{tail}");
+            let tail_resp = build_req(&tail_range).send().await?;
+            let tail_status = tail_resp.status();
+            if tail_status.is_success() {
+                return Ok(true);
+            }
+            if tail_status != reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                return Ok(false);
+            }
+        }
         let resp = build_req("bytes=0-0").send().await?;
         let status = resp.status();
         if !status.is_success() {
@@ -1038,11 +1057,10 @@ impl StreamResolver {
                 .headers()
                 .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range_total)
-                .or(content_length);
+                .and_then(parse_content_range_total);
             // Keyless device clients without PO tokens often serve the first
             // 512 KiB-1 MiB with HTTP 206 and return 403 for any later range.
-            if let Some(total) = total.filter(|&len| len > 65_536) {
+            if let Some(total) = total.filter(|&len| len > 65_536 && Some(len) != content_length) {
                 let tail = total - 1;
                 let tail_range = format!("bytes={tail}-{tail}");
                 let tail_resp = build_req(&tail_range).send().await?;
@@ -1082,8 +1100,12 @@ impl StreamResolver {
         let Some(stream) = probe_stream else {
             return Ok(false);
         };
-        self.probe_url_reachable(&stream.url, stream.user_agent.as_deref(), stream.content_length)
-            .await
+        self.probe_url_reachable(
+            &stream.url,
+            stream.user_agent.as_deref(),
+            stream.content_length,
+        )
+        .await
     }
 
     async fn accept_verified_catalog(
@@ -1277,7 +1299,11 @@ impl StreamResolver {
         Ok(root)
     }
 
-    async fn fetch_ytdlp_candidates(&self, video_id: &str, fmt_spec: &str) -> Result<Vec<StreamCandidate>> {
+    async fn fetch_ytdlp_candidates(
+        &self,
+        video_id: &str,
+        fmt_spec: &str,
+    ) -> Result<Vec<StreamCandidate>> {
         let exe = self.discover_ytdlp().await?;
         let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
 
@@ -1292,7 +1318,9 @@ impl StreamResolver {
             .is_none()
             .then(|| auth.as_ref())
             .flatten()
-            .and_then(|session| TempCookieJar::write(session, self.config.cookie_export_dir.as_deref()));
+            .and_then(|session| {
+                TempCookieJar::write(session, self.config.cookie_export_dir.as_deref())
+            });
 
         let cookie_arg = temp_jar
             .as_ref()
@@ -1329,7 +1357,8 @@ impl StreamResolver {
                         error = %err,
                         "yt-dlp with cookies failed; retrying without cookies"
                     );
-                    self.run_ytdlp_json(&exe, &watch_url, fmt_spec, None).await?
+                    self.run_ytdlp_json(&exe, &watch_url, fmt_spec, None)
+                        .await?
                 }
             }
             Err(err) => return Err(err),
@@ -1356,7 +1385,9 @@ impl StreamResolver {
     /// Discover yt-dlp via the configured path, PATH, or common install locations.
     async fn discover_ytdlp(&self) -> Result<PathBuf> {
         if self.config.loopback_only {
-            return Err(InnerTubeError::YtDlpNotFound("it would leave this PC".into()));
+            return Err(InnerTubeError::YtDlpNotFound(
+                "it would leave this PC".into(),
+            ));
         }
         if let Some(found) = self.ytdlp_exe.read().clone() {
             return Ok(found);
@@ -1377,7 +1408,8 @@ impl StreamResolver {
         }
         #[cfg(unix)]
         {
-            candidates.extend(["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"].map(PathBuf::from));
+            candidates
+                .extend(["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"].map(PathBuf::from));
             let home = std::env::var_os("HOME").map(PathBuf::from);
             if let Some(home) = &home {
                 candidates.push(home.join(".local/bin/yt-dlp"));
@@ -1579,10 +1611,8 @@ struct PlayerClientSpec {
 
 const IOS_UA: &str =
     "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
-const VISIONOS_UA: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
-const ANDROID_VR_UA: &str =
-    "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const ANDROID_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 /// Cobalt-style UA of the living-room `TVHTML5` player family.
 const TVHTML5_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/1.5";
 
@@ -1700,8 +1730,7 @@ const ANDROID_VR_CLIENT: PlayerClientSpec = PlayerClientSpec {
 
 /// Keyless device clients, tried when signed out or after the authenticated
 /// roster failed.
-const PLAYER_CLIENTS: &[PlayerClientSpec] =
-    &[VISIONOS_CLIENT, IOS_CLIENT, ANDROID_VR_CLIENT];
+const PLAYER_CLIENTS: &[PlayerClientSpec] = &[VISIONOS_CLIENT, IOS_CLIENT, ANDROID_VR_CLIENT];
 
 /// Clients tried WITH the signed-in session first (stopping at the first one
 /// that returns playable formats): the TV and Music endpoints that can play
@@ -1842,7 +1871,13 @@ fn value_f32(v: &Value) -> Option<f32> {
     v.as_f64()
         .filter(|f| f.is_finite())
         .map(|f| f as f32)
-        .or_else(|| v.as_str()?.trim().parse::<f32>().ok().filter(|f| f.is_finite()))
+        .or_else(|| {
+            v.as_str()?
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|f| f.is_finite())
+        })
 }
 
 fn value_u32(v: &Value) -> Option<u32> {
@@ -1902,7 +1937,11 @@ fn parse_audio_track_kind(f: &Value) -> AudioTrackKind {
 pub(crate) fn extract_captions_from_player(root: &Value) -> Vec<CaptionTrack> {
     let Some(arr) = walk(
         root,
-        &["captions", "playerCaptionsTracklistRenderer", "captionTracks"],
+        &[
+            "captions",
+            "playerCaptionsTracklistRenderer",
+            "captionTracks",
+        ],
     )
     .and_then(Value::as_array) else {
         return Vec::new();
@@ -2044,10 +2083,7 @@ pub(crate) fn select_caption_track_preferred<'a>(
         }
     }
     if allow_any_fallback {
-        tracks
-            .iter()
-            .find(|t| !t.is_asr)
-            .or_else(|| tracks.first())
+        tracks.iter().find(|t| !t.is_asr).or_else(|| tracks.first())
     } else {
         None
     }
@@ -2120,11 +2156,17 @@ pub(crate) fn candidates_from_player_with_ua(
             continue;
         };
         for f in arr {
-            if f.get("signatureCipher").is_some() || f.get("cipher").is_some() || f.get("s").is_some()
+            if f.get("signatureCipher").is_some()
+                || f.get("cipher").is_some()
+                || f.get("s").is_some()
             {
                 continue;
             }
-            let Some(url) = f.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()) else {
+            let Some(url) = f
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|u| !u.is_empty())
+            else {
                 continue;
             };
             let (mime, codec) = split_mime(f.get("mimeType").and_then(Value::as_str).unwrap_or(""));
@@ -2144,8 +2186,7 @@ pub(crate) fn candidates_from_player_with_ua(
                     .or_else(|| f.get("averageBitrate").and_then(value_u64))
                     .unwrap_or(0),
                 content_length: f.get("contentLength").and_then(value_u64),
-                has_audio: is_audio_mime
-                    || (is_video_mime && f.get("audioChannels").is_some()),
+                has_audio: is_audio_mime || (is_video_mime && f.get("audioChannels").is_some()),
                 has_video: is_video_mime,
                 height: f.get("height").and_then(value_u64),
                 width: f.get("width").and_then(value_u32),
@@ -2288,7 +2329,11 @@ pub(crate) fn candidates_from_invidious(root: &Value) -> Vec<StreamCandidate> {
             continue;
         };
         for f in arr {
-            let Some(url) = f.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()) else {
+            let Some(url) = f
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|u| !u.is_empty())
+            else {
                 continue;
             };
             let (mime, codec) = split_mime(f.get("type").and_then(Value::as_str).unwrap_or(""));
@@ -2442,7 +2487,10 @@ fn select_best_audio_candidate(candidates: &[StreamCandidate]) -> Option<&Stream
     pick_first_max_audio(any_audio)
 }
 
-fn find_candidate_by_itag(candidates: &[StreamCandidate], target_itag: u32) -> Option<&StreamCandidate> {
+fn find_candidate_by_itag(
+    candidates: &[StreamCandidate],
+    target_itag: u32,
+) -> Option<&StreamCandidate> {
     candidates
         .iter()
         .filter(|c| !c.url.is_empty() && c.itag == target_itag)
@@ -2567,9 +2615,8 @@ pub(crate) fn build_video_stream_catalog(
             content_length: c.content_length,
         });
     }
-    formats.sort_by_key(|f| {
-        std::cmp::Reverse((f.height, f.fps, codec_is_h264(&f.codec), f.bitrate))
-    });
+    formats
+        .sort_by_key(|f| std::cmp::Reverse((f.height, f.fps, codec_is_h264(&f.codec), f.bitrate)));
     let best_audio_itag = select_best_audio_candidate(candidates)
         .map(|c| c.itag)
         .filter(|&it| it != 0);
@@ -2591,13 +2638,17 @@ pub(crate) fn build_video_stream_catalog(
 /// 48 kHz Opus (>=100 kbps, itag 251) > AAC-LC (itag 140) / Vorbis / MP3 >
 /// HE-AAC / low-bitrate Opus. Video prefers highest-bitrate muxed formats,
 /// falling back to the best `<= 1080p` H.264/VP9 stream (or best available).
-pub(crate) fn select_stream(candidates: &[StreamCandidate], want_video: bool) -> Option<ResolvedStream> {
+pub(crate) fn select_stream(
+    candidates: &[StreamCandidate],
+    want_video: bool,
+) -> Option<ResolvedStream> {
     if want_video {
         let mut pool = direct_or_hls_pool(candidates, |c| c.has_video);
         if pool.is_empty() {
             return None;
         }
-        let mut combined: Vec<&StreamCandidate> = pool.iter().copied().filter(|c| c.has_audio).collect();
+        let mut combined: Vec<&StreamCandidate> =
+            pool.iter().copied().filter(|c| c.has_audio).collect();
         combined.sort_by_key(|c| std::cmp::Reverse(c.bitrate));
         if let Some(best) = combined.first() {
             return Some(to_resolved(best, true));
@@ -2615,7 +2666,12 @@ pub(crate) fn select_stream(candidates: &[StreamCandidate], want_video: bool) ->
             } else {
                 0
             };
-            (c.height.unwrap_or(0), codec_rank, c.fps.unwrap_or(0), c.bitrate)
+            (
+                c.height.unwrap_or(0),
+                codec_rank,
+                c.fps.unwrap_or(0),
+                c.bitrate,
+            )
         }) {
             return Some(to_resolved(best, true));
         }
@@ -2738,24 +2794,25 @@ mod tests {
 
     #[test]
     fn audio_selection_ranks_audiophile_tiers_and_hls_fallback() {
-        let cand = |url: &str, mime: &str, codec: &str, bitrate: u64, is_hls: bool| StreamCandidate {
-            itag: 0,
-            url: url.into(),
-            mime_type: mime.into(),
-            codec: codec.into(),
-            bitrate,
-            content_length: None,
-            has_audio: true,
-            has_video: false,
-            height: None,
-            width: None,
-            fps: None,
-            is_hls,
-            sample_rate: Some(48_000),
-            loudness_lkfs: None,
-            audio_track_kind: AudioTrackKind::Unspecified,
-            user_agent: None,
-        };
+        let cand =
+            |url: &str, mime: &str, codec: &str, bitrate: u64, is_hls: bool| StreamCandidate {
+                itag: 0,
+                url: url.into(),
+                mime_type: mime.into(),
+                codec: codec.into(),
+                bitrate,
+                content_length: None,
+                has_audio: true,
+                has_video: false,
+                height: None,
+                width: None,
+                fps: None,
+                is_hls,
+                sample_rate: Some(48_000),
+                loudness_lkfs: None,
+                audio_track_kind: AudioTrackKind::Unspecified,
+                user_agent: None,
+            };
 
         let opus_774 = cand("https://opus-774", "audio/webm", "opus", 256_000, false);
         let aac_141 = cand("https://aac-141", "audio/mp4", "mp4a.40.2", 256_000, false);
@@ -2779,22 +2836,37 @@ mod tests {
         );
         // Premium 256k AAC (itag 141) beats standard 160k Opus (itag 251).
         assert_eq!(
-            select_stream(&[opus_251.clone(), aac_141], false).unwrap().url,
+            select_stream(&[opus_251.clone(), aac_141], false)
+                .unwrap()
+                .url,
             "https://aac-141"
         );
         // Standard 160k Opus (itag 251) beats 130k AAC-LC (itag 140).
         assert_eq!(
-            select_stream(&[aac_140.clone(), opus_251], false).unwrap().url,
+            select_stream(&[aac_140.clone(), opus_251], false)
+                .unwrap()
+                .url,
             "https://opus-251"
         );
         // 130k AAC-LC (itag 140) beats low-bitrate 55k Opus (itag 249) and HE-AAC.
         assert_eq!(
-            select_stream(&[opus_249, he_aac, aac_140], false).unwrap().url,
+            select_stream(&[opus_249, he_aac, aac_140], false)
+                .unwrap()
+                .url,
             "https://aac-140"
         );
 
-        let only_hls = vec![cand("https://hls-only", "audio/mp4", "mp4a.40.2", 128_000, true)];
-        assert_eq!(select_stream(&only_hls, false).unwrap().url, "https://hls-only");
+        let only_hls = vec![cand(
+            "https://hls-only",
+            "audio/mp4",
+            "mp4a.40.2",
+            128_000,
+            true,
+        )];
+        assert_eq!(
+            select_stream(&only_hls, false).unwrap().url,
+            "https://hls-only"
+        );
     }
 
     #[test]
@@ -3034,7 +3106,8 @@ mod tests {
 
     #[test]
     fn extract_visitor_data_parses_sw_js_and_watch_html() {
-        let sw_raw = ")]}'\n[[\"sw\",1,[[\"ctx\",0,0,0,0,0,0,0,0,0,0,0,0,\"CgtkY0tFdGZfSHBvcyo=\"]]]]";
+        let sw_raw =
+            ")]}'\n[[\"sw\",1,[[\"ctx\",0,0,0,0,0,0,0,0,0,0,0,0,\"CgtkY0tFdGZfSHBvcyo=\"]]]]";
         assert_eq!(
             extract_visitor_data_from_sw_js(sw_raw).as_deref(),
             Some("CgtkY0tFdGZfSHBvcyo=")
@@ -3087,7 +3160,10 @@ mod tests {
         // Short TTL wins when < remaining.
         let short_ttl = Duration::from_secs(120);
         let exp_short = compute_expires_at(now, short_ttl, url);
-        assert_eq!(exp_short.duration_since(now).unwrap(), Duration::from_secs(120));
+        assert_eq!(
+            exp_short.duration_since(now).unwrap(),
+            Duration::from_secs(120)
+        );
 
         // Expired or <= 60s remaining clamps to 0.
         let almost_expired = "https://rr.googlevideo.com/videoplayback?expire=1700000030";
@@ -3308,8 +3384,8 @@ mod tests {
 
     #[tokio::test]
     async fn single_flight_coalesces_concurrent_calls() {
-        use std::sync::atomic::AtomicUsize;
         use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
 
         let flight = Arc::new(SingleFlight::<u32>::new());
         let calls = Arc::new(AtomicUsize::new(0));
@@ -3368,19 +3444,32 @@ mod tests {
         // A refused stream says nothing about the song either, until someone says it is gone.
         let refused = InnerTubeError::HttpStatus(403);
         let combined = combine_tier_errors(&refused, &ytdlp);
-        assert!(!matches!(combined, InnerTubeError::NoStream(_)), "{combined}");
+        assert!(
+            !matches!(combined, InnerTubeError::NoStream(_)),
+            "{combined}"
+        );
         for (stderr, gone) in [
             ("ERROR: [youtube] abc: Video unavailable", true),
             ("ERROR: [youtube] abc: Private video. Sign in", true),
-            ("ERROR: [youtube] abc: This video has been removed by the uploader", true),
-            ("ERROR: [youtube] abc: Requested format is not available", false),
+            (
+                "ERROR: [youtube] abc: This video has been removed by the uploader",
+                true,
+            ),
+            (
+                "ERROR: [youtube] abc: Requested format is not available",
+                false,
+            ),
         ] {
             let ytdlp = InnerTubeError::YtDlpFailed {
                 code: Some(1),
                 stderr: stderr.into(),
             };
             let combined = combine_tier_errors(&refused, &ytdlp);
-            assert_eq!(matches!(combined, InnerTubeError::NoStream(_)), gone, "{stderr}");
+            assert_eq!(
+                matches!(combined, InnerTubeError::NoStream(_)),
+                gone,
+                "{stderr}"
+            );
         }
     }
 
@@ -3403,7 +3492,10 @@ mod tests {
                 let _ = sock.read(&mut [0u8; 4096]).await;
                 let body = json!({ "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": reason } });
                 let body = body.to_string();
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
                 let _ = sock.write_all((head + &body).as_bytes()).await;
                 let _ = sock.shutdown().await;
             }
@@ -3419,7 +3511,11 @@ mod tests {
                 .try_innertube_client("abc", &spec, None, None)
                 .await
                 .unwrap_err();
-            assert_eq!(matches!(error, InnerTubeError::BotCheck), is_bot_check, "{reason}");
+            assert_eq!(
+                matches!(error, InnerTubeError::BotCheck),
+                is_bot_check,
+                "{reason}"
+            );
         }
         let _ = server.await;
 
@@ -3430,18 +3526,27 @@ mod tests {
         };
         let asked_too = ytdlp("ERROR: [youtube] abc: Sign in to confirm you’re not a bot.");
         for (first, second) in [
-            (InnerTubeError::BotCheck, &ytdlp("ERROR: [youtube] abc: timed out")),
+            (
+                InnerTubeError::BotCheck,
+                &ytdlp("ERROR: [youtube] abc: timed out"),
+            ),
             (InnerTubeError::HttpStatus(403), &asked_too),
             (InnerTubeError::NoStream("abc".into()), &asked_too),
         ] {
             let combined = combine_tier_errors(&first, second);
             let shared = FlightError::from_err(&combined).into_err();
-            assert!(matches!(shared, InnerTubeError::BotCheck), "{first}: {shared}");
+            assert!(
+                matches!(shared, InnerTubeError::BotCheck),
+                "{first}: {shared}"
+            );
         }
         // yt-dlp hears it nearly always. What YouTube told this app about the video counts more.
         let gone = InnerTubeError::NoStream("abc (ERROR: Video unavailable)".into());
         let combined = combine_tier_errors(&gone, &asked_too);
-        assert!(matches!(combined, InnerTubeError::NoStream(_)), "{combined}");
+        assert!(
+            matches!(combined, InnerTubeError::NoStream(_)),
+            "{combined}"
+        );
     }
 
     /// With the check forgotten this would ask the real YouTube, so the test never does that.
@@ -3453,10 +3558,16 @@ mod tests {
         for answer in [
             resolver.resolve_audio("aaaaaaaaaaa").await.err(),
             resolver.resolve_video("aaaaaaaaaaa").await.err(),
-            resolver.resolve_video_by_itag("aaaaaaaaaaa", Some(18), None).await.err(),
+            resolver
+                .resolve_video_by_itag("aaaaaaaaaaa", Some(18), None)
+                .await
+                .err(),
             resolver.resolve_video_catalog("aaaaaaaaaaa").await.err(),
         ] {
-            assert!(matches!(answer, Some(InnerTubeError::BotCheck)), "{answer:?}");
+            assert!(
+                matches!(answer, Some(InnerTubeError::BotCheck)),
+                "{answer:?}"
+            );
         }
         // The second question of the same click.
         resolver.forget_bot_check(Duration::from_secs(30));
@@ -3482,14 +3593,20 @@ mod tests {
             ..Refusals::default()
         };
         refusals.client_said(InnerTubeError::BotCheck, false);
-        assert!(matches!(refusals.into_error("abc"), InnerTubeError::BotCheck));
+        assert!(matches!(
+            refusals.into_error("abc"),
+            InnerTubeError::BotCheck
+        ));
 
         let mut refusals = Refusals {
             stream: Some(silent()),
             ..Refusals::default()
         };
         refusals.client_said(unplayable(), true);
-        assert!(refusals.into_error("abc").is_unreachable(), "also with a login");
+        assert!(
+            refusals.into_error("abc").is_unreachable(),
+            "also with a login"
+        );
 
         // With a login, "only for members" is the last word.
         let members = || InnerTubeError::NoStream("abc (UNPLAYABLE: members only)".into());
@@ -3516,7 +3633,10 @@ mod tests {
         let flight_err = FlightError::from_err(&tier1).into_err();
         assert_eq!(flight_err.to_string(), tier1.to_string());
         assert_eq!(
-            flight_err.to_string().matches("no playable stream found for ").count(),
+            flight_err
+                .to_string()
+                .matches("no playable stream found for ")
+                .count(),
             1,
             "flight round-trip duplicated the NoStream prefix"
         );
@@ -3592,24 +3712,25 @@ mod tests {
 
     #[test]
     fn high_quality_audio_ranks_774_141_251_140_even_with_vbr_variance() {
-        let itag_cand = |itag: u32, mime: &str, codec: &str, bitrate: u64, is_hls: bool| StreamCandidate {
-            itag,
-            url: format!("https://stream/{itag}"),
-            mime_type: mime.into(),
-            codec: codec.into(),
-            bitrate,
-            content_length: None,
-            has_audio: true,
-            has_video: false,
-            height: None,
-            width: None,
-            fps: None,
-            is_hls,
-            sample_rate: Some(48_000),
-            loudness_lkfs: None,
-            audio_track_kind: AudioTrackKind::Unspecified,
-            user_agent: None,
-        };
+        let itag_cand =
+            |itag: u32, mime: &str, codec: &str, bitrate: u64, is_hls: bool| StreamCandidate {
+                itag,
+                url: format!("https://stream/{itag}"),
+                mime_type: mime.into(),
+                codec: codec.into(),
+                bitrate,
+                content_length: None,
+                has_audio: true,
+                has_video: false,
+                height: None,
+                width: None,
+                fps: None,
+                is_hls,
+                sample_rate: Some(48_000),
+                loudness_lkfs: None,
+                audio_track_kind: AudioTrackKind::Unspecified,
+                user_agent: None,
+            };
 
         // Quiet acoustic track VBR dips: 774 at 185k still beats 141 at 256k;
         // 251 at 92k still beats 140 at 129k; 140 beats 250/249/139.
@@ -3622,9 +3743,12 @@ mod tests {
         let c139 = itag_cand(139, "audio/mp4", "mp4a.40.5", 48_000, false);
 
         assert_eq!(
-            select_stream(&[c139.clone(), c140.clone(), c251.clone(), c141.clone(), c774], false)
-                .unwrap()
-                .itag,
+            select_stream(
+                &[c139.clone(), c140.clone(), c251.clone(), c141.clone(), c774],
+                false
+            )
+            .unwrap()
+            .itag,
             Some(774)
         );
         assert_eq!(
@@ -3694,9 +3818,11 @@ mod tests {
     fn candidates_extract_user_agent_from_player_and_ytdlp() {
         let player_cands = candidates_from_player_with_ua(&player_fixture(), Some(IOS_UA));
         assert!(!player_cands.is_empty());
-        assert!(player_cands
-            .iter()
-            .all(|c| c.user_agent.as_deref() == Some(IOS_UA)));
+        assert!(
+            player_cands
+                .iter()
+                .all(|c| c.user_agent.as_deref() == Some(IOS_UA))
+        );
 
         let yt_root = json!({
             "http_headers": { "User-Agent": "RootUA/1.0" },
@@ -3770,8 +3896,18 @@ mod tests {
             user_agent: ua.map(str::to_string),
         };
 
-        assert!(!resolver.probe_stream_reachable(&[make_cand(Some("WrongUA/1.0"))]).await.unwrap());
-        assert!(resolver.probe_stream_reachable(&[make_cand(Some("custom-client-ua/9.0"))]).await.unwrap());
+        assert!(
+            !resolver
+                .probe_stream_reachable(&[make_cand(Some("WrongUA/1.0"))])
+                .await
+                .unwrap()
+        );
+        assert!(
+            resolver
+                .probe_stream_reachable(&[make_cand(Some("custom-client-ua/9.0"))])
+                .await
+                .unwrap()
+        );
         let _ = server.await;
         // Now nobody listens there: no answer is not a refusal.
         let silent = resolver.probe_stream_reachable(&[make_cand(None)]).await;
@@ -3780,19 +3916,25 @@ mod tests {
 
     #[tokio::test]
     async fn probe_stream_reachable_rejects_partial_prefix_403_at_tail() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
         let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
         let server = tokio::spawn(async move {
-            // 4 requests: partial (0-0 -> 206, tail -> 403), then ok (0-0 -> 206, tail -> 206).
-            for _ in 0..4 {
+            let mut ranges = Vec::new();
+            for _ in 0..2 {
                 let (mut sock, _) = listener.accept().await.expect("accept");
+                hits_srv.fetch_add(1, Ordering::SeqCst);
                 let mut buf = [0u8; 2048];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                ranges.push(req.clone());
                 let resp = if req.contains("range: bytes=5270356-5270356") {
                     if req.contains("/ok") {
                         "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 5270356-5270356/5270357\r\nConnection: close\r\n\r\nz"
@@ -3805,9 +3947,13 @@ mod tests {
                 let _ = sock.write_all(resp.as_bytes()).await;
                 let _ = sock.shutdown().await;
             }
+            ranges
         });
 
-        let resolver = StreamResolver::new(ResolverConfig::default());
+        let resolver = StreamResolver::new(ResolverConfig {
+            loopback_only: true,
+            ..ResolverConfig::default()
+        });
         let mk_audio = |path: &str| StreamCandidate {
             itag: 251,
             url: format!("http://127.0.0.1:{port}/{path}"),
@@ -3827,9 +3973,104 @@ mod tests {
             user_agent: None,
         };
 
-        assert!(!resolver.probe_stream_reachable(&[mk_audio("prefix-only")]).await.unwrap());
-        assert!(resolver.probe_stream_reachable(&[mk_audio("ok")]).await.unwrap());
-        let _ = server.await;
+        assert!(
+            !resolver
+                .probe_stream_reachable(&[mk_audio("prefix-only")])
+                .await
+                .unwrap()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(
+            resolver
+                .probe_stream_reachable(&[mk_audio("ok")])
+                .await
+                .unwrap()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let ranges = server.await.expect("server");
+        assert!(
+            ranges
+                .iter()
+                .all(|r| r.contains("range: bytes=5270356-5270356"))
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_url_reachable_falls_back_on_416_and_keeps_0_0_for_small_or_unknown_length() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..6 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let resp = if req.contains("range: bytes=5999999-5999999") {
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nContent-Range: bytes */5270357\r\nConnection: close\r\n\r\n"
+                } else if req.contains("range: bytes=5270356-5270356") {
+                    if req.contains("/tail-403") {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 5270356-5270356/5270357\r\nConnection: close\r\n\r\nz"
+                    }
+                } else if req.contains("/small") {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/65536\r\nConnection: close\r\n\r\na"
+                } else {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/5270357\r\nConnection: close\r\n\r\na"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let resolver = StreamResolver::new(ResolverConfig {
+            loopback_only: true,
+            ..ResolverConfig::default()
+        });
+
+        assert!(
+            resolver
+                .probe_url_reachable(
+                    &format!("http://127.0.0.1:{port}/small"),
+                    None,
+                    Some(65_536)
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        assert!(
+            !resolver
+                .probe_url_reachable(&format!("http://127.0.0.1:{port}/tail-403"), None, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        assert!(
+            resolver
+                .probe_url_reachable(
+                    &format!("http://127.0.0.1:{port}/overestimated"),
+                    None,
+                    Some(6_000_000),
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 6);
+
+        server.await.expect("server");
     }
 
     #[tokio::test]
@@ -3892,7 +4133,12 @@ mod tests {
             user_agent: None,
         };
 
-        assert!(!resolver.probe_stream_reachable(&[video, audio]).await.unwrap());
+        assert!(
+            !resolver
+                .probe_stream_reachable(&[video, audio])
+                .await
+                .unwrap()
+        );
         let _ = server.await;
     }
 
@@ -4016,10 +4262,26 @@ mod tests {
         let def = mk("https://def", AudioTrackKind::Default);
         let orig = mk("https://orig", AudioTrackKind::Original);
 
-        assert_eq!(select_stream(&[desc.clone(), dub.clone()], false).unwrap().url, "https://dub");
-        assert_eq!(select_stream(&[dub.clone(), unspec.clone()], false).unwrap().url, "https://unspec");
-        assert_eq!(select_stream(&[unspec, def.clone()], false).unwrap().url, "https://def");
-        assert_eq!(select_stream(&[def, orig], false).unwrap().url, "https://orig");
+        assert_eq!(
+            select_stream(&[desc.clone(), dub.clone()], false)
+                .unwrap()
+                .url,
+            "https://dub"
+        );
+        assert_eq!(
+            select_stream(&[dub.clone(), unspec.clone()], false)
+                .unwrap()
+                .url,
+            "https://unspec"
+        );
+        assert_eq!(
+            select_stream(&[unspec, def.clone()], false).unwrap().url,
+            "https://def"
+        );
+        assert_eq!(
+            select_stream(&[def, orig], false).unwrap().url,
+            "https://orig"
+        );
     }
 
     #[cfg(windows)]
