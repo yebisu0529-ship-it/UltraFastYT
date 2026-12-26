@@ -215,6 +215,7 @@ By default, `install.ps1` adds a `Run` registry entry for the current user so Ul
 - `-Local` uses `target\release`. Use `-SourceDir <DIR>` to choose another build folder.
 - Other installer flags include `-Version`, `-InstallDir`, `-NoPath`, and `-NoDesktop`.
 - The installer verifies release ZIPs against `SHA256SUMS.txt`.
+- If the Windows update fails, the installer tries to restore the previous files. If it reports a registration failure, check PATH, shortcuts and registry entries before retrying. If it reports an incomplete rollback, keep the backups at the path in the error.
 
 **Uninstall**
 
@@ -243,7 +244,7 @@ bash install.sh --archive ./UltraFastYT-v0.2.2-x86_64-unknown-linux-gnu.tar.gz
 
 - `--local` uses the repository's `target/release`. Use `--local DIR` for a different build or extracted package directory.
 - Pick an archive for your OS and CPU. The installer verifies downloads against `SHA256SUMS.txt`.
-- Linux needs glibc 2.35 or later, as in Ubuntu 22.04 and Debian 12. The installer tells you if a library is missing. On Debian and Ubuntu, `sudo apt install libwebkit2gtk-4.1-0 libxkbcommon-x11-0` adds the usual ones. The tray icon also needs `libayatana-appindicator3-1`.
+- Linux needs glibc 2.35 or later, as in Ubuntu 22.04 and Debian 12. When `ldd` is available, the installer checks for missing glibc versions before replacing the executable and reports missing shared libraries. Without `ldd` it skips these checks. On Debian and Ubuntu, `sudo apt install libwebkit2gtk-4.1-0 libxkbcommon-x11-0` adds the usual libraries. The tray icon also needs `libayatana-appindicator3-1`.
 - Other installer flags include `--version`, `--install-dir`, `--musiconly`, `--no-startup`, and `--no-path`.
 - Open the app from `~/Applications` on macOS or the applications menu on Linux. CLI shims go in `~/.local/bin` by default (`rytm` and, in the full build, `ryt`).
 
@@ -341,7 +342,7 @@ The first command builds both axes. The second builds Music only.
 
 ## Keyboard shortcuts
 
-In the native macOS app, use `Cmd` in place of `Ctrl` for search, Copilot, the queue filter, glass mode, Talk translation, and timestamped links. In Web Music, `F` toggles fullscreen and `Shift+F` opens the mini player.
+In the native macOS app, you can also use `Cmd` in place of `Ctrl` for the Command Palette, Copilot, the queue filter, glass mode, Talk translation, and timestamped links. In Web Music, `F` toggles fullscreen and `Shift+F` opens the mini player.
 
 | Key | Action |
 | --- | --- |
@@ -350,8 +351,10 @@ In the native macOS app, use `Cmd` in place of `Ctrl` for search, Copilot, the q
 | `Ctrl+F` | Find in queue |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous search filter (native) |
 | `Alt+←` / `Alt+→`, mouse Back / Forward buttons | Previous / next page (native). `Cmd+[` / `Cmd+]` also work on macOS. |
-| `Shift+P` / `Shift+N` | Previous / next track (Music) |
-| `Ctrl+Shift+G` | Cycle glass mode (Standard → Clear Glass → Dark Glass) |
+| `Shift+P` / `Shift+N` | Previous / next track in Music or previous / next video in Cinema |
+| `←` / `→` | Seek back / forward 5 seconds in Cinema (native and Web) and native Music, or 10 seconds in Web Music |
+| `Ctrl+←` / `Ctrl+→` | Previous / next chapter in Cinema. On macOS, use `Option+←` / `Option+→` instead. |
+| `Ctrl+Shift+G` | Cycle glass mode in the native app (Standard → Clear Glass → Dark Glass). On macOS, `Cmd+Shift+G` also works. |
 | `Ctrl+Shift+C` | Copy link at current playback time |
 | `Ctrl+J` / `Cmd+J` | Toggle AI Copilot Drawer |
 | `M` | Mute |
@@ -362,7 +365,7 @@ In the native macOS app, use `Cmd` in place of `Ctrl` for search, Copilot, the q
 | `Ctrl+Shift+L` | Toggle Talk translation in Cinema |
 | `E` | EQ Studio (Music) |
 | `Q` | Show or hide the queue |
-| `J` / `K` / `Left` / `Right` | Seek -10s / Play-Pause / Seek -5s / +5s (Cinema) |
+| `J` / `K` | Seek back 10 seconds / play or pause (Cinema) |
 | `F` | Toggle fullscreen |
 | `Esc` | Close the top panel or exit fullscreen, theater, or focus mode |
 | `T` / `C` / `0-9` | Theater / Captions / Jump to 0–90% of the video |

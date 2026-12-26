@@ -215,6 +215,7 @@ Music 専用版をインストールする場合は `-MusicOnly` を指定しま
 - `-Local` は `target\release` を使用。別のビルドフォルダーは `-SourceDir <DIR>` で指定できます。
 - その他のオプションは `-Version`、`-InstallDir`、`-NoPath`、`-NoDesktop`。
 - リリースの ZIP は `SHA256SUMS.txt` で検証します。
+- Windows で更新が失敗すると、インストーラーは以前のファイルの復元を試みます。登録に失敗したときは、再実行前に PATH、ショートカット、レジストリを確認してください。復元が不完全なときは、エラーに表示された場所のバックアップを保管してください。
 
 **アンインストール**
 
@@ -243,7 +244,7 @@ bash install.sh --archive ./UltraFastYT-v0.2.2-x86_64-unknown-linux-gnu.tar.gz
 
 - `--local` はリポジトリの `target/release` を使用。ビルド先や展開済みパッケージは `--local DIR` で指定できます。
 - OS と CPU に合うアーカイブを選んでください。ダウンロードしたファイルは `SHA256SUMS.txt` で検証します。
-- Linux では glibc 2.35 以降が必要です（Ubuntu 22.04 や Debian 12 以降）。ライブラリが足りないときは、インストーラーが知らせます。Debian / Ubuntu では、たいてい `sudo apt install libwebkit2gtk-4.1-0 libxkbcommon-x11-0` でそろいます。トレイアイコンには `libayatana-appindicator3-1` も必要です。
+- Linux では glibc 2.35 以降が必要です（Ubuntu 22.04 や Debian 12 以降）。`ldd` がある場合は、実行ファイルの交換前に必要な glibc の版を確認し、不足している共有ライブラリも知らせます。`ldd` がない場合は両方の検査を省略します。Debian / Ubuntu では、たいてい `sudo apt install libwebkit2gtk-4.1-0 libxkbcommon-x11-0` でそろいます。トレイアイコンには `libayatana-appindicator3-1` も必要です。
 - その他のオプションは `--version`、`--install-dir`、`--musiconly`、`--no-startup`、`--no-path`。
 - macOS は `~/Applications`、Linux はアプリケーションメニューから起動できます。CLI の起動用スクリプトは既定で `~/.local/bin` に入ります（`rytm` と、両軸版の `ryt`）。
 
@@ -341,7 +342,7 @@ cargo build --release --no-default-features --features desktop -p rytm-app --bin
 
 ## キーボードショートカット
 
-macOSのネイティブ版では、検索、Copilot、キュー内検索、ガラス切替、トーク翻訳、時刻付きリンクのコピーに `Cmd` も使えます。Web版の音楽画面では `F` で全画面表示、`Shift+F` でミニプレイヤーを切り替えます。
+macOSのネイティブ版では、コマンドパレット、Copilot、キュー内検索、ガラス切替、トーク翻訳、時刻付きリンクのコピーで `Ctrl` の代わりに `Cmd` も使えます。Web版の音楽画面では `F` で全画面表示、`Shift+F` でミニプレイヤーを切り替えます。
 
 | キー | 操作 |
 | --- | --- |
@@ -350,8 +351,10 @@ macOSのネイティブ版では、検索、Copilot、キュー内検索、ガ�
 | `Ctrl+F` | 再生キュー内を検索 |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 検索の絞り込みを次へ / 前へ（ネイティブ版） |
 | `Alt+←` / `Alt+→`、マウスの戻る・進むボタン | 前・次のページ（ネイティブ版）。macOS では `Cmd+[` / `Cmd+]` も使えます。 |
-| `Shift+P` / `Shift+N` | 前の曲 / 次の曲（音楽） |
-| `Ctrl+Shift+G` | ガラスモードを切り替える（標準 → クリアガラス → ダークガラス） |
+| `Shift+P` / `Shift+N` | 音楽では前の曲 / 次の曲、シネマでは前の動画 / 次の動画 |
+| `←` / `→` | 戻る / 進む。シネマ（両版）とネイティブ版の音楽では5秒、Web版の音楽では10秒 |
+| `Ctrl+←` / `Ctrl+→` | 前のチャプター / 次のチャプター（シネマ）。macOSでは `Option+←` / `Option+→` を使います。 |
+| `Ctrl+Shift+G` | ネイティブ版でガラスモードを切り替える（標準 → クリアガラス → ダークガラス）。macOSでは `Cmd+Shift+G` も使えます。 |
 | `Ctrl+Shift+C` | 現在の再生位置のリンクをコピー |
 | `Ctrl+J` / `Cmd+J` | AI Copilot のドロワーを開閉 |
 | `M` | ミュート |
@@ -362,7 +365,7 @@ macOSのネイティブ版では、検索、Copilot、キュー内検索、ガ�
 | `Ctrl+Shift+L` | トーク翻訳を切り替える（シネマ） |
 | `E` | EQ Studio (Music) |
 | `Q` | 再生キューを開く・閉じる |
-| `J` / `K` / `Left` / `Right` | 10秒戻る / 再生・一時停止 / 5秒戻る / 5秒進む (シネマ) |
+| `J` / `K` | 10秒戻る / 再生・一時停止（シネマ） |
 | `F` | 全画面表示を切り替え |
 | `Esc` | 手前のパネルを閉じる、または全画面・シアター・集中モードを終了 |
 | `T` / `C` / `0-9` | シアター / 字幕 / 動画の0〜90％の位置へ移動 |

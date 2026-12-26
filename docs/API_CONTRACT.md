@@ -243,7 +243,8 @@ Endpoints:
 
 ## AI Copilot, Credentials & Browser-Use Bridge
 Provider settings (`AiProviderSettings`):
-- `provider`: `"openai_oauth" | "openai_api" | "openrouter" | "gemini_api" | "anthropic_api" | "ollama" | "custom_openai_compatible"`
+- `provider` (`AiProviderKind`): `"codex_cli" | "openai_oauth" | "openai_api" | "openrouter" | "gemini_api" | "anthropic_api" | "ollama" | "custom_openai_compatible"`
+  - For Codex CLI, the configuration accepts `"codex"` as an input alias and returns `"codex_cli"`.
 - `model`: `String`
 - `base_url`: `Option<String>` (optional override; required for `custom_openai_compatible`, defaults to `http://127.0.0.1:11434/v1` for `ollama`)
 - `oauth_client_id`: `Option<String>` (required for `openai_oauth` PKCE)
