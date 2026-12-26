@@ -81,6 +81,8 @@ const HTTP_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 /// Minimum HTTP Range chunk size before falling back to URL refresh on 403 (256 KiB).
 const HTTP_MIN_ADAPTIVE_CHUNK_SIZE: usize = 256 * 1024;
 const HTTP_RANGE_TIMEOUT: Duration = Duration::from_secs(20);
+// reqwest blocking 0.12 applies the client timeout separately to send and each Read.
+const FFMPEG_HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum cached HTTP Range chunks (16 * 2 MiB = 32 MiB).
 const HTTP_MAX_CACHED_CHUNKS: usize = 16;
 /// Maximum full response size buffered when an HTTP origin ignores `Range`.
@@ -180,22 +182,18 @@ struct HttpSharedState {
 }
 
 fn build_audio_http_clients(
-    request_timeout: Option<Duration>,
+    request_timeout: Duration,
 ) -> (
     Result<reqwest::blocking::Client, String>,
     Result<reqwest::blocking::Client, String>,
 ) {
     let apply_common = |builder: reqwest::blocking::ClientBuilder| {
-        let b = builder
+        builder
             .connect_timeout(Duration::from_secs(10))
             .tcp_keepalive(Duration::from_secs(15))
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none());
-        if let Some(timeout) = request_timeout {
-            b.timeout(timeout)
-        } else {
-            b
-        }
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(request_timeout)
     };
     let public_client = apply_common(
         reqwest::blocking::Client::builder().dns_resolver(Arc::new(PublicAudioDnsResolver)),
@@ -366,11 +364,18 @@ fn send_guarded_audio_request(
     raw_url: &str,
     user_agent: &str,
     range_header: Option<&str>,
+    stop: &AtomicBool,
 ) -> std::io::Result<reqwest::blocking::Response> {
     let mut current = reqwest::Url::parse(raw_url)
         .map_err(|e| std::io::Error::new(ErrorKind::InvalidInput, format!("invalid audio URL: {e}")))?;
 
     for hop in 0..=10 {
+        if stop.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                ErrorKind::Interrupted,
+                "audio request stopped",
+            ));
+        }
         validate_audio_url(&current, allowed_origin, allow_loopback_for_tests)?;
         let use_allowed_client =
             allow_loopback_for_tests || audio_origin_matches(&current, allowed_origin);
@@ -444,6 +449,7 @@ fn send_guarded_audio_get(
         raw_url,
         user_agent,
         Some(range_header),
+        &shared.stop_flag,
     )
 }
 
@@ -962,7 +968,7 @@ impl HttpRangeMediaSource {
         allowed_origin: Option<String>,
     ) -> Result<Self, AudioError> {
         let (public_client, allowed_origin_client) =
-            build_audio_http_clients(Some(HTTP_RANGE_TIMEOUT));
+            build_audio_http_clients(HTTP_RANGE_TIMEOUT);
 
         let shared = Arc::new(HttpSharedState {
             public_client,
@@ -2073,7 +2079,9 @@ impl SymphoniaSource {
 /// An `ffmpeg` child-process PCM source (`f32le` stereo at the target rate).
 struct FfmpegPcmSource {
     exe: PathBuf,
-    child: Option<Child>,
+    child: Option<Arc<Mutex<Child>>>,
+    tap: Option<std::sync::Weak<crate::gapless::SourceTap>>,
+    http_error: Arc<Mutex<Option<String>>>,
     stdout: Option<BufReader<ChildStdout>>,
     pump_stop: Arc<std::sync::atomic::AtomicBool>,
     byte_scratch: Vec<u8>,
@@ -2275,6 +2283,141 @@ fn header_clean(value: &str) -> bool {
     !value.contains('\r') && !value.contains('\n')
 }
 
+fn bridge_response_head(resp: &reqwest::blocking::Response) -> Vec<u8> {
+    let status = resp.status();
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\n",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or("OK")
+    );
+    let mut has_accept_ranges = false;
+    for name in [
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::CONTENT_LENGTH,
+        reqwest::header::CONTENT_RANGE,
+        reqwest::header::ACCEPT_RANGES,
+    ] {
+        if let Some(val) = resp.headers().get(&name).and_then(|v| v.to_str().ok())
+            && header_clean(val)
+        {
+            if name == reqwest::header::ACCEPT_RANGES {
+                has_accept_ranges = true;
+            }
+            head.push_str(&format!("{}: {}\r\n", name.as_str(), val));
+        }
+    }
+    if !has_accept_ranges {
+        head.push_str("Accept-Ranges: bytes\r\n");
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    head.into_bytes()
+}
+
+type AudioClients = (
+    Result<reqwest::blocking::Client, String>,
+    Result<reqwest::blocking::Client, String>,
+);
+
+struct FfmpegHttpRequest {
+    clients: AudioClients,
+    allowed_origin: Option<String>,
+    allow_loopback_for_tests: bool,
+    method: reqwest::Method,
+    url: String,
+    user_agent: String,
+    range: Option<String>,
+}
+
+impl FfmpegHttpRequest {
+    fn forward(
+        self,
+        output: &mut impl Write,
+        bridge: bool,
+        stop: &Arc<AtomicBool>,
+    ) -> std::io::Result<()> {
+        // Keep blocking reqwest calls off the thread owning the FFmpeg socket or stdin.
+        // A rendezvous preserves backpressure and releases the reader on disconnect.
+        let (tx, rx) = mpsc::sync_channel(0);
+        let reader_stop = Arc::clone(stop);
+        std::thread::Builder::new()
+            .name("ffmpeg-http-read".into())
+            .spawn(move || {
+                let result = self.read_into(&tx, bridge, &reader_stop);
+                if let Err(e) = result {
+                    let _ = tx.send(Err(e));
+                }
+            })?;
+
+        let mut started = false;
+        while !stop.load(Ordering::Acquire) {
+            let chunk = match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(chunk) => chunk,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            match chunk {
+                Ok(bytes) => {
+                    started = true;
+                    if output.write_all(&bytes).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if bridge && !started {
+                        let _ = output.write_all(
+                            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_into(
+        self,
+        tx: &mpsc::SyncSender<std::io::Result<Vec<u8>>>,
+        bridge: bool,
+        stop: &AtomicBool,
+    ) -> std::io::Result<()> {
+        let mut resp = send_guarded_audio_request(
+            &self.clients.0,
+            &self.clients.1,
+            self.allowed_origin.as_deref(),
+            self.allow_loopback_for_tests,
+            self.method.clone(),
+            &self.url,
+            &self.user_agent,
+            self.range.as_deref(),
+            stop,
+        )?;
+        if bridge {
+            if tx.send(Ok(bridge_response_head(&resp))).is_err()
+                || self.method == reqwest::Method::HEAD
+            {
+                return Ok(());
+            }
+        } else if !resp.status().is_success() {
+            return Err(std::io::Error::other(format!(
+                "http status {}",
+                resp.status().as_u16()
+            )));
+        }
+        let mut buf = [0_u8; 64 * 1024];
+        while !stop.load(Ordering::Acquire) {
+            let n = resp.read(&mut buf)?;
+            if n == 0 || tx.send(Ok(buf[..n].to_vec())).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_bridge_connection(
     mut stream: TcpStream,
@@ -2283,12 +2426,9 @@ fn handle_bridge_connection(
     user_agent: &str,
     allowed_origin: Option<&str>,
     allow_loopback_for_tests: bool,
-    clients: &(
-        Result<reqwest::blocking::Client, String>,
-        Result<reqwest::blocking::Client, String>,
-    ),
-    stop_flag: &AtomicBool,
-    stderr_tail: &Mutex<String>,
+    clients: &AudioClients,
+    stop_flag: &Arc<AtomicBool>,
+    http_error: &Mutex<Option<String>>,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -2342,79 +2482,20 @@ fn handle_bridge_connection(
         return;
     }
 
-    let resp = send_guarded_audio_request(
-        &clients.0,
-        &clients.1,
-        allowed_origin,
+    let request = FfmpegHttpRequest {
+        clients: clients.clone(),
+        allowed_origin: allowed_origin.map(str::to_owned),
         allow_loopback_for_tests,
-        method.clone(),
-        target_url,
-        user_agent,
-        range_hdr.as_deref(),
-    );
-    let mut resp = match resp {
-        Ok(r) => r,
-        Err(e) => {
-            let mut tail = stderr_tail.lock().unwrap_or_else(|p| p.into_inner());
-            tail.push_str(&format!("\nhttp bridge error: {e}\n"));
-            let _ = stream.write_all(
-                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
-            return;
-        }
+        method,
+        url: target_url.to_owned(),
+        user_agent: user_agent.to_owned(),
+        range: range_hdr,
     };
-
-    let status = resp.status();
-    let mut head = format!(
-        "HTTP/1.1 {} {}\r\n",
-        status.as_u16(),
-        status.canonical_reason().unwrap_or("OK")
-    );
-    let mut has_accept_ranges = false;
-    for name in [
-        reqwest::header::CONTENT_TYPE,
-        reqwest::header::CONTENT_LENGTH,
-        reqwest::header::CONTENT_RANGE,
-        reqwest::header::ACCEPT_RANGES,
-    ] {
-        if let Some(val) = resp.headers().get(&name).and_then(|v| v.to_str().ok())
-            && header_clean(val)
-        {
-            if name == reqwest::header::ACCEPT_RANGES {
-                has_accept_ranges = true;
-            }
-            head.push_str(&format!("{}: {}\r\n", name.as_str(), val));
-        }
-    }
-    if !has_accept_ranges {
-        head.push_str("Accept-Ranges: bytes\r\n");
-    }
-    head.push_str("Connection: close\r\n\r\n");
-    if stream.write_all(head.as_bytes()).is_err() {
-        return;
-    }
-    if method == reqwest::Method::HEAD {
-        return;
-    }
-
-    let mut buf = [0_u8; 64 * 1024];
-    loop {
-        if stop_flag.load(Ordering::Acquire) {
-            break;
-        }
-        match resp.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if stream.write_all(&buf[..n]).is_err() {
-                    break;
-                }
-            }
-            Err(e) => {
-                let mut tail = stderr_tail.lock().unwrap_or_else(|p| p.into_inner());
-                tail.push_str(&format!("\nhttp bridge read: {e}\n"));
-                break;
-            }
-        }
+    if let Err(e) = request.forward(&mut stream, true, stop_flag)
+        && !stop_flag.load(Ordering::Acquire)
+    {
+        *http_error.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(format!("http bridge error: {e}"));
     }
 }
 
@@ -2424,7 +2505,7 @@ fn start_guarded_http_bridge(
     allowed_origin: Option<String>,
     allow_loopback_for_tests: bool,
     stop_flag: Arc<AtomicBool>,
-    stderr_tail: Arc<Mutex<String>>,
+    http_error: Arc<Mutex<Option<String>>>,
 ) -> Result<String, AudioError> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .map_err(|e| AudioError::Ffmpeg(format!("http bridge bind: {e}")))?;
@@ -2437,7 +2518,7 @@ fn start_guarded_http_bridge(
         .port();
     let token_path = generate_bridge_token_path();
     let bridge_url = format!("http://127.0.0.1:{port}{token_path}");
-    let clients = Arc::new(build_audio_http_clients(None));
+    let clients = Arc::new(build_audio_http_clients(FFMPEG_HTTP_IDLE_TIMEOUT));
 
     std::thread::Builder::new()
         .name("ffmpeg-http-bridge".into())
@@ -2451,7 +2532,7 @@ fn start_guarded_http_bridge(
                         let allowed_origin = allowed_origin.clone();
                         let clients = Arc::clone(&clients);
                         let stop_flag = Arc::clone(&stop_flag);
-                        let stderr_tail = Arc::clone(&stderr_tail);
+                        let http_error = Arc::clone(&http_error);
                         let _ = std::thread::Builder::new()
                             .name("ffmpeg-bridge-conn".into())
                             .spawn(move || {
@@ -2464,7 +2545,7 @@ fn start_guarded_http_bridge(
                                     allow_loopback_for_tests,
                                     &clients,
                                     &stop_flag,
-                                    &stderr_tail,
+                                    &http_error,
                                 );
                             });
                     }
@@ -2492,6 +2573,7 @@ fn hide_ffmpeg_window(_cmd: &mut Command) {}
 /// A freshly spawned ffmpeg process with its PCM stdout and stderr capture.
 struct SpawnedFfmpeg {
     child: Child,
+    http_error: Arc<Mutex<Option<String>>>,
     stdout: BufReader<ChildStdout>,
     stderr_tail: Arc<Mutex<String>>,
     stderr_reader: JoinHandle<()>,
@@ -2512,6 +2594,7 @@ fn spawn_ffmpeg(
 ) -> Result<SpawnedFfmpeg, AudioError> {
     let stderr_tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let pump_stop = Arc::new(AtomicBool::new(false));
+    let http_error = Arc::new(Mutex::new(None));
     let seek = ss_ms.map(|ms| format!("{:.3}", ms as f64 / 1000.0));
 
     let piped_url = matches!(input_kind, FfmpegInput::HttpPipe { .. });
@@ -2527,7 +2610,7 @@ fn spawn_ffmpeg(
             allowed_origin.clone(),
             *allow_loopback_for_tests,
             Arc::clone(&pump_stop),
-            Arc::clone(&stderr_tail),
+            Arc::clone(&http_error),
         )?)
     } else {
         None
@@ -2569,6 +2652,19 @@ fn spawn_ffmpeg(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    let idle_timeout = FFMPEG_HTTP_IDLE_TIMEOUT;
+    #[cfg(test)]
+    let idle_timeout = if std::env::current_exe().as_deref().ok() == Some(exe) {
+        cmd = Command::new(exe);
+        cmd.args(["--exact", "decoder::tests::mock_pcm_child", "--nocapture"])
+            .env("RYTM_MOCK_PCM_CHILD", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        Duration::from_millis(700)
+    } else {
+        idle_timeout
+    };
     hide_ffmpeg_window(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
@@ -2623,53 +2719,25 @@ fn spawn_ffmpeg(
             let allowed_origin = allowed_origin.clone();
             let allow_loopback_for_tests = *allow_loopback_for_tests;
             let stop_flag = Arc::clone(&pump_stop);
-            let tail_for_http = Arc::clone(&stderr_tail);
+            let http_error = Arc::clone(&http_error);
             if let Err(e) = std::thread::Builder::new()
                 .name("ffmpeg-http-pump".into())
                 .spawn(move || {
-                    let (public_client, allowed_origin_client) = build_audio_http_clients(None);
-                    let resp = send_guarded_audio_request(
-                        &public_client,
-                        &allowed_origin_client,
-                        allowed_origin.as_deref(),
+                    let request = FfmpegHttpRequest {
+                        clients: build_audio_http_clients(idle_timeout),
+                        allowed_origin,
                         allow_loopback_for_tests,
-                        reqwest::Method::GET,
-                        &url_copy,
-                        &user_agent,
-                        None,
-                    );
-                    match resp {
-                        Ok(mut r) if r.status().is_success() => {
-                            let mut buf = [0_u8; 64 * 1024];
-                            loop {
-                                if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
-                                    break;
-                                }
-                                match r.read(&mut buf) {
-                                    Ok(0) => break,
-                                    Ok(n) => {
-                                        if stdin_pipe.write_all(&buf[..n]).is_err() {
-                                            break;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let mut t = tail_for_http.lock().unwrap_or_else(|p| p.into_inner());
-                                        t.push_str(&format!("\nhttp pump read: {e}\n"));
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        Ok(r) => {
-                            let mut t = tail_for_http.lock().unwrap_or_else(|p| p.into_inner());
-                            t.push_str(&format!("\nhttp status {}\n", r.status().as_u16()));
-                        }
-                        Err(e) => {
-                            let mut t = tail_for_http.lock().unwrap_or_else(|p| p.into_inner());
-                            t.push_str(&format!("\nhttp connect: {e}\n"));
-                        }
+                        method: reqwest::Method::GET,
+                        url: url_copy,
+                        user_agent,
+                        range: None,
+                    };
+                    if let Err(e) = request.forward(&mut stdin_pipe, false, &stop_flag)
+                        && !stop_flag.load(Ordering::Acquire)
+                    {
+                        *http_error.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(format!("http pump error: {e}"));
                     }
-                    drop(stdin_pipe);
                 })
             {
                 pump_stop.store(true, Ordering::Release);
@@ -2682,6 +2750,7 @@ fn spawn_ffmpeg(
 
     Ok(SpawnedFfmpeg {
         child,
+        http_error,
         stdout: BufReader::with_capacity(FFMPEG_BLOCK_FRAMES * 2 * 4, stdout),
         stderr_tail,
         stderr_reader,
@@ -2765,10 +2834,22 @@ impl FfmpegPcmSource {
             }
             None => FfmpegInput::File,
         };
+        Self::start(exe, input, target_rate, ss_ms, input_kind)
+    }
+
+    fn start(
+        exe: PathBuf,
+        input: &str,
+        target_rate: u32,
+        ss_ms: Option<u64>,
+        input_kind: FfmpegInput,
+    ) -> Result<Self, AudioError> {
         let spawned = spawn_ffmpeg(&exe, input, target_rate, ss_ms, &input_kind)?;
         Ok(FfmpegPcmSource {
             exe,
-            child: Some(spawned.child),
+            child: Some(Arc::new(Mutex::new(spawned.child))),
+            tap: None,
+            http_error: spawned.http_error,
             stdout: Some(spawned.stdout),
             pump_stop: spawned.pump_stop,
             byte_scratch: vec![0; FFMPEG_BLOCK_FRAMES * 2 * 4],
@@ -2788,7 +2869,8 @@ impl FfmpegPcmSource {
     fn respawn(&mut self, ss_ms: Option<u64>) -> Result<(), AudioError> {
         self.kill();
         let spawned = spawn_ffmpeg(&self.exe, &self.input_desc, self.target_rate, ss_ms, &self.input_kind)?;
-        self.child = Some(spawned.child);
+        self.child = Some(Arc::new(Mutex::new(spawned.child)));
+        self.http_error = spawned.http_error;
         self.stdout = Some(spawned.stdout);
         self.pump_stop = spawned.pump_stop;
         self.stderr_tail = spawned.stderr_tail;
@@ -2796,6 +2878,32 @@ impl FfmpegPcmSource {
         self.start_ms = ss_ms.unwrap_or(0);
         self.total_bytes_read = 0;
         self.eof = false;
+        self.watch_tap()
+    }
+
+    fn watch_tap(&mut self) -> Result<(), AudioError> {
+        let (Some(tap), Some(child)) = (self.tap.clone(), self.child.as_ref()) else {
+            return Ok(());
+        };
+        let child = Arc::downgrade(child);
+        let stop = Arc::clone(&self.pump_stop);
+        std::thread::Builder::new()
+            .name("ffmpeg-cancel".into())
+            .spawn(move || {
+                while child.strong_count() > 0 {
+                    if tap.upgrade().is_none_or(|tap| {
+                        tap.is_cancelled() || tap.seek_req.lock().is_some()
+                    }) {
+                        stop.store(true, Ordering::Release);
+                        if let Some(child) = child.upgrade() {
+                            let _ = child.lock().unwrap_or_else(|p| p.into_inner()).kill();
+                        }
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+            .map_err(|e| AudioError::Ffmpeg(format!("cancel thread: {e}")))?;
         Ok(())
     }
 
@@ -2852,13 +2960,29 @@ impl FfmpegPcmSource {
 
         // EOF on stdout (0 bytes read this round): inspect child exit status.
         self.eof = true;
-        self.pump_stop
-            .store(true, std::sync::atomic::Ordering::Release);
-        let status = self.child.as_mut().and_then(|c| c.wait().ok());
-        let ok_exit = status.map(|s| s.success()).unwrap_or(false);
+        let cancelled = self.pump_stop.swap(true, Ordering::AcqRel);
+        let ok_exit = loop {
+            let Some(child) = &self.child else { break false };
+            let status = child.lock().unwrap_or_else(|p| p.into_inner()).try_wait();
+            match status {
+                Ok(Some(status)) => {
+                    self.child = None;
+                    break status.success();
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => break false,
+            }
+        };
         // Its last words may arrive after it has gone.
         if let Some(reader) = self.stderr_reader.take() {
             let _ = reader.join();
+        }
+        if cancelled {
+            return Ok(true);
+        }
+        let http_error = self.http_error.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(message) = http_error {
+            return Err(AudioError::Ffmpeg(message));
         }
         // It starts at any position, and where no audio is left it has nothing to complain about.
         let started_behind_the_audio = self.start_ms > 0 && self.last_stderr_line().is_none();
@@ -2873,6 +2997,7 @@ impl FfmpegPcmSource {
         self.pump_stop
             .store(true, std::sync::atomic::Ordering::Release);
         if let Some(child) = self.child.as_mut() {
+            let mut child = child.lock().unwrap_or_else(|p| p.into_inner());
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -2920,6 +3045,14 @@ fn format_decoded_codec(codec_name: &str, rate: u32, target_rate: u32) -> String
 }
 
 impl DecodedSource {
+    pub(crate) fn for_tap(mut self, tap: &Arc<crate::gapless::SourceTap>) -> Result<Self, AudioError> {
+        if let SourceKind::Ffmpeg(ff) = &mut self.kind {
+            ff.tap = Some(Arc::downgrade(tap));
+            ff.watch_tap()?;
+        }
+        Ok(self)
+    }
+
     /// Open a local file. Symphonia (with pure-Rust SIMD `rusty-opus` for Opus)
     /// is tried first; when unsupported, the ffmpeg fallback takes over.
     /// Missing files are reported as errors directly.
@@ -3382,6 +3515,47 @@ pub(crate) mod tests {
 
     const SR: u32 = 48_000;
 
+    #[test]
+    fn mock_pcm_child() {
+        if std::env::var_os("RYTM_MOCK_PCM_CHILD").is_none() {
+            return;
+        }
+        let mut input = std::io::stdin().lock();
+        let mut mode = [0];
+        input.read_exact(&mut mode).unwrap();
+        std::io::stdout().write_all(&[0; 65536]).unwrap();
+        std::io::stdout().flush().unwrap();
+        if mode[0] == b'h' {
+            std::thread::sleep(Duration::from_secs(8));
+        } else {
+            std::io::copy(&mut input, &mut std::io::sink()).unwrap();
+        }
+    }
+
+    pub(crate) fn mock_pcm_source(url: &str, rate: u32) -> Result<DecodedSource, AudioError> {
+        let ff = FfmpegPcmSource::start(
+            std::env::current_exe().unwrap(),
+            url,
+            rate,
+            None,
+            FfmpegInput::HttpPipe {
+                user_agent: HTTP_AUDIO_UA.into(),
+                allowed_origin: Some(url.into()),
+                allow_loopback_for_tests: true,
+            },
+        )?;
+        Ok(DecodedSource::wrap(
+            SourceKind::Ffmpeg(ff),
+            "pcm".into(),
+            rate,
+            2,
+            "f32".into(),
+            rate,
+            "mock pcm".into(),
+            0,
+        ))
+    }
+
     /// Write a 16-bit PCM WAV file with a sine at `freq`, stereo, `secs` long.
     fn write_sine_wav(path: &Path, freq: f32, rate: u32, secs: f32, amp: f32) -> std::io::Result<()> {
         let frames = (rate as f32 * secs) as usize;
@@ -3415,6 +3589,144 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join("rytm-audio-tests");
         let _ = std::fs::create_dir_all(&dir);
         dir.join(name)
+    }
+
+    fn ffmpeg_fixture(timeout: Duration) -> (TcpListener, FfmpegHttpRequest) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let request = FfmpegHttpRequest {
+            clients: build_audio_http_clients(timeout),
+            url: format!("{origin}/bytes"),
+            allowed_origin: Some(origin),
+            allow_loopback_for_tests: false,
+            method: reqwest::Method::GET,
+            user_agent: HTTP_AUDIO_UA.into(),
+            range: Some("bytes=0-3".into()),
+        };
+        (listener, request)
+    }
+
+    fn accept_ffmpeg_request(listener: TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("expected loopback request: {e}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        assert!(
+            String::from_utf8(request)
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("range: bytes=0-3")
+        );
+        socket
+    }
+
+    const PARTIAL: &[u8] =
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/4\r\n\r\na";
+
+    #[test]
+    fn ffmpeg_http_stop_releases_output_during_headers_and_body() {
+        for bridge in [false, true] {
+            for body in [false, true] {
+                let (listener, request) = ffmpeg_fixture(FFMPEG_HTTP_IDLE_TIMEOUT);
+                let stop = Arc::new(AtomicBool::new(false));
+                let worker_stop = Arc::clone(&stop);
+                let downstream = TcpListener::bind("127.0.0.1:0").unwrap();
+                let mut output = TcpStream::connect(downstream.local_addr().unwrap()).unwrap();
+                let (mut reader, _) = downstream.accept().unwrap();
+                reader
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let worker =
+                    std::thread::spawn(move || request.forward(&mut output, bridge, &worker_stop));
+                let mut server = accept_ffmpeg_request(listener);
+                if body {
+                    server.write_all(PARTIAL).unwrap();
+                    let mut reader = BufReader::new(&mut reader);
+                    if bridge {
+                        let headers: Vec<_> = reader
+                            .by_ref()
+                            .lines()
+                            .map(Result::unwrap)
+                            .take_while(|line| !line.is_empty())
+                            .collect();
+                        assert!(headers[0].starts_with("HTTP/1.1 206"));
+                        assert!(
+                            headers
+                                .iter()
+                                .any(|line| line == "content-range: bytes 0-3/4")
+                        );
+                    }
+                    let mut first = [0];
+                    reader.read_exact(&mut first).unwrap();
+                    assert_eq!(first, *b"a");
+                }
+                stop.store(true, Ordering::Release);
+                assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+                worker.join().unwrap().unwrap();
+                drop(server);
+            }
+        }
+    }
+
+    #[test]
+    fn ffmpeg_http_times_out_stalled_headers_and_body() {
+        for body in [false, true] {
+            let (listener, request) = ffmpeg_fixture(Duration::from_millis(400));
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let mut output = Vec::new();
+                let result = request.forward(&mut output, true, &Arc::new(AtomicBool::new(false)));
+                tx.send((result, output)).unwrap();
+            });
+            let mut server = accept_ffmpeg_request(listener);
+            if body {
+                server.write_all(PARTIAL).unwrap();
+            }
+            let (result, output) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(result.is_err());
+            if body {
+                assert!(output.ends_with(b"\r\n\r\na"));
+            } else {
+                assert!(output.starts_with(b"HTTP/1.1 502"));
+            }
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn ffmpeg_http_progress_resets_idle_deadline() {
+        let (listener, request) = ffmpeg_fixture(Duration::from_millis(600));
+        let server = std::thread::spawn(move || {
+            let mut socket = accept_ffmpeg_request(listener);
+            socket.write_all(PARTIAL).unwrap();
+            for byte in b"bcd" {
+                std::thread::sleep(Duration::from_millis(250));
+                socket.write_all(&[*byte]).unwrap();
+            }
+        });
+        let mut output = Vec::new();
+        request
+            .forward(&mut output, false, &Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(output, b"abcd");
     }
 
     #[test]
@@ -4265,7 +4577,7 @@ pub(crate) mod tests {
             );
             let _ = s.write_all(resp.as_bytes());
         });
-        let (public_c, allowed_c) = build_audio_http_clients(None);
+        let (public_c, allowed_c) = build_audio_http_clients(FFMPEG_HTTP_IDLE_TIMEOUT);
         let redir_res = send_guarded_audio_request(
             &public_c,
             &allowed_c,
@@ -4275,6 +4587,7 @@ pub(crate) mod tests {
             &format!("{src_origin}/redir"),
             HTTP_AUDIO_UA,
             None,
+            &AtomicBool::new(false),
         );
         assert!(redir_res.is_err());
         srv.join().unwrap();
@@ -4662,7 +4975,7 @@ pub(crate) mod tests {
             refresh_count.fetch_add(1, Ordering::Relaxed);
             None
         });
-        let (public_client, allowed_origin_client) = build_audio_http_clients(Some(HTTP_RANGE_TIMEOUT));
+        let (public_client, allowed_origin_client) = build_audio_http_clients(HTTP_RANGE_TIMEOUT);
         let shared = Arc::new(HttpSharedState {
             public_client,
             allowed_origin_client,
@@ -4738,7 +5051,7 @@ pub(crate) mod tests {
         });
 
         let (public_client, allowed_origin_client) =
-            build_audio_http_clients(Some(HTTP_RANGE_TIMEOUT));
+            build_audio_http_clients(HTTP_RANGE_TIMEOUT);
         let shared = Arc::new(HttpSharedState {
             public_client,
             allowed_origin_client,

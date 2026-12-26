@@ -101,6 +101,8 @@ pub fn volume_to_linear_gain(v: f32) -> f32 {
 /// What the engine should play.
 #[derive(Clone)]
 pub enum AudioInput {
+    #[cfg(test)]
+    MockPcm(String),
     /// A local audio file (Symphonia first, ffmpeg fallback).
     File(PathBuf),
     /// A remote/streaming URL, or a `file://` URL / plain local path.
@@ -120,6 +122,8 @@ impl fmt::Debug for AudioInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::File(p) => f.debug_tuple("File").field(p).finish(),
+            #[cfg(test)]
+            Self::MockPcm(_) => f.write_str("MockPcm"),
             Self::Url(u) => f.debug_tuple("Url").field(u).finish(),
             Self::UrlWithRefresh { url, .. } => f
                 .debug_struct("UrlWithRefresh")
@@ -140,6 +144,8 @@ impl fmt::Debug for AudioInput {
 impl AudioInput {
     fn validate(&self) -> Result<(), AudioError> {
         match self {
+            #[cfg(test)]
+            Self::MockPcm(_) => Ok(()),
             Self::File(path) => {
                 if path.is_file() {
                     Ok(())
@@ -164,6 +170,8 @@ impl AudioInput {
 
     fn open(self, output_rate: u32) -> Result<DecodedSource, AudioError> {
         match self {
+            #[cfg(test)]
+            Self::MockPcm(url) => crate::decoder::tests::mock_pcm_source(&url, output_rate),
             Self::File(path) => DecodedSource::open_file(&path, output_rate),
             Self::Url(url) => DecodedSource::open_url(&url, output_rate),
             Self::UrlWithRefresh { url, refresh } => {
@@ -703,8 +711,9 @@ impl Inner {
     fn compensated_position_ms(&self) -> u64 {
         let pos = self.current_position_ms();
         if self.status.load(Ordering::Acquire) == STATUS_PLAYING
-            && !self.headless.load(Ordering::Relaxed)
-            && self.clock_enabled.load(Ordering::Acquire)
+            && !self.headless.load(Ordering::Acquire)
+            && !self.output_switching.load(Ordering::Acquire)
+            && !self.clock_enabled.load(Ordering::Acquire)
         {
             let latency_ms = self.output_latency_ms.load(Ordering::Relaxed);
             let rate = bits_f32(self.rate_bits.load(Ordering::Relaxed));
@@ -930,7 +939,11 @@ fn render_stereo(inner: &Inner, stereo: &mut [f32]) -> usize {
                 || inner.peak_dirty.swap(false, Ordering::AcqRel)
             {
                 let raw_lkfs = f32::from_bits(inner.pending_lkfs_bits.load(Ordering::Relaxed));
-                let lkfs = if raw_lkfs.is_finite() { Some(raw_lkfs) } else { None };
+                let lkfs = if raw_lkfs.is_finite() {
+                    Some(raw_lkfs)
+                } else {
+                    None
+                };
                 let raw_peak = f32::from_bits(inner.pending_peak_bits.load(Ordering::Relaxed));
                 let peak = (raw_peak.is_finite() && raw_peak > 0.0).then_some(raw_peak);
                 eq_proc.set_track_loudness_with_peak(lkfs, peak);
@@ -1107,7 +1120,9 @@ fn apply_output_gain_and_sleep_fade(inner: &Inner, stereo: &mut [f32], played: u
             stereo[f * STEREO + 1] *= g;
         }
         if resume_active {
-            let next_pos = resume_pos.saturating_add(active_frames as u32).min(resume_total);
+            let next_pos = resume_pos
+                .saturating_add(active_frames as u32)
+                .min(resume_total);
             inner.resume_fade_pos.store(next_pos, Ordering::Release);
         }
         if (target_base - cur_base).abs() <= 1e-6 {
@@ -1234,7 +1249,7 @@ fn decoder_thread(
     start_ms: u64,
 ) {
     let my_generation = tap.generation;
-    let mut decoded = match source.open(output_rate) {
+    let mut decoded = match source.open(output_rate).and_then(|src| src.for_tap(&tap)) {
         Ok(src) => src,
         Err(e) => {
             tracing::warn!(error = %e, "failed to open audio source");
@@ -1274,7 +1289,9 @@ fn decoder_thread(
         let peak = decoded.track_peak();
         tap.set_track_peak(peak);
         if let Some(p) = peak {
-            inner.pending_peak_bits.store(p.to_bits(), Ordering::Relaxed);
+            inner
+                .pending_peak_bits
+                .store(p.to_bits(), Ordering::Relaxed);
             inner.peak_dirty.store(true, Ordering::Release);
         }
         let container_lkfs = decoded.track_lkfs();
@@ -1282,7 +1299,9 @@ fn decoder_thread(
             tap.set_track_lkfs_if_unset(Some(lkfs));
             let existing = f32::from_bits(inner.pending_lkfs_bits.load(Ordering::Relaxed));
             if !existing.is_finite() {
-                inner.pending_lkfs_bits.store(lkfs.to_bits(), Ordering::Relaxed);
+                inner
+                    .pending_lkfs_bits
+                    .store(lkfs.to_bits(), Ordering::Relaxed);
                 inner.lkfs_dirty.store(true, Ordering::Release);
                 inner.telemetry.set_track_lkfs(Some(lkfs));
             }
@@ -1651,7 +1670,7 @@ struct SharedOutput {
     name: String,
     format: String,
     backend: String,
-    stream: cpal::Stream,
+    stream: Option<cpal::Stream>,
 }
 
 /// Open a cpal shared output stream for `device_id` (or default device if `None`).
@@ -1736,7 +1755,7 @@ fn open_cpal_output_stream(
         name: resolved_name,
         format: fmt_label,
         backend: shared_backend,
-        stream,
+        stream: Some(stream),
     })
 }
 
@@ -2088,11 +2107,12 @@ impl AudioEngine {
         self.inner.register_advice_tap(&tap);
         let inner = Arc::downgrade(&self.inner);
         let for_seek = inner.clone();
+        let decoder_tap = Arc::clone(&tap);
         let result = spawn_standby_predecoder_with_hooks(
             tap,
             output_rate,
             Arc::clone(&self.inner.standby_generation),
-            move || source.open(output_rate),
+            move || source.open(output_rate)?.for_tap(&decoder_tap),
             Some(Arc::new(move |tap, message| {
                 if let Some(inner) = inner.upgrade() {
                     inner.report_active_tap_error(tap, message);
@@ -2185,7 +2205,9 @@ impl AudioEngine {
             {
                 self.inner.resume_fade_total.store(0, Ordering::Release);
                 self.inner.pause_fade_pos.store(0, Ordering::Release);
-                self.inner.pause_fade_total.store(fade_frames, Ordering::Release);
+                self.inner
+                    .pause_fade_total
+                    .store(fade_frames, Ordering::Release);
                 break;
             }
         }
@@ -2211,7 +2233,9 @@ impl AudioEngine {
         {
             self.inner.pause_fade_total.store(0, Ordering::Release);
             self.inner.resume_fade_pos.store(0, Ordering::Release);
-            self.inner.resume_fade_total.store(fade_frames, Ordering::Release);
+            self.inner
+                .resume_fade_total
+                .store(fade_frames, Ordering::Release);
         }
         if let Some(act) = self.inner.pipeline.lock().gapless.active() {
             act.notify_pump();
@@ -2387,9 +2411,10 @@ impl AudioEngine {
         self.inner
             .pending_lkfs_bits
             .store(cleaned.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
-        self.inner
-            .pending_peak_bits
-            .store(cleaned_peak.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
+        self.inner.pending_peak_bits.store(
+            cleaned_peak.unwrap_or(f32::NAN).to_bits(),
+            Ordering::Relaxed,
+        );
         self.inner.lkfs_dirty.store(true, Ordering::Release);
         self.inner.peak_dirty.store(true, Ordering::Release);
         self.inner.telemetry.set_track_lkfs(cleaned);
@@ -3073,7 +3098,7 @@ impl AudioEngine {
         *self.inner.shared_backend_label.write() = output.backend;
         self.inner.headless.store(false, Ordering::Release);
         *self.inner.stream_error.lock() = None;
-        *stream = Some(output.stream);
+        *stream = output.stream;
         self.inner.output_switching.store(false, Ordering::Release);
         output.name
     }
@@ -3130,10 +3155,7 @@ impl AudioEngine {
             } else {
                 None
             };
-            let capture_epoch = inner
-                .waveform_capture_epoch
-                .fetch_add(1, Ordering::AcqRel)
-                + 1;
+            let capture_epoch = inner.waveform_capture_epoch.fetch_add(1, Ordering::AcqRel) + 1;
             let tap = SourceTap::new_with_input(
                 ring_samples,
                 previous.duration_hint_ms,
@@ -3157,6 +3179,12 @@ impl AudioEngine {
             tap.inherit_tonal_balance(&previous);
             *inner.codec_info.write() = tap.input_label.clone();
             pipe.gapless.set_active(Some(Arc::clone(&tap)));
+            let _ = inner.status.compare_exchange(
+                STATUS_PLAYING,
+                STATUS_LOADING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
             if let Err(error) = self.spawn_active_decoder(tap, source, new_rate, position) {
                 inner.stop_on_error(&mut pipe, error.to_string());
                 pipe.gapless.set_active(None);
@@ -3297,7 +3325,10 @@ impl AudioEngine {
 
     /// Register (or clear) a callback invoked from decoder threads at most once
     /// every 250 ms whenever the active source's captured waveform advances.
-    pub fn set_waveform_callback(&self, cb: Option<Arc<dyn Fn(LiveWaveformSnapshot) + Send + Sync>>) {
+    pub fn set_waveform_callback(
+        &self,
+        cb: Option<Arc<dyn Fn(LiveWaveformSnapshot) + Send + Sync>>,
+    ) {
         *self.inner.waveform_callback.write() = cb;
     }
 
@@ -3419,6 +3450,7 @@ mod tests {
     fn manually_clocked_engine() -> AudioEngine {
         let engine = AudioEngine::new();
         engine.inner.clock_enabled.store(false, Ordering::Release);
+        engine.inner.output_latency_ms.store(0, Ordering::Relaxed);
         *engine.inner.stream.lock() = None;
         engine
     }
@@ -3634,7 +3666,11 @@ mod tests {
         let position = position_of(&engine);
         engine.change_output_rate(old_rate);
         assert_eq!(position_of(&engine), position);
-        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Playing);
+        assert!(wait_for_status(
+            &engine,
+            PlaybackStatus::Playing,
+            Duration::from_secs(3),
+        ));
         engine.stop();
         for path in [first, active, standby] {
             let _ = std::fs::remove_file(path);
@@ -3940,6 +3976,96 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    fn mock_pipe() -> (std::net::TcpListener, AudioInput) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        (listener, AudioInput::MockPcm(url))
+    }
+
+    fn mock_response(listener: &std::net::TcpListener, mode: u8) -> std::net::TcpStream {
+        use std::io::Read;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("mock FFmpeg request missing: {e}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        let length = if mode == b'h' { 1024 } else { 2 };
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n").unwrap();
+        socket.write_all(&[mode]).unwrap();
+        socket
+    }
+
+    fn await_pcm_condition(mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !done() {
+            assert!(Instant::now() < deadline, "PCM decoder did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn ffmpeg_blocked_pcm_seek_switch_and_stop_interrupt_only_the_old_child() {
+        let engine = AudioEngine::without_output();
+        let (listener, input) = mock_pipe();
+        engine.play_source(input.clone(), 0, String::new()).unwrap();
+        let active = || Arc::clone(engine.inner.pipeline.lock().gapless.active().unwrap());
+        let blocked = || {
+            let mut socket = mock_response(&listener, b'h');
+            await_pcm_condition(|| active().ring.len() > 15_000);
+            for _ in 0..3 {
+                std::thread::sleep(Duration::from_millis(20));
+                socket.write_all(b"x").unwrap();
+            }
+            socket
+        };
+        let _first = blocked();
+        assert_eq!(engine.seek_ms(100), MediaSeekResult::Applied);
+        let _second = blocked();
+        let old = Arc::downgrade(&active());
+        engine.play_source(input, 0, String::new()).unwrap();
+        let _third = blocked();
+        await_pcm_condition(|| old.upgrade().is_none() && active().ready.load(Ordering::Acquire));
+        let last = Arc::downgrade(&active());
+        engine.stop();
+        await_pcm_condition(|| last.upgrade().is_none());
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Stopped);
+    }
+
+    #[test]
+    fn ffmpeg_pcm_clean_exit_distinguishes_timeout_from_complete_body() {
+        for complete in [false, true] {
+            let engine = AudioEngine::without_output();
+            let (listener, input) = mock_pipe();
+            engine.play_source(input, 0, String::new()).unwrap();
+            let mut socket = mock_response(&listener, b'p');
+            let tap = Arc::clone(engine.inner.pipeline.lock().gapless.active().unwrap());
+            await_pcm_condition(|| tap.has_buffered_frames());
+            if complete {
+                socket.write_all(b"x").unwrap();
+                await_pcm_condition(|| tap.eof.load(Ordering::Acquire));
+                assert!(!matches!(engine.snapshot_metrics().status, PlaybackStatus::Error(_)));
+            } else {
+                assert!(matches!(wait_for_error(&engine).status,
+                    PlaybackStatus::Error(message) if message.contains("http pump error")));
+            }
+            engine.stop();
+        }
+    }
+
     fn wait_for_error(engine: &AudioEngine) -> AudioMetrics {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
@@ -4189,7 +4315,10 @@ mod tests {
                     )
                 });
                 let refused = engine.snapshot_metrics();
-                assert!(matches!(refused.status, PlaybackStatus::Error(_)), "{refused:?}");
+                assert!(
+                    matches!(refused.status, PlaybackStatus::Error(_)),
+                    "{refused:?}"
+                );
                 assert_eq!(refused.raw_position_ms, 4_000);
             }
             engine.stop();
@@ -4959,16 +5088,16 @@ mod tests {
 
     #[test]
     fn output_latency_compensation_applies_to_live_playing_only() {
-        let engine = manually_clocked_engine();
-        engine.inner.clock_enabled.store(true, Ordering::Release);
-        engine.inner.headless.store(false, Ordering::Release);
-        engine.inner.output_latency_ms.store(35, Ordering::Relaxed);
-        engine.inner.output_rate.store(48_000, Ordering::Relaxed);
+        let engine = simulated_live_engine(48_000, 35);
         engine.inner.seek_base_ms.store(0, Ordering::Relaxed);
         engine
             .inner
             .src_frames_bits
             .store(4_800.0_f64.to_bits(), Ordering::Relaxed);
+
+        engine.inner.status.store(STATUS_LOADING, Ordering::Release);
+        assert_eq!(engine.snapshot_metrics().position_ms, 100);
+        assert_eq!(engine.sync_clock().media_pts_ms, 100);
 
         engine.inner.status.store(STATUS_PLAYING, Ordering::Release);
         assert_eq!(engine.snapshot_metrics().position_ms, 65);
@@ -4995,11 +5124,7 @@ mod tests {
 
     #[test]
     fn compensated_position_is_monotonic_across_seek_transitions() {
-        let engine = manually_clocked_engine();
-        engine.inner.clock_enabled.store(true, Ordering::Release);
-        engine.inner.headless.store(false, Ordering::Release);
-        engine.inner.output_latency_ms.store(40, Ordering::Relaxed);
-        engine.inner.output_rate.store(48_000, Ordering::Relaxed);
+        let engine = simulated_live_engine(48_000, 40);
         engine.inner.status.store(STATUS_PLAYING, Ordering::Release);
         engine.inner.seek_base_ms.store(10_000, Ordering::Relaxed);
         engine
@@ -5037,12 +5162,8 @@ mod tests {
 
     #[test]
     fn output_latency_compensation_scales_by_playback_rate() {
-        let engine = manually_clocked_engine();
-        engine.inner.clock_enabled.store(true, Ordering::Release);
-        engine.inner.headless.store(false, Ordering::Release);
+        let engine = simulated_live_engine(48_000, 40);
         engine.inner.status.store(STATUS_PLAYING, Ordering::Release);
-        engine.inner.output_latency_ms.store(40, Ordering::Relaxed);
-        engine.inner.output_rate.store(48_000, Ordering::Relaxed);
         engine.inner.seek_base_ms.store(1_000, Ordering::Relaxed);
         // 48,000 source frames = 1,000 ms of uncompensated media elapsed (raw = 2,000 ms).
         engine
@@ -5082,12 +5203,8 @@ mod tests {
 
     #[test]
     fn current_position_ms_saturates_on_extreme_seek_base() {
-        let engine = manually_clocked_engine();
-        engine.inner.clock_enabled.store(true, Ordering::Release);
-        engine.inner.headless.store(false, Ordering::Release);
+        let engine = simulated_live_engine(48_000, 40);
         engine.inner.status.store(STATUS_PLAYING, Ordering::Release);
-        engine.inner.output_latency_ms.store(40, Ordering::Relaxed);
-        engine.inner.output_rate.store(48_000, Ordering::Relaxed);
         engine
             .inner
             .seek_base_ms
@@ -5369,12 +5486,20 @@ mod tests {
         engine
             .play_source(AudioInput::File(path.clone()), 1_000, "test-wav".into())
             .expect("play");
-        assert!(wait_for_status(&engine, PlaybackStatus::Playing, Duration::from_secs(3)));
+        assert!(wait_for_status(
+            &engine,
+            PlaybackStatus::Playing,
+            Duration::from_secs(3)
+        ));
 
         let mut buf = vec![0.0_f32; 1_024 * STEREO];
         let played = render_stereo(&engine.inner, &mut buf);
         assert!(played > 0);
-        assert!(apply_output_gain_and_sleep_fade(&engine.inner, &mut buf, played));
+        assert!(apply_output_gain_and_sleep_fade(
+            &engine.inner,
+            &mut buf,
+            played
+        ));
         let idx = (played - 1) * STEREO;
         if buf[idx].abs() < 1e-4 {
             engine.inner.last_sample_bits[0].store(f32_bits(0.5), Ordering::Relaxed);
@@ -5385,15 +5510,27 @@ mod tests {
         let mut paused_buf = vec![0.0_f32; 1_024 * STEREO];
         let paused_frames = render_stereo(&engine.inner, &mut paused_buf);
         assert!(paused_frames > 0, "pause should emit short fade-out tail");
-        assert!(apply_output_gain_and_sleep_fade(&engine.inner, &mut paused_buf, paused_frames));
+        assert!(apply_output_gain_and_sleep_fade(
+            &engine.inner,
+            &mut paused_buf,
+            paused_frames
+        ));
         assert!(paused_buf[0].abs() >= paused_buf[(paused_frames - 1) * STEREO].abs());
 
         engine.resume();
         let mut resume_buf = vec![0.0_f32; 1_024 * STEREO];
         let resumed_frames = render_stereo(&engine.inner, &mut resume_buf);
         assert!(resumed_frames > 100);
-        assert!(apply_output_gain_and_sleep_fade(&engine.inner, &mut resume_buf, resumed_frames));
-        assert!(resume_buf[0].abs() < 0.05, "resume sample 0 jumped: {}", resume_buf[0]);
+        assert!(apply_output_gain_and_sleep_fade(
+            &engine.inner,
+            &mut resume_buf,
+            resumed_frames
+        ));
+        assert!(
+            resume_buf[0].abs() < 0.05,
+            "resume sample 0 jumped: {}",
+            resume_buf[0]
+        );
 
         let _ = std::fs::remove_file(&path);
     }
@@ -5402,12 +5539,15 @@ mod tests {
     fn replaygain_track_peak_caps_loudness_boost_in_engine_render() {
         let engine = manually_clocked_engine();
         let path = test_wav(&engine, "engine_rg_peak.wav", 0.5);
-        engine
-            .set_track_loudness_with_peak(Some(-24.0), Some(0.8));
+        engine.set_track_loudness_with_peak(Some(-24.0), Some(0.8));
         engine
             .play_source(AudioInput::File(path.clone()), 1_000, "test-wav".into())
             .expect("play");
-        assert!(wait_for_status(&engine, PlaybackStatus::Playing, Duration::from_secs(3)));
+        assert!(wait_for_status(
+            &engine,
+            PlaybackStatus::Playing,
+            Duration::from_secs(3)
+        ));
 
         let mut buf = vec![0.0_f32; 512 * STEREO];
         let played = render_stereo(&engine.inner, &mut buf);
@@ -5417,7 +5557,10 @@ mod tests {
         let peak = buf[..played * STEREO]
             .iter()
             .fold(0.0_f32, |m, &s| m.max(s.abs()));
-        assert!(peak < 0.70, "expected peak-clamped output <= 0.65, got {peak}");
+        assert!(
+            peak < 0.70,
+            "expected peak-clamped output <= 0.65, got {peak}"
+        );
 
         // Switching via `set_track_loudness_lkfs` resets prior peak cap cleanly.
         engine.set_track_loudness_lkfs(Some(-24.0));
@@ -5439,7 +5582,7 @@ mod tests {
         let engine = manually_clocked_engine();
         assert!(engine.live_waveform_snapshot().is_none());
 
-        let path = temp_wav("live_waveform_basic.wav", );
+        let path = temp_wav("live_waveform_basic.wav");
         let rate = engine.output_sample_rate();
         {
             let frames = rate as usize * 2;
@@ -5480,11 +5623,18 @@ mod tests {
         engine
             .play_source(AudioInput::File(path.clone()), 2_000, "wav".into())
             .expect("play");
-        assert!(wait_for_status(&engine, PlaybackStatus::Playing, Duration::from_secs(3)));
+        assert!(wait_for_status(
+            &engine,
+            PlaybackStatus::Playing,
+            Duration::from_secs(3)
+        ));
 
         let deadline = Instant::now() + Duration::from_secs(3);
         while events.lock().is_empty() {
-            assert!(Instant::now() < deadline, "expected initial waveform callback from t=0");
+            assert!(
+                Instant::now() < deadline,
+                "expected initial waveform callback from t=0"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
 
@@ -5532,7 +5682,11 @@ mod tests {
         engine
             .play_source(AudioInput::File(path.clone()), 4_000, "wav".into())
             .expect("play");
-        assert!(wait_for_status(&engine, PlaybackStatus::Playing, Duration::from_secs(3)));
+        assert!(wait_for_status(
+            &engine,
+            PlaybackStatus::Playing,
+            Duration::from_secs(3)
+        ));
 
         let deadline = Instant::now() + Duration::from_secs(3);
         let pre_seek = loop {
@@ -5552,7 +5706,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        let after_nonzero = engine.live_waveform_snapshot().expect("snapshot after nonzero seek");
+        let after_nonzero = engine
+            .live_waveform_snapshot()
+            .expect("snapshot after nonzero seek");
         assert_eq!(after_nonzero.capture_epoch, pre_seek.capture_epoch);
         assert!(after_nonzero.revision >= pre_seek.revision);
         assert!(
@@ -5568,7 +5724,9 @@ mod tests {
 
         engine.pause();
         engine.seek_ms(0);
-        let reset_snap = engine.live_waveform_snapshot().expect("snapshot after zero seek");
+        let reset_snap = engine
+            .live_waveform_snapshot()
+            .expect("snapshot after zero seek");
         assert_eq!(reset_snap.capture_epoch, pre_seek.capture_epoch);
         assert!(reset_snap.revision > settled_nonzero.revision);
         assert_eq!(reset_snap.map.covered_ms, 0);
@@ -5583,7 +5741,10 @@ mod tests {
             {
                 break s;
             }
-            assert!(Instant::now() < repop_deadline, "accumulator did not restart after seek(0)");
+            assert!(
+                Instant::now() < repop_deadline,
+                "accumulator did not restart after seek(0)"
+            );
             std::thread::sleep(Duration::from_millis(5));
         };
         assert!(repopulated.revision > reset_snap.revision);
@@ -5614,7 +5775,8 @@ mod tests {
             cb_events
                 .lock()
                 .iter()
-                .all(|e| e.capture_epoch == snap_1.capture_epoch && e.track_id.as_deref() == Some("first")),
+                .all(|e| e.capture_epoch == snap_1.capture_epoch
+                    && e.track_id.as_deref() == Some("first")),
             "standby predecode must not emit callbacks for track 2 before promotion"
         );
 
@@ -5625,7 +5787,9 @@ mod tests {
                 .any(|p| p.media_id.as_deref() == Some("second"))
         });
 
-        let snap_2 = engine.live_waveform_snapshot().expect("promoted track 2 snapshot");
+        let snap_2 = engine
+            .live_waveform_snapshot()
+            .expect("promoted track 2 snapshot");
         assert_eq!(snap_2.track_id.as_deref(), Some("second"));
         assert!(
             snap_2.capture_epoch > snap_1.capture_epoch,
@@ -5857,5 +6021,314 @@ mod tests {
 
         engine.stop();
         let _ = std::fs::remove_file(&bass);
+    }
+
+    fn simulated_shared_output(rate: u32, latency_ms: u32) -> SharedOutput {
+        SharedOutput {
+            pcm: OutputFormat {
+                sample_rate_hz: rate,
+                channels: STEREO as u16,
+                ..OutputFormat::default()
+            },
+            bit_depth: 32,
+            latency_ms,
+            id: format!("simulated-{rate}"),
+            name: "Simulated Output".into(),
+            format: "32-bit Float (Simulated Shared)".into(),
+            backend: "Simulated Shared".into(),
+            stream: None,
+        }
+    }
+
+    fn switch_simulated_live_output(engine: &AudioEngine, rate: u32, latency_ms: u32) {
+        let mut stream = engine.inner.stream.lock();
+        engine.begin_output_switch(&mut stream);
+        engine.install_shared_output(simulated_shared_output(rate, latency_ms), &mut stream);
+    }
+
+    fn simulated_live_engine(rate: u32, latency_ms: u32) -> AudioEngine {
+        let engine = AudioEngine::without_output();
+        switch_simulated_live_output(&engine, rate, latency_ms);
+        assert!(!engine.is_headless());
+        assert!(!engine.inner.clock_enabled.load(Ordering::Acquire));
+        engine
+    }
+
+    #[test]
+    fn live_output_latency_compensates_only_while_playing_across_boundaries() {
+        let engine = simulated_live_engine(48_000, 40);
+        let wav = test_wav(&engine, "live_latency_boundaries.wav", 2.5);
+        engine
+            .play_source(AudioInput::File(wav.clone()), 2_500, "wav".into())
+            .unwrap();
+        assert!(wait_for_status(
+            &engine,
+            PlaybackStatus::Playing,
+            Duration::from_secs(3)
+        ));
+
+        let mut hundred_ms = vec![0.0_f32; 4_800 * STEREO];
+        render_frames(&engine, &mut hundred_ms);
+        let playing = engine.snapshot_metrics();
+        assert_eq!(playing.raw_position_ms, 100);
+        assert_eq!(playing.position_ms, 60);
+        assert_eq!(engine.sync_clock().media_pts_ms, 60);
+
+        engine.pause();
+        assert_eq!(engine.snapshot_metrics().position_ms, 100);
+        assert_eq!(engine.sync_clock().media_pts_ms, 100);
+        engine.resume();
+        assert_eq!(engine.snapshot_metrics().position_ms, 60);
+
+        {
+            let mut stream = engine.inner.stream.lock();
+            engine.begin_output_switch(&mut stream);
+            engine.inner.output_latency_ms.store(25, Ordering::Relaxed);
+            assert_eq!(
+                engine.snapshot_metrics().position_ms,
+                100,
+                "switching boundary must not apply latency before output is active"
+            );
+            engine.install_shared_output(simulated_shared_output(48_000, 25), &mut stream);
+        }
+        assert_eq!(engine.snapshot_metrics().position_ms, 75);
+
+        engine.seek_ms(1_000);
+        let mut twenty_ms = vec![0.0_f32; 960 * STEREO];
+        render_frames(&engine, &mut twenty_ms);
+        assert_eq!(engine.snapshot_metrics().raw_position_ms, 1_020);
+        assert_eq!(engine.snapshot_metrics().position_ms, 1_000);
+
+        let mut eighty_ms = vec![0.0_f32; 3_840 * STEREO];
+        render_frames(&engine, &mut eighty_ms);
+        assert_eq!(engine.snapshot_metrics().raw_position_ms, 1_100);
+        assert_eq!(engine.snapshot_metrics().position_ms, 1_075);
+
+        engine.set_playback_rate(2.0);
+        assert_eq!(engine.snapshot_metrics().position_ms, 1_050);
+        assert_eq!(engine.sync_clock().media_pts_ms, 1_050);
+        engine.set_playback_rate(0.5);
+        assert_eq!(engine.snapshot_metrics().position_ms, 1_087);
+        engine.set_playback_rate(1.0);
+
+        {
+            let mut headless_guard = engine.inner.stream.lock();
+            engine.begin_output_switch(&mut headless_guard);
+            engine.inner.publish_output_format(None);
+            engine.inner.headless.store(true, Ordering::Release);
+            engine.inner.output_latency_ms.store(30, Ordering::Relaxed);
+            engine
+                .inner
+                .output_switching
+                .store(false, Ordering::Release);
+        }
+        assert!(engine.is_headless());
+        assert_eq!(engine.snapshot_metrics().position_ms, 1_100);
+
+        engine.inner.headless.store(false, Ordering::Release);
+        engine.inner.clock_enabled.store(true, Ordering::Release);
+        assert_eq!(engine.snapshot_metrics().position_ms, 1_100);
+        engine.inner.clock_enabled.store(false, Ordering::Release);
+
+        switch_simulated_live_output(&engine, 48_000, 30);
+        assert_eq!(engine.snapshot_metrics().position_ms, 1_070);
+
+        engine.stop();
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Stopped);
+        assert_eq!(engine.snapshot_metrics().position_ms, 0);
+        let _ = std::fs::remove_file(&wav);
+
+        let short_wav = test_wav(&engine, "live_latency_eof.wav", 0.25);
+        engine
+            .play_source(AudioInput::File(short_wav.clone()), 250, "wav".into())
+            .unwrap();
+        render_until(&engine, || {
+            engine.snapshot_metrics().status == PlaybackStatus::Stopped
+        });
+        let ended = engine.snapshot_metrics();
+        assert_eq!(ended.raw_position_ms, 250);
+        assert_eq!(ended.position_ms, 250);
+        let _ = std::fs::remove_file(&short_wav);
+    }
+
+    #[test]
+    fn change_output_rate_prefills_through_loading_without_underrun() {
+        use std::sync::Barrier;
+
+        let engine = simulated_live_engine(48_000, 35);
+        let wav = test_wav(&engine, "rate_change_prefill_underrun.wav", 2.0);
+        engine
+            .play_source(AudioInput::File(wav.clone()), 2_000, "wav".into())
+            .unwrap();
+        assert!(wait_for_status(
+            &engine,
+            PlaybackStatus::Playing,
+            Duration::from_secs(3)
+        ));
+
+        let mut rendered = 0usize;
+        let mut step = [0.0_f32; 512 * STEREO];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while rendered < 9_600 {
+            assert!(Instant::now() < deadline, "initial playback stalled");
+            let want = (9_600 - rendered).min(512);
+            if engine.inner.pipeline.lock().gapless.active_ring_len() < want * STEREO {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            rendered += render_stereo(&engine.inner, &mut step[..want * STEREO]);
+        }
+        assert_eq!(engine.snapshot_metrics().raw_position_ms, 200);
+        assert_eq!(engine.inner.underruns.load(Ordering::Relaxed), 0);
+
+        let decode_gate = engine.inner.waveform_callback.write();
+        switch_simulated_live_output(&engine, 44_100, 20);
+        let status_after_switch = engine.snapshot_metrics().status;
+        assert_eq!(engine.snapshot_metrics().position_ms, 200);
+        assert!(!engine.has_buffered_frames());
+
+        let mut cb_buf = [1.0_f32; 1_024 * STEREO];
+        for _ in 0..4 {
+            assert_eq!(render_stereo(&engine.inner, &mut cb_buf), 0);
+            assert!(cb_buf.iter().all(|&s| s == 0.0));
+        }
+        assert_eq!(
+            (
+                status_after_switch,
+                engine.inner.underruns.load(Ordering::Relaxed)
+            ),
+            (PlaybackStatus::Loading, 0)
+        );
+
+        drop(decode_gate);
+        assert!(wait_for_status(
+            &engine,
+            PlaybackStatus::Playing,
+            Duration::from_secs(3)
+        ));
+        let prefill_samples = 44_100 * STEREO * PREFILL_MS / 1_000;
+        assert!(engine.inner.pipeline.lock().gapless.active_ring_len() >= prefill_samples);
+        let played = render_stereo(&engine.inner, &mut cb_buf);
+        assert_eq!(played, 1_024);
+        assert!(cb_buf.iter().any(|s| s.abs() > 0.01));
+        assert_eq!(engine.inner.underruns.load(Ordering::Relaxed), 0);
+
+        engine.stop();
+        switch_simulated_live_output(&engine, 48_000, 35);
+        engine
+            .play_source(AudioInput::File(wav.clone()), 2_000, "wav".into())
+            .unwrap();
+        assert!(wait_for_status(
+            &engine,
+            PlaybackStatus::Playing,
+            Duration::from_secs(3)
+        ));
+
+        let old_epoch = engine.inner.waveform_capture_epoch.load(Ordering::Acquire);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let armed = Arc::new(AtomicBool::new(true));
+        let entered_cb = Arc::clone(&entered);
+        let release_cb = Arc::clone(&release);
+        let armed_cb = Arc::clone(&armed);
+        engine.set_waveform_callback(Some(Arc::new(move |snap| {
+            if snap.capture_epoch > old_epoch && armed_cb.swap(false, Ordering::AcqRel) {
+                entered_cb.wait();
+                release_cb.wait();
+            }
+        })));
+
+        switch_simulated_live_output(&engine, 44_100, 20);
+        entered.wait();
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Loading);
+        assert!(engine.has_buffered_frames());
+        assert_eq!(render_stereo(&engine.inner, &mut cb_buf), 0);
+        assert_eq!(engine.inner.underruns.load(Ordering::Relaxed), 0);
+
+        release.wait();
+        assert!(wait_for_status(
+            &engine,
+            PlaybackStatus::Playing,
+            Duration::from_secs(3)
+        ));
+        assert_eq!(render_stereo(&engine.inner, &mut cb_buf), 1_024);
+        assert_eq!(engine.inner.underruns.load(Ordering::Relaxed), 0);
+
+        engine.set_waveform_callback(None);
+        engine.stop();
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn change_output_rate_preserves_same_rate_pause_and_cancel_during_loading() {
+        let engine = simulated_live_engine(48_000, 35);
+        let wav = test_wav(&engine, "rate_change_pause_cancel.wav", 2.0);
+        let next_wav = test_wav(&engine, "rate_change_pause_cancel_next.wav", 1.0);
+        engine
+            .play_source(AudioInput::File(wav.clone()), 2_000, "wav".into())
+            .unwrap();
+        assert!(wait_for_status(
+            &engine,
+            PlaybackStatus::Playing,
+            Duration::from_secs(3)
+        ));
+
+        let tap_before = Arc::clone(engine.inner.pipeline.lock().gapless.active().unwrap());
+        switch_simulated_live_output(&engine, 48_000, 20);
+        let tap_after = Arc::clone(engine.inner.pipeline.lock().gapless.active().unwrap());
+        assert!(Arc::ptr_eq(&tap_before, &tap_after));
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Playing);
+        assert!(engine.has_buffered_frames());
+        assert_eq!(engine.inner.underruns.load(Ordering::Relaxed), 0);
+
+        let pause_gate = engine.inner.waveform_callback.write();
+        switch_simulated_live_output(&engine, 44_100, 20);
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Loading);
+        engine.pause();
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Paused);
+        drop(pause_gate);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Paused);
+
+        switch_simulated_live_output(&engine, 48_000, 20);
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Paused);
+        engine.resume();
+        let mut resume_out = vec![0.0_f32; 4_800 * STEREO];
+        render_frames(&engine, &mut resume_out);
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Playing);
+
+        engine
+            .prepare_next_with_id(
+                AudioInput::File(next_wav.clone()),
+                1_000,
+                "wav-next".into(),
+                None,
+                Some("next".into()),
+            )
+            .unwrap();
+        let cancel_next_gate = engine.inner.waveform_callback.write();
+        switch_simulated_live_output(&engine, 44_100, 20);
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Loading);
+        assert!(engine.standby_health().present);
+        engine.cancel_next();
+        assert!(!engine.standby_health().present);
+        drop(cancel_next_gate);
+        assert!(wait_for_status(
+            &engine,
+            PlaybackStatus::Playing,
+            Duration::from_secs(3)
+        ));
+
+        let stop_gate = engine.inner.waveform_callback.write();
+        switch_simulated_live_output(&engine, 48_000, 20);
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Loading);
+        engine.stop();
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Stopped);
+        drop(stop_gate);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Stopped);
+
+        let _ = std::fs::remove_file(&wav);
+        let _ = std::fs::remove_file(&next_wav);
     }
 }
