@@ -382,18 +382,34 @@ impl SheetSageServerManager {
         }
     }
 
+    pub fn stop_epoch(&self) -> u64 {
+        self.process.stop_epoch.load(Ordering::Acquire)
+    }
+
     pub async fn start(&self, config: &SheetSageConfig) -> Result<SheetSageStatus, String> {
+        self.start_at_epoch(config, self.stop_epoch(), || Ok(())).await
+    }
+
+    pub async fn start_at_epoch(
+        &self,
+        config: &SheetSageConfig,
+        stop_epoch: u64,
+        validate: impl Fn() -> Result<(), String>,
+    ) -> Result<SheetSageStatus, String> {
         let install = discover_sheetsage_installation();
-        self.start_with_install(config, install.as_ref()).await
+        self.start_with_install(config, install.as_ref(), stop_epoch, validate)
+            .await
     }
 
     async fn start_with_install(
         &self,
         config: &SheetSageConfig,
         install: Option<&SheetSageInstallInfo>,
+        stop_epoch: u64,
+        validate: impl Fn() -> Result<(), String>,
     ) -> Result<SheetSageStatus, String> {
-        let stop_epoch = self.process.stop_epoch.load(Ordering::Acquire);
         let _guard = self.process.lifecycle.lock().await;
+        validate()?;
         let endpoint = endpoint(config, install)?;
         let threads = if config.threads == 0 {
             install.and_then(|info| info.threads).unwrap_or(0)
@@ -462,6 +478,7 @@ impl SheetSageServerManager {
             cmd.env("PATH", path);
         }
 
+        validate()?;
         let (mut stderr, generation) = {
             let mut managed = self.process.managed_child.lock().unwrap();
             if self.process.stop_epoch.load(Ordering::Acquire) != stop_epoch {
@@ -557,13 +574,41 @@ impl SheetSageServerManager {
         audio_bytes: Vec<u8>,
         content_type: &str,
     ) -> Result<TrackChordChart, String> {
+        self.transcribe_bytes_if(config, audio_bytes, content_type, || Ok(true))
+            .await
+            .map(|chart| chart.expect("unconditional transcription"))
+    }
+
+    pub async fn transcribe_bytes_if(
+        &self,
+        config: &SheetSageConfig,
+        audio_bytes: Vec<u8>,
+        content_type: &str,
+        before_send: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<Option<TrackChordChart>, String> {
+        self.transcribe_checked(config, audio_bytes, content_type, || Ok(()), before_send)
+            .await
+    }
+
+    pub async fn transcribe_checked(
+        &self,
+        config: &SheetSageConfig,
+        audio_bytes: Vec<u8>,
+        content_type: &str,
+        validate: impl Fn() -> Result<(), String>,
+        before_send: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<Option<TrackChordChart>, String> {
+        let stop_epoch = self.stop_epoch();
         let mut active = self.process.begin_request();
-        let endpoint = endpoint(config, discover_sheetsage_installation().as_ref())?;
+        let install = discover_sheetsage_installation();
+        let endpoint = endpoint(config, install.as_ref())?;
         if self.health(&endpoint).await.is_none() {
+            validate()?;
             if !config.auto_start {
                 return Err("SheetSage2 is not running".into());
             }
-            self.start(config).await?;
+            self.start_with_install(config, install.as_ref(), stop_epoch, &validate)
+                .await?;
         }
         active.reached = true;
         self.process.touch();
@@ -584,8 +629,15 @@ impl SheetSageServerManager {
             value.set_sensitive(true);
             request = request.header("X-Rytm-Sheetsage-Token", value);
         }
+        let request = request.body(audio_bytes);
+        validate()?;
+        if self.stop_epoch() != stop_epoch {
+            return Err("SheetSage2 transcription was stopped".into());
+        }
+        if !before_send()? {
+            return Ok(None);
+        }
         let response = request
-            .body(audio_bytes)
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
@@ -593,7 +645,7 @@ impl SheetSageServerManager {
         let chart = read_bounded_json(response, 16 * 1024 * 1024)
             .await
             .map_err(|err| err.to_string())?;
-        Ok(normalize_chart(chart))
+        Ok(Some(normalize_chart(chart)))
     }
 }
 
@@ -614,6 +666,43 @@ impl Drop for SheetSageServerManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_during_failed_health_does_not_restart_transcription() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = SheetSageConfig {
+            enabled: true,
+            auto_start: true,
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let manager = SheetSageServerManager::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let probe = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                assert!(socket.read(&mut buf).await.unwrap() > 0);
+                manager.shutdown();
+                socket
+                    .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                drop(socket);
+                listener.accept().await.unwrap();
+                panic!("stale request retried after shutdown");
+            };
+            tokio::select! {
+                _ = probe => unreachable!(),
+                result = manager.transcribe_bytes(&config, vec![1], "audio/mp4") => {
+                    assert_eq!(result.unwrap_err(), "SheetSage2 startup was stopped");
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn manifest_discovery_uses_environment_override() {
@@ -742,7 +831,7 @@ ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), 
         drop(listener);
         let start = tokio::time::timeout(
             PATIENCE,
-            manager.start_with_install(&config, Some(&install)),
+            manager.start_with_install(&config, Some(&install), manager.stop_epoch(), || Ok(())),
         )
         .await
         .unwrap()
@@ -756,7 +845,7 @@ ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), 
         };
         let restarted = tokio::time::timeout(
             PATIENCE,
-            manager.start_with_install(&config, Some(&install)),
+            manager.start_with_install(&config, Some(&install), manager.stop_epoch(), || Ok(())),
         )
         .await
         .unwrap()

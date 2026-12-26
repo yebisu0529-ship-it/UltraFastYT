@@ -6,11 +6,11 @@ use std::{
 };
 
 use reqwest::{Client, StatusCode, Url};
-use rytm_core::{TalkTranslateRequest, TalkTranslateResponse, TalkTranslateStatus};
 pub use rytm_core::{
     CaptionParagraph, PLAMO_CREDIT_FOOTER, PLAMO_CREDIT_LINE, format_talk_export,
     group_vtt_into_paragraphs, normalize_caption_text, split_chat_bubbles,
 };
+use rytm_core::{TalkTranslateRequest, TalkTranslateResponse, TalkTranslateStatus};
 use serde_json::{Value, json};
 
 pub const DEFAULT_PLAMO_ENDPOINT: &str = "http://127.0.0.1:17860";
@@ -145,10 +145,7 @@ pub fn discover_plamo_installation() -> Option<PlamoInstallInfo> {
             .ok()
             .and_then(|u| u.port())
             .unwrap_or(DEFAULT_PLAMO_PORT);
-        let gpu_layers = json
-            .get("gpu_layers")
-            .and_then(Value::as_u64)
-            .unwrap_or(99);
+        let gpu_layers = json.get("gpu_layers").and_then(Value::as_u64).unwrap_or(99);
         let model_name = display_model_name(&model);
         return Some(PlamoInstallInfo {
             settings_path: candidate,
@@ -172,16 +169,90 @@ pub fn build_pfml3_prompt(text: &str, src_lang: &str, dst_lang: &str) -> String 
 }
 
 fn clean_plamo_output(raw: &str) -> String {
-    let cut = raw
-        .find("<|plamo:")
-        .map_or(raw, |idx| &raw[..idx]);
+    let cut = raw.find("<|plamo:").map_or(raw, |idx| &raw[..idx]);
     cut.trim().to_string()
+}
+
+trait ServerProcess {
+    fn alive(&mut self) -> std::io::Result<bool>;
+    fn kill(&mut self);
+    fn wait(&mut self);
+}
+
+impl ServerProcess for Child {
+    fn alive(&mut self) -> std::io::Result<bool> {
+        self.try_wait().map(|status| status.is_none())
+    }
+
+    fn kill(&mut self) {
+        let _ = Child::kill(self);
+    }
+
+    fn wait(&mut self) {
+        let _ = Child::wait(self);
+    }
+}
+
+struct ManagedChild {
+    endpoint: String,
+    process: Box<dyn ServerProcess + Send>,
+}
+
+#[derive(Default)]
+struct ServerState {
+    generation: u64,
+    shutdown: bool,
+    child: Option<ManagedChild>,
+}
+
+impl ServerState {
+    fn check_start(&self, generation: u64) -> Result<(), String> {
+        if self.shutdown || self.generation != generation {
+            return Err("local PLaMo startup stopped".into());
+        }
+        Ok(())
+    }
+
+    fn reap(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            child.process.kill();
+            child.process.wait();
+        }
+    }
+
+    fn alive(&mut self) -> Result<bool, String> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(false);
+        };
+        match child.process.alive() {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                self.child = None;
+                Ok(false)
+            }
+            Err(e) => Err(format!("failed to check local PLaMo llama-server: {e}")),
+        }
+    }
+}
+
+struct PendingStart<'a> {
+    manager: &'a PlamoServerManager,
+    owns_child: bool,
+}
+
+impl Drop for PendingStart<'_> {
+    fn drop(&mut self) {
+        if self.owns_child {
+            self.manager.state().reap();
+        }
+    }
 }
 
 pub struct PlamoServerManager {
     client: Client,
     probe_client: Client,
-    managed_child: Mutex<Option<Child>>,
+    lifecycle: tokio::sync::Mutex<()>,
+    state: Mutex<ServerState>,
 }
 
 impl Default for PlamoServerManager {
@@ -205,24 +276,19 @@ impl PlamoServerManager {
         Self {
             client,
             probe_client,
-            managed_child: Mutex::new(None),
+            lifecycle: tokio::sync::Mutex::new(()),
+            state: Mutex::default(),
         }
     }
 
-    fn managed_alive(&self) -> bool {
-        let Ok(mut guard) = self.managed_child.lock() else {
-            return false;
-        };
-        let Some(child) = guard.as_mut() else {
-            return false;
-        };
-        match child.try_wait() {
-            Ok(None) => true,
-            Ok(Some(_)) | Err(_) => {
-                *guard = None;
-                false
-            }
-        }
+    fn state(&self) -> std::sync::MutexGuard<'_, ServerState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn managed_alive(&self, endpoint: &str) -> bool {
+        let mut state = self.state();
+        state.child.as_ref().is_some_and(|c| c.endpoint == endpoint)
+            && state.alive().unwrap_or(false)
     }
 
     async fn is_running(&self, endpoint: &str) -> bool {
@@ -234,7 +300,11 @@ impl PlamoServerManager {
             .is_ok_and(|resp| resp.status().is_success())
     }
 
-    fn resolve_endpoint(&self, configured: Option<&str>, install: Option<&PlamoInstallInfo>) -> Result<String, String> {
+    fn resolve_endpoint(
+        &self,
+        configured: Option<&str>,
+        install: Option<&PlamoInstallInfo>,
+    ) -> Result<String, String> {
         let candidate = configured
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -251,7 +321,7 @@ impl PlamoServerManager {
                 return TalkTranslateStatus {
                     installed: install.is_some(),
                     running: false,
-                    managed_by_app: self.managed_alive(),
+                    managed_by_app: false,
                     endpoint: DEFAULT_PLAMO_ENDPOINT.to_string(),
                     model_name: install.as_ref().map(|i| i.model_name.clone()),
                     engine_label: PLAMO_ENGINE_LABEL.to_string(),
@@ -261,10 +331,20 @@ impl PlamoServerManager {
             }
         };
         let running = self.is_running(&endpoint).await;
+        let managed = self.managed_alive(&endpoint);
+        Self::status_snapshot(install, endpoint, running, managed)
+    }
+
+    fn status_snapshot(
+        install: Option<PlamoInstallInfo>,
+        endpoint: String,
+        running: bool,
+        managed_by_app: bool,
+    ) -> TalkTranslateStatus {
         TalkTranslateStatus {
             installed: install.is_some(),
             running,
-            managed_by_app: self.managed_alive(),
+            managed_by_app,
             endpoint,
             model_name: install.map(|i| i.model_name),
             engine_label: PLAMO_ENGINE_LABEL.to_string(),
@@ -273,16 +353,99 @@ impl PlamoServerManager {
         }
     }
 
-    pub async fn start(&self, configured_endpoint: Option<&str>) -> Result<TalkTranslateStatus, String> {
+    pub async fn start(
+        &self,
+        configured_endpoint: Option<&str>,
+    ) -> Result<TalkTranslateStatus, String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         let install = discover_plamo_installation();
         let endpoint = self.resolve_endpoint(configured_endpoint, install.as_ref())?;
-        if self.is_running(&endpoint).await {
-            return Ok(self.status(Some(&endpoint)).await);
+        let managed = self
+            .start_until(
+                &endpoint,
+                deadline,
+                || self.is_running(&endpoint),
+                || Self::launch(&endpoint, install.as_ref()),
+            )
+            .await?;
+        Ok(Self::status_snapshot(install, endpoint, true, managed))
+    }
+
+    async fn start_until<F: std::future::Future<Output = bool>>(
+        &self,
+        endpoint: &str,
+        deadline: tokio::time::Instant,
+        mut probe: impl FnMut() -> F,
+        launch: impl FnOnce() -> Result<Box<dyn ServerProcess + Send>, String>,
+    ) -> Result<bool, String> {
+        let timeout = || "local PLaMo llama-server startup timed out".to_string();
+        let generation = self.state().generation;
+        let _lock = tokio::time::timeout_at(deadline, self.lifecycle.lock())
+            .await
+            .map_err(|_| timeout())?;
+        {
+            let mut state = self.state();
+            state.check_start(generation)?;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(timeout());
+            }
+            if state.child.as_ref().is_some_and(|c| c.endpoint != endpoint) {
+                state.reap();
+            }
         }
+        let mut pending = PendingStart {
+            manager: self,
+            owns_child: false,
+        };
+        let mut launch = Some(launch);
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(timeout());
+            }
+            let ready = tokio::time::timeout_at(deadline, probe())
+                .await
+                .map_err(|_| timeout())?;
+            let spawned = {
+                let mut state = self.state();
+                state.check_start(generation)?;
+                let alive = state.alive()?;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(timeout());
+                }
+                if pending.owns_child && !alive {
+                    return Err("local PLaMo llama-server exited during startup".into());
+                }
+                if ready {
+                    pending.owns_child = false;
+                    return Ok(alive);
+                }
+                if !alive {
+                    let spawn = launch.take().ok_or("local PLaMo startup interrupted")?;
+                    state.child = Some(ManagedChild {
+                        endpoint: endpoint.to_owned(),
+                        process: spawn()?,
+                    });
+                    pending.owns_child = true;
+                }
+                !alive
+            };
+            if !spawned {
+                tokio::time::sleep_until(
+                    deadline.min(tokio::time::Instant::now() + Duration::from_millis(250)),
+                )
+                .await;
+            }
+        }
+    }
+
+    fn launch(
+        endpoint: &str,
+        install: Option<&PlamoInstallInfo>,
+    ) -> Result<Box<dyn ServerProcess + Send>, String> {
         let info = install.ok_or_else(|| {
             "Local PLaMoTranslate runtime/model not found under %LOCALAPPDATA%\\LocalTools\\PlamoTranslate".to_string()
         })?;
-        let port = Url::parse(&endpoint)
+        let port = Url::parse(endpoint)
             .ok()
             .and_then(|u| u.port())
             .unwrap_or(info.port);
@@ -311,41 +474,35 @@ impl PlamoServerManager {
         let child = cmd
             .spawn()
             .map_err(|e| format!("failed to launch local PLaMo llama-server: {e}"))?;
-        if let Ok(mut guard) = self.managed_child.lock() {
-            if let Some(mut old) = guard.take() {
-                let _ = old.kill();
-                let _ = old.wait();
-            }
-            *guard = Some(child);
-        }
+        Ok(Box::new(child))
+    }
 
-        for _ in 0..60 {
-            if self.is_running(&endpoint).await {
-                break;
-            }
-            if !self.managed_alive() {
-                return Err("local PLaMo llama-server exited during startup".to_string());
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        Ok(self.status(Some(&endpoint)).await)
+    pub fn shutdown(&self) {
+        let mut state = self.state();
+        state.shutdown = true;
+        state.reap();
     }
 
     pub fn stop_if_managed(&self) {
-        if let Ok(mut guard) = self.managed_child.lock()
-            && let Some(mut child) = guard.take()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let mut state = self.state();
+        state.generation = state.generation.wrapping_add(1);
+        state.reap();
     }
 
     pub async fn stop(&self, configured_endpoint: Option<&str>) -> TalkTranslateStatus {
+        let _lock = self.lifecycle.lock().await;
         self.stop_if_managed();
         self.status(configured_endpoint).await
     }
 
-    async fn run_completion(&self, endpoint: &str, prompt: &str, src: &str, dst: &str, text: &str) -> Result<String, String> {
+    async fn run_completion(
+        &self,
+        endpoint: &str,
+        prompt: &str,
+        src: &str,
+        dst: &str,
+        text: &str,
+    ) -> Result<String, String> {
         let comp_url = format!("{endpoint}/v1/completions");
         let comp_body = json!({
             "prompt": prompt,
@@ -455,7 +612,13 @@ impl PlamoServerManager {
         {
             let prompt2 = build_pfml3_prompt(&translated, "Japanese", "Japanese(easy)");
             if let Ok(easy) = self
-                .run_completion(&endpoint, &prompt2, "Japanese", "easy Japanese", &translated)
+                .run_completion(
+                    &endpoint,
+                    &prompt2,
+                    "Japanese",
+                    "easy Japanese",
+                    &translated,
+                )
                 .await
                 && !easy.is_empty()
             {
@@ -481,18 +644,265 @@ impl PlamoServerManager {
 
 impl Drop for PlamoServerManager {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.managed_child.lock()
-            && let Some(mut child) = guard.take()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.shutdown();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        future::{pending, poll_fn, ready},
+        sync::Arc,
+        task::Poll,
+    };
+    use tokio::time::Instant;
+
+    const A: &str = DEFAULT_PLAMO_ENDPOINT;
+    const B: &str = "http://127.0.0.1:18234";
+
+    #[derive(Clone, Default)]
+    struct Fake(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Fake {
+        fn spawn(&self) -> Result<Box<dyn ServerProcess + Send>, String> {
+            self.0.lock().unwrap().push("spawn");
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    impl ServerProcess for Fake {
+        fn alive(&mut self) -> std::io::Result<bool> {
+            match self.0.lock().unwrap().last() {
+                Some(&"error") => Err(std::io::Error::other("fake process error")),
+                Some(&"exit") => Ok(false),
+                _ => Ok(true),
+            }
+        }
+        fn kill(&mut self) {
+            self.0.lock().unwrap().push("kill");
+        }
+        fn wait(&mut self) {
+            self.0.lock().unwrap().push("wait");
+        }
+    }
+
+    async fn assert_pending<F: Future>(mut f: std::pin::Pin<&mut F>) {
+        poll_fn(|cx| {
+            assert!(f.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_rejects_unpolled_start_and_cannot_be_reset_by_stop() {
+        let manager = PlamoServerManager::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let accepted = manager.start_until(A, deadline, || ready(false), || panic!());
+        manager.shutdown();
+        manager.stop_if_managed();
+        assert!(accepted.await.unwrap_err().contains("stopped"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_probe_blocks_spawn() {
+        let manager = PlamoServerManager::new();
+        let result = manager
+            .start_until(
+                A,
+                Instant::now() + Duration::from_secs(15),
+                || {
+                    manager.shutdown();
+                    ready(false)
+                },
+                || panic!(),
+            )
+            .await;
+        assert!(result.unwrap_err().contains("stopped"));
+    }
+
+    #[tokio::test]
+    async fn endpoint_switch_reaps_old_child_before_probe_and_tracks_only_owned_server() {
+        for external in [false, true] {
+            let manager = PlamoServerManager::new();
+            let fake = Fake::default();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            manager.stop_if_managed();
+            let mut probes = [false, true].into_iter();
+            assert_eq!(
+                manager
+                    .start_until(
+                        A,
+                        deadline,
+                        || ready(probes.next().unwrap()),
+                        || fake.spawn()
+                    )
+                    .await,
+                Ok(true)
+            );
+            assert!(manager.managed_alive(A));
+            assert!(!manager.managed_alive(B));
+            let mut first = true;
+            let result = manager
+                .start_until(
+                    B,
+                    deadline,
+                    || {
+                        if std::mem::take(&mut first) {
+                            assert_eq!(*fake.0.lock().unwrap(), ["spawn", "kill", "wait"]);
+                            ready(external)
+                        } else {
+                            ready(true)
+                        }
+                    },
+                    || fake.spawn(),
+                )
+                .await;
+            assert_eq!(result, Ok(!external));
+            assert!(!manager.managed_alive(A));
+            assert_eq!(manager.managed_alive(B), !external);
+            manager.shutdown();
+            let cycle = ["spawn", "kill", "wait"];
+            assert_eq!(
+                *fake.0.lock().unwrap(),
+                cycle.repeat(if external { 1 } else { 2 })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_starts_share_one_ready_child() {
+        let manager = PlamoServerManager::new();
+        let fake = Fake::default();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let signal = tokio::sync::Notify::new();
+        let mut initial = true;
+        let mut first = Box::pin(manager.start_until(
+            A,
+            deadline,
+            || {
+                let first = std::mem::take(&mut initial);
+                let notified = signal.notified();
+                async move {
+                    if first {
+                        false
+                    } else {
+                        notified.await;
+                        true
+                    }
+                }
+            },
+            || fake.spawn(),
+        ));
+        assert_pending(first.as_mut()).await;
+        let mut second = Box::pin(manager.start_until(A, deadline, || ready(true), || panic!()));
+        assert_pending(second.as_mut()).await;
+        signal.notify_one();
+        assert_eq!(first.await, Ok(true));
+        assert_eq!(second.await, Ok(true));
+        assert_eq!(*fake.0.lock().unwrap(), ["spawn"]);
+        drop(manager);
+        assert_eq!(*fake.0.lock().unwrap(), ["spawn", "kill", "wait"]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_start_reaps_before_queued_retry() {
+        let manager = PlamoServerManager::new();
+        let fake = Fake::default();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut first =
+            Box::pin(manager.start_until(A, deadline, || ready(false), || fake.spawn()));
+        assert_pending(first.as_mut()).await;
+        let mut responses = [false, true].into_iter();
+        let mut retry = Box::pin(manager.start_until(
+            A,
+            deadline,
+            || ready(responses.next().unwrap()),
+            || fake.spawn(),
+        ));
+        assert_pending(retry.as_mut()).await;
+        drop(first);
+        assert_eq!(retry.await, Ok(true));
+        let mut reuse = Box::pin(manager.start_until(A, deadline, || ready(false), || panic!()));
+        assert_pending(reuse.as_mut()).await;
+        drop(reuse);
+        assert_eq!(*fake.0.lock().unwrap(), ["spawn", "kill", "wait", "spawn"]);
+    }
+
+    #[tokio::test]
+    async fn deadline_includes_stalled_probe_and_reaps_child() {
+        let manager = PlamoServerManager::new();
+        let fake = Fake::default();
+        let mut initial = true;
+        let result = manager
+            .start_until(
+                A,
+                Instant::now() + Duration::from_millis(100),
+                || {
+                    let first = std::mem::take(&mut initial);
+                    async move { if first { false } else { pending().await } }
+                },
+                || fake.spawn(),
+            )
+            .await;
+        assert!(result.unwrap_err().contains("timed out"));
+        assert!(!manager.managed_alive(A));
+        assert_eq!(*fake.0.lock().unwrap(), ["spawn", "kill", "wait"]);
+    }
+
+    #[tokio::test]
+    async fn ready_does_not_mask_shutdown_or_process_failure() {
+        for event in ["stop", "error", "exit"] {
+            let manager = PlamoServerManager::new();
+            let fake = Fake::default();
+            let mut initial = true;
+            let result = manager
+                .start_until(
+                    A,
+                    Instant::now() + Duration::from_secs(15),
+                    || {
+                        if std::mem::take(&mut initial) {
+                            return ready(false);
+                        }
+                        if event == "stop" {
+                            manager.stop_if_managed();
+                        } else {
+                            fake.0.lock().unwrap().push(event);
+                        }
+                        ready(true)
+                    },
+                    || fake.spawn(),
+                )
+                .await;
+            assert!(result.is_err());
+            assert!(!manager.managed_alive(A));
+            let expected: &[&str] = match event {
+                "stop" => &["spawn", "kill", "wait"],
+                "error" => &["spawn", "error", "kill", "wait"],
+                _ => &["spawn", "exit"],
+            };
+            assert_eq!(*fake.0.lock().unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn external_server_is_never_owned() {
+        let manager = PlamoServerManager::new();
+        assert_eq!(
+            manager
+                .start_until(
+                    A,
+                    Instant::now() + Duration::from_secs(15),
+                    || ready(true),
+                    || panic!()
+                )
+                .await,
+            Ok(false)
+        );
+        manager.stop_if_managed();
+        assert!(!manager.managed_alive(A));
+    }
 
     #[test]
     fn loopback_endpoint_validation_allows_only_local_http() {

@@ -528,10 +528,29 @@ enum ChordChartRequest {
 
 struct ChordWorkerGuard(Option<LiveBackend>);
 
+struct ChordAudioLookup {
+    backend: LiveBackend,
+    audio_id: String,
+}
+
+impl Drop for ChordAudioLookup {
+    fn drop(&mut self) {
+        let inner = &self.backend.inner;
+        if !inner.in_flight_cache_ids.lock().contains(&self.audio_id) {
+            let committed = inner.cache.read().get_cached_file(&self.audio_id).is_some();
+            self.backend
+                .resume_chart_after_audio(&self.audio_id, committed);
+        }
+    }
+}
+
 impl Drop for ChordWorkerGuard {
     fn drop(&mut self) {
         if let Some(backend) = &self.0 {
-            backend.inner.chord_charts.lock().worker_running = false;
+            let mut coordinator = backend.inner.chord_charts.lock();
+            for update in coordinator.cancel_worker() {
+                backend.emit_ws(WsEvent::ChordChartUpdated(update));
+            }
         }
     }
 }
@@ -541,7 +560,70 @@ struct ChordChartCoordinator {
     jobs: std::collections::HashMap<String, ChordChartUpdate>,
     pending: std::collections::VecDeque<(String, ChordChartRequest)>,
     worker_running: bool,
-    waiting_for_audio: std::collections::HashMap<String, ChordChartRequest>,
+    reserved: Option<(String, ChordChartRequest)>,
+    waiting_for_audio: HashMap<String, (String, ChordChartRequest)>,
+}
+
+impl ChordChartCoordinator {
+    fn cancel_worker(&mut self) -> Vec<ChordChartUpdate> {
+        self.worker_running = false;
+        self.reserved
+            .take()
+            .into_iter()
+            .chain(self.pending.drain(..))
+            .filter_map(|(id, _)| {
+                let update = self.jobs.get_mut(&id)?;
+                update.stage = ChordChartJobStage::Failed;
+                update.message = Some("Chord transcription cancelled".into());
+                Some(update.clone())
+            })
+            .collect()
+    }
+
+    fn reserve_next(&mut self, current: Option<&str>) -> Option<(String, ChordChartRequest)> {
+        if self.reserved.is_some() {
+            return None;
+        }
+        let index = self
+            .pending
+            .iter()
+            .position(|(id, _)| Some(id.as_str()) == current);
+        if index.is_none() && current.is_some_and(|id| self.waiting_for_audio.contains_key(id)) {
+            return None;
+        }
+        let index = index
+            .or_else(|| {
+                self.pending
+                    .iter()
+                    .position(|(_, request)| *request == ChordChartRequest::Explicit)
+            })
+            .unwrap_or_default();
+        self.reserved = self.pending.remove(index);
+        self.reserved.clone()
+    }
+
+    fn yield_to_current(&mut self, current: Option<&str>) -> Option<(String, ChordChartRequest)> {
+        let current = current?;
+        let (id, _) = self.reserved.as_ref()?;
+        if id == current
+            || self
+                .jobs
+                .get(id)
+                .is_some_and(|job| job.stage == ChordChartJobStage::Transcribing)
+            || !(self.waiting_for_audio.contains_key(current)
+                || self.pending.iter().any(|(id, _)| id == current))
+        {
+            return None;
+        }
+        self.reserved.take()
+    }
+
+    fn take_audio_waiters(&mut self, audio_id: &str) -> Vec<(String, ChordChartRequest)> {
+        self.waiting_for_audio
+            .extract_if(|_, (source, _)| source == audio_id)
+            .map(|(id, (_, request))| (id, request))
+            .collect()
+    }
 }
 
 struct LiveInner {
@@ -1428,7 +1510,7 @@ impl LiveBackend {
             .sidecars_shutting_down
             .store(true, Ordering::Release);
         self.inner.sheetsage.shutdown();
-        self.inner.talk_translate.stop_if_managed();
+        self.inner.talk_translate.shutdown();
     }
 
     /// Push a [`WsEvent`] to all connected WebSocket sessions.
@@ -3392,6 +3474,24 @@ impl LiveBackend {
         });
     }
 
+    fn chord_cache_key(audio_id: &str) -> String {
+        format!("chord-source/v1/{audio_id}")
+    }
+
+    fn cached_chord_chart(&self, audio_id: &str) -> Option<rytm_core::TrackChordChart> {
+        let (version, json) = self
+            .inner
+            .db
+            .get_chord_chart(&Self::chord_cache_key(audio_id))
+            .ok()??;
+        let mut chart = serde_json::from_str::<rytm_core::TrackChordChart>(&json).ok()?;
+        if version != CHORD_CHART_VERSION || chart.version != CHORD_CHART_VERSION {
+            return None;
+        }
+        chart.sanitize();
+        Some(chart)
+    }
+
     fn ensure_chord_chart(
         &self,
         id: &str,
@@ -3399,11 +3499,7 @@ impl LiveBackend {
         transcribe: bool,
     ) -> Option<ChordChartUpdate> {
         let mut coordinator = self.inner.chord_charts.lock();
-        if let Ok(Some((CHORD_CHART_VERSION, json))) = self.inner.db.get_chord_chart(id)
-            && let Ok(mut chart) = serde_json::from_str::<rytm_core::TrackChordChart>(&json)
-            && chart.version == CHORD_CHART_VERSION
-        {
-            chart.sanitize();
+        if let Some(chart) = self.cached_chord_chart(&self.audio_id(id)) {
             return Some(ChordChartUpdate {
                 track_id: id.into(),
                 stage: ChordChartJobStage::Ready,
@@ -3420,8 +3516,18 @@ impl LiveBackend {
             {
                 *queued_request = (*queued_request).max(request);
             }
-            if let Some(waiting_request) = coordinator.waiting_for_audio.get_mut(id) {
+            if let Some((source, waiting_request)) = coordinator.waiting_for_audio.get_mut(id) {
                 *waiting_request = (*waiting_request).max(request);
+                if *source != self.audio_id(id) {
+                    let priority = *waiting_request;
+                    coordinator.waiting_for_audio.remove(id);
+                    self.requeue_chord_job(&mut coordinator, id, priority);
+                }
+            }
+            if let Some((reserved_id, priority)) = coordinator.reserved.as_mut()
+                && reserved_id == id
+            {
+                *priority = (*priority).max(request);
             }
         }
         if let Some(update) = coordinator.jobs.get(id)
@@ -3465,8 +3571,12 @@ impl LiveBackend {
     ) {
         coordinator.pending.push_back((id.into(), request));
         if coordinator.pending.len() > MAX_PENDING_CHORD_JOBS {
-            let index = coordinator.pending.iter().enumerate()
-                .min_by_key(|(_, (_, request))| *request)
+            let current = self.current_chart_track();
+            let index = coordinator
+                .pending
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (id, request))| (Some(id) == current.as_ref(), *request))
                 .map(|(index, _)| index)
                 .expect("nonempty chord queue");
             let (evicted, _) = coordinator.pending.remove(index).unwrap();
@@ -3491,36 +3601,56 @@ impl LiveBackend {
     async fn run_chord_worker(&self, mut guard: ChordWorkerGuard) {
         while let Some((id, request)) = self.next_chord_job(&mut guard) {
             let active = self.current_chart_track().as_deref() == Some(id.as_str());
-            let next = self.inner.player.read().peek_next().is_some_and(|track| track.id == id);
-            let eligible = active || next || (request == ChordChartRequest::Explicit
-                && self.inner.db.list_history(MAX_PENDING_CHORD_JOBS)
-                    .is_ok_and(|tracks| tracks.iter().any(|track| track.id == id)));
+            let next = self
+                .inner
+                .player
+                .read()
+                .peek_next()
+                .is_some_and(|track| track.id == id);
+            let eligible = active
+                || next
+                || (request == ChordChartRequest::Explicit
+                    && self
+                        .inner
+                        .db
+                        .list_history(MAX_PENDING_CHORD_JOBS)
+                        .is_ok_and(|tracks| tracks.iter().any(|track| track.id == id)));
+            let audio_id = self.audio_id(&id);
             let result = if eligible {
-                self.run_chord_job(&id, request).await
+                self.run_chord_job(&id, &audio_id).await
             } else {
                 Err("Track is no longer eligible for chord transcription".into())
             };
-            if let Err(message) = result {
-                self.set_chord_stage(&id, ChordChartJobStage::Failed, Some(message), None);
-            }
+            self.finish_chord_job(&id, &audio_id, result);
         }
+    }
+
+    fn finish_chord_job(
+        &self,
+        id: &str,
+        audio_id: &str,
+        result: Result<Option<rytm_core::TrackChordChart>, String>,
+    ) {
+        let mut coordinator = self.inner.chord_charts.lock();
+        let Some((_, request)) = coordinator.reserved.take() else {
+            return;
+        };
+        if self.audio_id(id) != audio_id {
+            self.requeue_chord_job(&mut coordinator, id, request);
+            return;
+        }
+        let (stage, message, chart) = match result {
+            Ok(Some(chart)) => (ChordChartJobStage::Ready, None, Some(chart)),
+            Err(message) => (ChordChartJobStage::Failed, Some(message), None),
+            Ok(None) => unreachable!("deferred jobs release their reservation"),
+        };
+        self.set_chord_stage(&mut coordinator, id, stage, message, chart);
     }
 
     fn next_chord_job(&self, guard: &mut ChordWorkerGuard) -> Option<(String, ChordChartRequest)> {
         let active = self.current_chart_track();
         let mut coordinator = self.inner.chord_charts.lock();
-        let priority = coordinator
-            .pending
-            .iter()
-            .position(|(id, _)| Some(id) == active.as_ref())
-            .or_else(|| {
-                coordinator
-                    .pending
-                    .iter()
-                    .position(|(_, request)| *request == ChordChartRequest::Explicit)
-            })
-            .unwrap_or_default();
-        let job = coordinator.pending.remove(priority);
+        let job = coordinator.reserve_next(active.as_deref());
         if job.is_none() {
             coordinator.worker_running = false;
             guard.0 = None;
@@ -3530,6 +3660,7 @@ impl LiveBackend {
 
     fn set_chord_stage(
         &self,
+        coordinator: &mut ChordChartCoordinator,
         id: &str,
         stage: ChordChartJobStage,
         message: Option<String>,
@@ -3541,7 +3672,6 @@ impl LiveBackend {
             message,
             chart,
         };
-        let mut coordinator = self.inner.chord_charts.lock();
         if stage == ChordChartJobStage::Ready {
             coordinator.jobs.remove(id);
         } else {
@@ -3550,28 +3680,91 @@ impl LiveBackend {
         self.emit_ws(WsEvent::ChordChartUpdated(update));
     }
 
-    fn resume_chart_after_audio(&self, id: &str, committed: bool) {
+    fn resume_chart_after_audio(&self, audio_id: &str, committed: bool) {
         let mut coordinator = self.inner.chord_charts.lock();
-        let Some(request) = coordinator.waiting_for_audio.remove(id) else {
+        let waiters = coordinator.take_audio_waiters(audio_id);
+        if waiters.is_empty() {
             return;
-        };
-        if committed {
-            self.queue_chord_job(&mut coordinator, id, request);
-            self.dispatch_chord_worker(&mut coordinator);
-        } else if let Some(update) = coordinator.jobs.get_mut(id) {
-            update.stage = ChordChartJobStage::Failed;
-            update.message = Some("Could not cache audio for transcription".into());
-            self.emit_ws(WsEvent::ChordChartUpdated(update.clone()));
         }
+        for (id, request) in waiters {
+            if committed || self.audio_id(&id) != audio_id {
+                self.requeue_chord_job(&mut coordinator, &id, request);
+            } else if let Some(update) = coordinator.jobs.get_mut(&id) {
+                update.stage = ChordChartJobStage::Failed;
+                update.message = Some("Could not cache audio for transcription".into());
+                self.emit_ws(WsEvent::ChordChartUpdated(update.clone()));
+            }
+        }
+        self.dispatch_chord_worker(&mut coordinator);
     }
 
-    async fn run_chord_job(&self, id: &str, request: ChordChartRequest) -> Result<(), String> {
+    fn requeue_chord_job(
+        &self,
+        coordinator: &mut ChordChartCoordinator,
+        id: &str,
+        request: ChordChartRequest,
+    ) {
+        if let Some(update) = coordinator.jobs.get_mut(id) {
+            update.stage = ChordChartJobStage::Queued;
+            self.emit_ws(WsEvent::ChordChartUpdated(update.clone()));
+        }
+        self.queue_chord_job(coordinator, id, request);
+    }
+
+    fn keep_chord_reservation(
+        &self,
+        id: &str,
+        audio_id: &str,
+        submit: bool,
+    ) -> Result<bool, String> {
+        let mut coordinator = self.inner.chord_charts.lock();
+        let current = self.current_chart_track();
+        if let Some((deferred, request)) = coordinator.yield_to_current(current.as_deref()) {
+            self.requeue_chord_job(&mut coordinator, &deferred, request);
+            return Ok(false);
+        }
+        let Some((_, request)) = coordinator.reserved.as_ref() else {
+            return Ok(false);
+        };
+        if current.as_deref() != Some(id)
+            && *request != ChordChartRequest::Explicit
+            && !self
+                .inner
+                .player
+                .read()
+                .peek_next()
+                .is_some_and(|track| track.id == id)
+        {
+            return Err("Track is no longer eligible for chord transcription".into());
+        }
+        if self.audio_id(id) != audio_id {
+            let (_, request) = coordinator.reserved.take().unwrap();
+            self.requeue_chord_job(&mut coordinator, id, request);
+            return Ok(false);
+        }
+        if submit {
+            let update = coordinator.jobs.get_mut(id).expect("reserved chord job");
+            update.stage = ChordChartJobStage::Transcribing;
+            self.emit_ws(WsEvent::ChordChartUpdated(update.clone()));
+        }
+        Ok(true)
+    }
+
+    async fn run_chord_job(
+        &self,
+        id: &str,
+        audio_id: &str,
+    ) -> Result<Option<rytm_core::TrackChordChart>, String> {
+        let stop_epoch = self.inner.sheetsage.stop_epoch();
         let config = self.inner.config.read().sheetsage.clone();
         if !config.enabled || self.inner.sidecars_shutting_down.load(Ordering::Acquire) {
             return Err("SheetSage2 is disabled".into());
         }
+        if let Some(chart) = self.cached_chord_chart(audio_id) {
+            return Ok(Some(chart));
+        }
         let cached_audio = || {
-            let cached = self.inner.cache.read().get_cached_file(id);
+            let cached = self.inner.cache.read().get_cached_file(audio_id);
             cached.or_else(|| {
                 id.starts_with("local:")
                     .then(|| self.resolve_local_audio_path_for_analysis(id))
@@ -3591,39 +3784,73 @@ impl LiveBackend {
                     message: None,
                     chart: None,
                 };
-                coordinator.waiting_for_audio.insert(id.into(), request);
+                let (_, request) = coordinator.reserved.take().expect("reserved chord job");
+                coordinator
+                    .waiting_for_audio
+                    .insert(id.into(), (audio_id.to_owned(), request));
                 coordinator.jobs.insert(id.into(), update.clone());
                 self.emit_ws(WsEvent::ChordChartUpdated(update));
             }
             if cached_audio().is_some() {
-                self.resume_chart_after_audio(id, true);
-                return Ok(());
+                self.resume_chart_after_audio(audio_id, true);
+                return Ok(None);
             }
-            let bg = self.clone();
+            let lookup = ChordAudioLookup {
+                backend: self.clone(),
+                audio_id: audio_id.to_owned(),
+            };
             let id = id.to_owned();
             tokio::spawn(async move {
-                bg.resolve_and_cache_audio(&id).await;
-                if !bg.inner.in_flight_cache_ids.lock().contains(&id) {
-                    let committed = bg.inner.cache.read().get_cached_file(&id).is_some();
-                    bg.resume_chart_after_audio(&id, committed);
-                }
+                lookup
+                    .backend
+                    .resolve_and_cache_audio(&id, &lookup.audio_id)
+                    .await;
             });
-            return Ok(());
+            return Ok(None);
         };
 
-        self.set_chord_stage(id, ChordChartJobStage::StartingEngine, None, None);
+        if !self.keep_chord_reservation(id, audio_id, false)? {
+            return Ok(None);
+        }
+        self.set_chord_stage(
+            &mut self.inner.chord_charts.lock(),
+            id,
+            ChordChartJobStage::StartingEngine,
+            None,
+            None,
+        );
+        let validate = || -> Result<(), String> {
+            let current = self.inner.config.read();
+            let latest = &current.sheetsage;
+            if !latest.enabled || self.inner.sidecars_shutting_down.load(Ordering::Acquire) {
+                return Err("SheetSage2 is disabled".into());
+            }
+            if latest.endpoint != config.endpoint
+                || latest.threads != config.threads
+                || (config.auto_start && !latest.auto_start)
+                || self.inner.sheetsage.stop_epoch() != stop_epoch
+            {
+                return Err("SheetSage2 was stopped or reconfigured".into());
+            }
+            Ok(())
+        };
         let status = self.inner.sheetsage.status(&config).await;
         if !status.running {
+            validate()?;
+            if !self.keep_chord_reservation(id, audio_id, false)? {
+                return Ok(None);
+            }
             if !config.auto_start {
                 return Err("SheetSage2 is not running".into());
             }
-            self.inner.sheetsage.start(&config).await?;
+            self.inner
+                .sheetsage
+                .start_at_epoch(&config, stop_epoch, validate)
+                .await?;
         }
-        if !self.inner.config.read().sheetsage.enabled
-            || self.inner.sidecars_shutting_down.load(Ordering::Acquire)
-        {
-            self.inner.sheetsage.shutdown();
-            return Err("SheetSage2 is disabled".into());
+        validate()?;
+        if !self.keep_chord_reservation(id, audio_id, false)? {
+            return Ok(None);
         }
         let mut file = tokio::fs::File::open(path)
             .await
@@ -3638,46 +3865,58 @@ impl LiveBackend {
         if bytes.is_empty() || bytes.len() > MAX_OFFLINE_CACHE_BYTES {
             return Err("Audio exceeds the SheetSage2 transcription limit or is empty".into());
         }
-        let config = self.inner.config.read().sheetsage.clone();
-        if !config.enabled || self.inner.sidecars_shutting_down.load(Ordering::Acquire) {
-            return Err("SheetSage2 is disabled".into());
+        validate()?;
+        if !self.keep_chord_reservation(id, audio_id, false)? {
+            return Ok(None);
         }
-        self.set_chord_stage(id, ChordChartJobStage::Transcribing, None, None);
-        let chart = self
+        let Some(chart) = self
             .inner
             .sheetsage
-            .transcribe_bytes(&config, bytes, &mime)
-            .await?;
+            .transcribe_checked(&config, bytes, &mime, validate, || {
+                self.keep_chord_reservation(id, audio_id, true)
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
         let json = serde_json::to_string(&chart).map_err(|err| err.to_string())?;
         self.inner
             .db
-            .upsert_chord_chart(id, CHORD_CHART_VERSION, &json)
+            .upsert_chord_chart(&Self::chord_cache_key(audio_id), CHORD_CHART_VERSION, &json)
             .map_err(|err| err.to_string())?;
-        self.set_chord_stage(id, ChordChartJobStage::Ready, None, Some(chart));
-        Ok(())
+        Ok(Some(chart))
     }
 
-    async fn resolve_and_cache_audio(&self, id: &str) {
+    async fn resolve_and_cache_audio(&self, id: &str, audio_id: &str) {
         if id.starts_with("local:")
             || self.inner.config.read().cache_max_mb == 0
-            || self.inner.cache.read().get_cached_file(id).is_some()
-            || self.inner.in_flight_cache_ids.lock().contains(id)
+            || self.inner.cache.read().get_cached_file(audio_id).is_some()
+            || self.inner.in_flight_cache_ids.lock().contains(audio_id)
         {
             return;
         }
-        if let Ok(stream) = self.ask_audio(id).await {
+        if let Ok(stream) = self.ask_audio(audio_id).await {
             let duration_ms = if stream.is_hls {
                 let player = self.inner.player.read();
                 let snapshot = &player.snapshot;
-                snapshot.current_video.as_ref().filter(|video| video.id == id)
+                snapshot
+                    .current_video
+                    .as_ref()
+                    .filter(|video| video.id == id)
                     .map(|video| video.duration_ms)
-                    .or_else(|| snapshot.current_track.iter().chain(&snapshot.queue.items)
-                        .find(|track| track.id == id).map(|track| track.duration_ms))
+                    .or_else(|| {
+                        snapshot
+                            .current_track
+                            .iter()
+                            .chain(&snapshot.queue.items)
+                            .find(|track| track.id == id)
+                            .map(|track| track.duration_ms)
+                    })
                     .unwrap_or_default()
             } else {
                 0
             };
-            self.spawn_offline_cache_population(id.to_owned(), &stream, duration_ms);
+            self.spawn_offline_cache_population(audio_id.to_owned(), &stream, duration_ms);
         }
     }
 
@@ -3685,7 +3924,7 @@ impl LiveBackend {
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let bg = self.clone();
             rt.spawn(async move {
-                bg.resolve_and_cache_audio(&id).await;
+                bg.resolve_and_cache_audio(&id, &bg.audio_id(&id)).await;
             });
         }
     }
@@ -11593,6 +11832,72 @@ mod tests {
     use rytm_innertube::AuthCookie;
     use std::sync::atomic::AtomicUsize;
 
+    #[test]
+    fn chord_reservation_waits_for_current_stand_in_and_resumes_logical_ids_once() {
+        use ChordChartRequest::*;
+        let mut queue = ChordChartCoordinator::default();
+        queue.pending.push_back(("next".into(), Prefetch));
+        queue
+            .waiting_for_audio
+            .insert("current".into(), ("blob".into(), Active));
+        queue
+            .waiting_for_audio
+            .insert("other".into(), ("blob".into(), Explicit));
+        assert!(queue.reserve_next(Some("current")).is_none());
+        assert!(queue.take_audio_waiters("current").is_empty());
+        let resumed = queue.take_audio_waiters("blob");
+        assert_eq!(resumed.len(), 2);
+        assert!(queue.take_audio_waiters("blob").is_empty());
+        queue.pending.extend(resumed);
+        let (id, priority) = queue.reserve_next(Some("current")).unwrap();
+        assert_eq!(id, "current");
+        assert!(priority == Active);
+        assert!(queue.reserve_next(Some("current")).is_none());
+        queue.reserved.take();
+        assert_eq!(queue.reserve_next(None).unwrap().0, "other");
+    }
+
+    #[test]
+    fn chord_reservation_yields_until_submission_and_recovers_on_cancel() {
+        use ChordChartJobStage::*;
+        use ChordChartRequest::*;
+        for stage in [Queued, StartingEngine, Transcribing] {
+            let mut queue = ChordChartCoordinator {
+                worker_running: true,
+                ..Default::default()
+            };
+            queue.pending.push_back(("next".into(), Prefetch));
+            queue.reserve_next(None).unwrap();
+            queue.jobs.insert(
+                "next".into(),
+                ChordChartUpdate {
+                    track_id: "next".into(),
+                    stage,
+                    message: None,
+                    chart: None,
+                },
+            );
+            queue.pending.push_back(("current".into(), Active));
+            let deferred = queue.yield_to_current(Some("current"));
+            if stage == Transcribing {
+                assert!(deferred.is_none());
+                assert!(queue.reserve_next(Some("current")).is_none());
+            } else {
+                queue.pending.push_back(deferred.unwrap());
+                assert_eq!(queue.reserve_next(Some("current")).unwrap().0, "current");
+                queue.reserved.take();
+                assert_eq!(queue.reserve_next(None).unwrap().0, "next");
+            }
+            let failed = queue.cancel_worker().remove(0);
+            assert_eq!(failed.stage, Failed);
+            assert_eq!(failed.track_id, "next");
+            assert!(!queue.worker_running);
+            assert!(queue.reserved.is_none());
+            assert!(queue.pending.is_empty());
+            assert!(queue.cancel_worker().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn hidden_recommendations_preserve_cached_home_library_and_playback() {
         let (dir, backend) = security_test_backend();
@@ -16206,6 +16511,167 @@ mod tests {
             "unexpected source: {}",
             bundle.source
         );
+    }
+
+    #[tokio::test]
+    async fn chord_cache_isolates_legacy_rows_and_requeues_changed_sources() {
+        let (dir, backend) = security_test_backend();
+        backend.inner.config.write().sheetsage.enabled = true;
+        let db = &backend.inner.db;
+        let json = serde_json::to_string(&rytm_core::TrackChordChart::default()).unwrap();
+        db.upsert_chord_chart("a", CHORD_CHART_VERSION, &json)
+            .unwrap();
+        db.upsert_chord_chart(
+            &LiveBackend::chord_cache_key("b"),
+            CHORD_CHART_VERSION,
+            &json,
+        )
+        .unwrap();
+        let request = ChordChartRequest::Active;
+        assert!(backend.ensure_chord_chart("a", request, false).is_none());
+        assert!(backend.ensure_chord_chart("c", request, false).is_none());
+        assert!(
+            backend
+                .ensure_chord_chart("b", request, false)
+                .unwrap()
+                .chart
+                .is_some()
+        );
+        {
+            let mut queue = backend.inner.chord_charts.lock();
+            queue.worker_running = true;
+        }
+        backend.ensure_chord_chart("a", request, true);
+        {
+            let mut queue = backend.inner.chord_charts.lock();
+            assert_eq!(queue.reserve_next(Some("a")).unwrap().0, "a");
+        }
+        let result = backend.run_chord_job("a", "b").await;
+        assert!(matches!(result, Ok(Some(_))));
+        backend.finish_chord_job("a", "b", result);
+        {
+            let queue = backend.inner.chord_charts.lock();
+            assert!(queue.reserved.is_none());
+            assert_eq!(queue.pending.len(), 1);
+            assert_eq!(queue.pending[0].0, "a");
+            assert_eq!(queue.jobs["a"].stage, ChordChartJobStage::Queued);
+            assert!(queue.jobs["a"].chart.is_none());
+        }
+        assert_eq!(db.get_chord_chart("a").unwrap().unwrap().1, json);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn chord_selection_during_final_health_check_preempts_before_post() {
+        check_chord_health_race(HealthChange::Selection).await;
+    }
+
+    enum HealthChange {
+        Selection,
+        Endpoint,
+        Threads,
+        AutoStart,
+        Stop,
+    }
+
+    #[tokio::test]
+    async fn chord_reconfiguration_during_final_health_check_blocks_stale_requests() {
+        for change in [
+            HealthChange::Endpoint,
+            HealthChange::Threads,
+            HealthChange::AutoStart,
+            HealthChange::Stop,
+        ] {
+            check_chord_health_race(change).await;
+        }
+    }
+
+    async fn check_chord_health_race(change: HealthChange) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let checks = Arc::new(AtomicUsize::new(0));
+        let observed = checks.clone();
+        let fail_health = matches!(change, HealthChange::AutoStart | HealthChange::Stop);
+        let checking = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let started = checking.clone();
+        let release = resume.clone();
+        let (sent, mut posts) = tokio::sync::mpsc::unbounded_channel();
+        let router = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(move || async move {
+                    if checks.fetch_add(1, Ordering::AcqRel) == 1 {
+                        started.notify_one();
+                        release.notified().await;
+                        return axum::Json(serde_json::json!({"ok": !fail_health}));
+                    }
+                    axum::Json(serde_json::json!({"ok": true}))
+                }),
+            )
+            .route(
+                "/v1/transcribe",
+                axum::routing::post(move |body: axum::body::Bytes| async move {
+                    sent.send(body).unwrap();
+                    axum::Json(serde_json::json!({"chart": {"version": 1, "duration_ms": 1}}))
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (dir, backend) = security_test_backend();
+        {
+            let mut config = backend.inner.config.write();
+            config.sheetsage.enabled = true;
+            config.sheetsage.endpoint = endpoint;
+            config.sheetsage.auto_start = fail_health;
+        }
+        for id in ["old", "new"] {
+            backend
+                .store_cached_audio(id.into(), "audio/mp4".into(), id.as_bytes().to_vec())
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            backend.inner.player.write().snapshot.current_track = Some(fallback_track("old"));
+            backend.ensure_chord_chart("old", ChordChartRequest::Active, true);
+            checking.notified().await;
+            assert_eq!(
+                backend.inner.chord_charts.lock().jobs["old"].stage,
+                ChordChartJobStage::StartingEngine
+            );
+            if !matches!(change, HealthChange::Selection) {
+                let original = backend.inner.config.read().sheetsage.clone();
+                match change {
+                    HealthChange::Endpoint => backend.inner.config.write().sheetsage.endpoint.clear(),
+                    HealthChange::Threads => backend.inner.config.write().sheetsage.threads ^= 1,
+                    HealthChange::AutoStart => backend.inner.config.write().sheetsage.auto_start = false,
+                    HealthChange::Stop => backend.inner.sheetsage.shutdown(),
+                    HealthChange::Selection => unreachable!(),
+                }
+                resume.notify_one();
+                while backend.inner.chord_charts.lock().worker_running {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(observed.load(Ordering::Acquire), 2);
+                assert!(posts.try_recv().is_err());
+                backend.inner.config.write().sheetsage = original;
+            }
+            backend.inner.player.write().snapshot.current_track = Some(fallback_track("new"));
+            backend.ensure_chord_chart("new", ChordChartRequest::Active, true);
+            resume.notify_one();
+            assert_eq!(&posts.recv().await.unwrap()[..], b"new");
+            while backend.inner.chord_charts.lock().worker_running {
+                tokio::task::yield_now().await;
+            }
+            assert!(posts.try_recv().is_err());
+            assert!(backend.cached_chord_chart("old").is_none());
+            assert!(backend.cached_chord_chart("new").is_some());
+        })
+        .await
+        .unwrap();
+        server.abort();
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
