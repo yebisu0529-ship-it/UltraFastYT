@@ -73,19 +73,14 @@ impl HqResizeConfig {
     }
 }
 
-/// Decode the first frame of encoded image bytes (JPEG/PNG/WebP) with strict
-/// header dimension and memory allocation bounds.
-///
-/// Checks header dimensions via [`ImageReader::into_dimensions`] before
-/// allocating pixel buffers, configures [`Limits`] (`max_image_width`,
-/// `max_image_height`, `max_alloc`), and returns an [`RgbaImage`] of the first
-/// decoded frame. Suitable for cover art and wallpaper decoding.
-pub fn decode_bounded_rgba(
+/// Validate encoded raster header dimensions and decoded RGBA byte budget
+/// via [`ImageReader::into_dimensions`] without decompressing pixel data.
+pub fn validate_bounded_raster_header(
     bytes: &[u8],
     max_width: u32,
     max_height: u32,
     max_decoded_bytes: usize,
-) -> std::result::Result<RgbaImage, String> {
+) -> std::result::Result<(u32, u32), String> {
     if max_width == 0 || max_height == 0 || max_decoded_bytes == 0 {
         return Err("image decode bounds must be non-zero".to_string());
     }
@@ -113,6 +108,23 @@ pub fn decode_bounded_rgba(
             "decoded RGBA size {decoded_bytes} bytes exceeds limit {max_decoded_bytes} bytes"
         ));
     }
+    Ok((width, height))
+}
+
+/// Decode the first frame of encoded image bytes (JPEG/PNG/WebP) with strict
+/// header dimension and memory allocation bounds.
+///
+/// Checks header dimensions via [`ImageReader::into_dimensions`] before
+/// allocating pixel buffers, configures [`Limits`] (`max_image_width`,
+/// `max_image_height`, `max_alloc`), and returns an [`RgbaImage`] of the first
+/// decoded frame. Suitable for cover art and wallpaper decoding.
+pub fn decode_bounded_rgba(
+    bytes: &[u8],
+    max_width: u32,
+    max_height: u32,
+    max_decoded_bytes: usize,
+) -> std::result::Result<RgbaImage, String> {
+    validate_bounded_raster_header(bytes, max_width, max_height, max_decoded_bytes)?;
 
     let mut limits = Limits::default();
     limits.max_image_width = Some(max_width);
@@ -427,5 +439,24 @@ mod tests {
         assert!(too_many_bytes.is_err());
 
         assert!(decode_bounded_rgba(b"not an image", 64, 64, 1024).is_err());
+    }
+
+    #[test]
+    fn validate_bounded_raster_header_checks_dimensions_and_byte_budget() {
+        let src = make_checker_rgba(48, 24);
+        let mut png_bytes = Vec::new();
+        src.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+
+        assert_eq!(
+            validate_bounded_raster_header(&png_bytes, 48, 24, 48 * 24 * 4).unwrap(),
+            (48, 24)
+        );
+        assert!(validate_bounded_raster_header(&png_bytes, 0, 24, 48 * 24 * 4).is_err());
+        assert!(validate_bounded_raster_header(&png_bytes, 47, 24, 48 * 24 * 4).is_err());
+        assert!(validate_bounded_raster_header(&png_bytes, 48, 23, 48 * 24 * 4).is_err());
+        assert!(validate_bounded_raster_header(&png_bytes, 48, 24, 48 * 24 * 4 - 1).is_err());
+        assert!(validate_bounded_raster_header(b"\x89PNG\r\n\x1a\ntru", 64, 64, 4096).is_err());
+        assert!(validate_bounded_raster_header(b"not an image", 64, 64, 4096).is_err());
     }
 }

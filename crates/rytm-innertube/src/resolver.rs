@@ -1088,36 +1088,13 @@ impl StreamResolver {
     /// 403/broken clients (for instance signed-in endpoints returning stale URLs)
     /// fall through to the next playable client.
     async fn probe_stream_reachable(&self, candidates: &[StreamCandidate]) -> Result<bool> {
-        let direct_audio: Vec<StreamCandidate> = candidates
-            .iter()
-            .filter(|c| {
-                !c.is_hls
-                    && c.has_audio
-                    && (c.url.starts_with("http://") || c.url.starts_with("https://"))
-            })
-            .cloned()
-            .collect();
-        let probe_stream = select_best_audio_candidate(&direct_audio)
-            .map(|c| to_resolved(c, false))
-            .or_else(|| {
-                let direct_video: Vec<StreamCandidate> = candidates
-                    .iter()
-                    .filter(|c| {
-                        !c.is_hls
-                            && c.has_video
-                            && (c.url.starts_with("http://") || c.url.starts_with("https://"))
-                    })
-                    .cloned()
-                    .collect();
-                select_video_with_max_height(&direct_video, 1080)
-            });
-        let Some(stream) = probe_stream else {
+        let Some(candidate) = select_direct_probe_candidate(candidates) else {
             return Ok(false);
         };
         self.probe_url_reachable(
-            &stream.url,
-            stream.user_agent.as_deref(),
-            stream.content_length,
+            &candidate.url,
+            candidate.user_agent.as_deref(),
+            candidate.content_length,
         )
         .await
     }
@@ -2481,7 +2458,9 @@ fn direct_or_hls_pool<'a>(
     }
 }
 
-fn pick_first_max_audio<'a>(pool: Vec<&'a StreamCandidate>) -> Option<&'a StreamCandidate> {
+fn pick_first_max_audio<'a>(
+    pool: impl IntoIterator<Item = &'a StreamCandidate>,
+) -> Option<&'a StreamCandidate> {
     let mut best: Option<(&'a StreamCandidate, (AudioTrackKind, u8, u64, u32))> = None;
     for c in pool {
         let s = audio_fidelity_score(c);
@@ -2490,6 +2469,46 @@ fn pick_first_max_audio<'a>(pool: Vec<&'a StreamCandidate>) -> Option<&'a Stream
         }
     }
     best.map(|(c, _)| c)
+}
+
+fn is_direct_http_candidate(c: &StreamCandidate) -> bool {
+    !c.is_hls && (c.url.starts_with("http://") || c.url.starts_with("https://"))
+}
+
+fn select_direct_probe_candidate(candidates: &[StreamCandidate]) -> Option<&StreamCandidate> {
+    pick_first_max_audio(
+        candidates
+            .iter()
+            .filter(|c| is_direct_http_candidate(c) && c.has_audio && !c.has_video),
+    )
+    .or_else(|| {
+        pick_first_max_audio(
+            candidates
+                .iter()
+                .filter(|c| is_direct_http_candidate(c) && c.has_audio),
+        )
+    })
+    .or_else(|| {
+        let direct_video = || {
+            candidates
+                .iter()
+                .filter(|c| is_direct_http_candidate(c) && c.has_video)
+        };
+        direct_video()
+            .filter(|c| c.height.is_some_and(|h| h <= 1080))
+            .max_by_key(|c| {
+                (
+                    c.height.unwrap_or(0),
+                    codec_is_h264(&c.codec),
+                    c.fps.unwrap_or(0),
+                    c.bitrate,
+                )
+            })
+            .or_else(|| {
+                direct_video()
+                    .min_by_key(|c| (c.height.unwrap_or(u64::MAX), std::cmp::Reverse(c.bitrate)))
+            })
+    })
 }
 
 fn select_best_audio_candidate(candidates: &[StreamCandidate]) -> Option<&StreamCandidate> {
@@ -4374,5 +4393,183 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn select_direct_probe_candidate_preserves_audio_and_video_priority_without_cloning() {
+        let mk = |itag: u32,
+                  url: &str,
+                  mime: &str,
+                  codec: &str,
+                  bitrate: u64,
+                  has_audio: bool,
+                  has_video: bool,
+                  height: Option<u64>,
+                  is_hls: bool| StreamCandidate {
+            itag,
+            url: url.into(),
+            mime_type: mime.into(),
+            codec: codec.into(),
+            bitrate,
+            content_length: Some(1234),
+            has_audio,
+            has_video,
+            height,
+            width: None,
+            fps: Some(30),
+            is_hls,
+            sample_rate: Some(48_000),
+            loudness_lkfs: None,
+            audio_track_kind: AudioTrackKind::Unspecified,
+            user_agent: Some("ProbeUA/1.0".into()),
+        };
+
+        let hls_flac = mk(
+            999,
+            "https://hls/manifest.m3u8",
+            "audio/flac",
+            "flac",
+            900_000,
+            true,
+            false,
+            None,
+            true,
+        );
+        let non_http = mk(
+            251,
+            "rtmp://direct/opus",
+            "audio/webm",
+            "opus",
+            160_000,
+            true,
+            false,
+            None,
+            false,
+        );
+        assert!(select_direct_probe_candidate(&[hls_flac.clone(), non_http.clone()]).is_none());
+
+        let audio_140 = mk(
+            140,
+            "https://direct/140",
+            "audio/mp4",
+            "mp4a.40.2",
+            128_000,
+            true,
+            false,
+            None,
+            false,
+        );
+        let audio_251_first = mk(
+            251,
+            "https://direct/251-first",
+            "audio/webm",
+            "opus",
+            140_000,
+            true,
+            false,
+            None,
+            false,
+        );
+        let audio_251_tie = mk(
+            251,
+            "https://direct/251-tie",
+            "audio/webm",
+            "opus",
+            140_000,
+            true,
+            false,
+            None,
+            false,
+        );
+        let muxed_high = mk(
+            22,
+            "https://direct/muxed",
+            "video/mp4",
+            "avc1.64001F",
+            2_500_000,
+            true,
+            true,
+            Some(720),
+            false,
+        );
+
+        let direct_audio_candidates = [
+            hls_flac.clone(),
+            non_http,
+            muxed_high.clone(),
+            audio_140,
+            audio_251_first,
+            audio_251_tie,
+        ];
+        let picked = select_direct_probe_candidate(&direct_audio_candidates).expect("direct audio");
+        assert_eq!(picked.url, "https://direct/251-first");
+
+        // When no audio-only stream exists, muxed audio+video still counts as direct audio before video-only.
+        let vid_1080 = mk(
+            137,
+            "https://direct/1080-h264",
+            "video/mp4",
+            "avc1.640028",
+            4_000_000,
+            false,
+            true,
+            Some(1080),
+            false,
+        );
+        assert_eq!(
+            select_direct_probe_candidate(&[vid_1080.clone(), muxed_high])
+                .unwrap()
+                .url,
+            "https://direct/muxed"
+        );
+
+        // Video-only fallback caps at <= 1080p and prefers H.264 over VP9 at equal height.
+        let vid_1080_vp9 = mk(
+            248,
+            "https://direct/1080-vp9",
+            "video/webm",
+            "vp9",
+            5_000_000,
+            false,
+            true,
+            Some(1080),
+            false,
+        );
+        let vid_2160 = mk(
+            313,
+            "https://direct/2160-vp9",
+            "video/webm",
+            "vp9",
+            18_000_000,
+            false,
+            true,
+            Some(2160),
+            false,
+        );
+        let vid_1440 = mk(
+            271,
+            "https://direct/1440-vp9",
+            "video/webm",
+            "vp9",
+            9_000_000,
+            false,
+            true,
+            Some(1440),
+            false,
+        );
+        assert_eq!(
+            select_direct_probe_candidate(&[vid_2160.clone(), vid_1080_vp9, vid_1080])
+                .unwrap()
+                .url,
+            "https://direct/1080-h264"
+        );
+
+        // If every direct video exceeds 1080p, matches select_video_with_max_height by picking lowest height.
+        assert_eq!(
+            select_direct_probe_candidate(&[hls_flac, vid_2160, vid_1440])
+                .unwrap()
+                .url,
+            "https://direct/1440-vp9"
+        );
     }
 }

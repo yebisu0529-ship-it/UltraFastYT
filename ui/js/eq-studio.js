@@ -132,6 +132,11 @@
       this.onChange = null;
       this.debounceTimer = null;
       this.isDraggingBand = false;
+      this._dragRafId = null;
+      this._presetChipsDirty = false;
+      this._curveDirty = false;
+      this._hiddenObserver = null;
+      this._hiddenObservedEl = null;
       this.pendingUpdate = null;
       this.saving = false;
       this.telemetry = { signalPath: null, loudness: null, outputDevice: null, exclusiveActive: null };
@@ -196,7 +201,87 @@
       }
     }
 
+    getHiddenContainerHost() {
+      if (!this.container) return null;
+      return typeof this.container.closest === "function" ? this.container.closest(".hidden") : null;
+    }
+
+    watchHiddenHost(host) {
+      if (!host || typeof MutationObserver === "undefined") return;
+      if (this._hiddenObservedEl === host && this._hiddenObserver) return;
+      this.unwatchHiddenHost();
+      this._hiddenObservedEl = host;
+      this._hiddenObserver = new MutationObserver(() => {
+        if (!this.container) {
+          this.unwatchHiddenHost();
+          return;
+        }
+        const nextHidden = this.getHiddenContainerHost();
+        if (!nextHidden) {
+          this.unwatchHiddenHost();
+          if (this._curveDirty) this.drawCurve();
+        } else if (nextHidden !== this._hiddenObservedEl) {
+          this.watchHiddenHost(nextHidden);
+        }
+      });
+      try {
+        this._hiddenObserver.observe(host, { attributes: true, attributeFilter: ["class"] });
+      } catch (_) {
+        this.unwatchHiddenHost();
+      }
+    }
+
+    unwatchHiddenHost() {
+      if (this._hiddenObserver) {
+        try { this._hiddenObserver.disconnect(); } catch (_) {}
+        this._hiddenObserver = null;
+      }
+      this._hiddenObservedEl = null;
+    }
+
+    cancelBandDragFrame() {
+      if (this._dragRafId !== null) {
+        if (typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(this._dragRafId);
+        }
+        this._dragRafId = null;
+      }
+      this._presetChipsDirty = false;
+    }
+
+    flushBandDragFrame() {
+      if (this._dragRafId !== null) {
+        if (typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(this._dragRafId);
+        }
+        this._dragRafId = null;
+      }
+      if (this._presetChipsDirty && this.container) {
+        this.container.querySelectorAll("[data-preset]").forEach((b) => b.classList.remove("active"));
+        this._presetChipsDirty = false;
+      }
+      this.drawCurve();
+    }
+
+    scheduleBandDragFrame() {
+      if (typeof requestAnimationFrame !== "function") {
+        this.flushBandDragFrame();
+        return;
+      }
+      if (this._dragRafId !== null) return;
+      this._dragRafId = requestAnimationFrame(() => {
+        this._dragRafId = null;
+        if (this._presetChipsDirty && this.container) {
+          this.container.querySelectorAll("[data-preset]").forEach((b) => b.classList.remove("active"));
+          this._presetChipsDirty = false;
+        }
+        this.drawCurve();
+      });
+    }
+
     mount(container, { eq, onChange, browserPlayback = false } = {}) {
+      this.cancelBandDragFrame();
+      this.unwatchHiddenHost();
       this.container = container;
       this.browserPlayback = browserPlayback;
       if (onChange) this.onChange = onChange;
@@ -234,7 +319,11 @@
       if (focusIsControl || this.isDraggingBand) {
         this.syncEqReadouts();
       } else if (this.container) {
-        this.render();
+        if (this.getHiddenContainerHost() && this.container.querySelector("#eqSvg")) {
+          this.syncEqReadouts();
+        } else {
+          this.render();
+        }
       }
     }
 
@@ -312,6 +401,7 @@
 
     render() {
       if (!this.container) return;
+      this.cancelBandDragFrame();
       const t = RYTM.i18n.t;
       const eq = this.eq;
       const actions = this.browserPlayback ? Object.keys(SOUND_PROFILES) : TRACK_MATCHES;
@@ -694,8 +784,18 @@
     }
 
     drawCurve() {
-      const svg = this.container?.querySelector("#eqSvg");
-      const readouts = this.container?.querySelector("#eqReadoutRow");
+      if (!this.container) return;
+      const hiddenHost = this.getHiddenContainerHost();
+      if (hiddenHost) {
+        this._curveDirty = true;
+        this.watchHiddenHost(hiddenHost);
+        return;
+      }
+      this._curveDirty = false;
+      this.unwatchHiddenHost();
+
+      const svg = this.container.querySelector("#eqSvg");
+      const readouts = this.container.querySelector("#eqReadoutRow");
       if (!svg || !readouts) return;
 
       const W = 800;
@@ -756,17 +856,29 @@
 
         svg.querySelectorAll("[data-band]").forEach((g) => {
           const idx = Number(g.dataset.band);
-          const setBand = (db, flush) => {
-            this.eq.bands_db[idx] = Math.round(clampDb(db) * 2) / 2;
-            this.eq.preset = "Custom";
-            this.container.querySelectorAll("[data-preset]").forEach((b) => b.classList.remove("active"));
-            this.drawCurve();
+          const setBand = (db, flush, coalesce = false) => {
+            const nextDb = Math.round(clampDb(db) * 2) / 2;
+            const changed = this.eq.bands_db[idx] !== nextDb || this.eq.preset !== "Custom";
+            this.eq.bands_db[idx] = nextDb;
+            if (this.eq.preset !== "Custom") {
+              this.eq.preset = "Custom";
+              this._presetChipsDirty = true;
+            }
+            if (coalesce && !flush) {
+              if (changed) {
+                this.scheduleBandDragFrame();
+                this.emitUpdate(false);
+              }
+              return;
+            }
+            this._presetChipsDirty = true;
+            this.flushBandDragFrame();
             this.emitUpdate(flush);
           };
           g.addEventListener("dblclick", (ev) => {
             ev.preventDefault();
             ev.stopPropagation();
-            setBand(0, true);
+            setBand(0, true, false);
           });
           g.addEventListener("keydown", (ev) => {
             const current = this.eq.bands_db[idx];
@@ -778,7 +890,7 @@
             if (!Object.hasOwn(values, ev.key)) return;
             ev.preventDefault();
             ev.stopPropagation();
-            setBand(values[ev.key], true);
+            setBand(values[ev.key], true, false);
           });
           g.addEventListener("pointerdown", (ev) => {
             if (ev.button !== 0 || this.isDraggingBand) return;
@@ -786,19 +898,20 @@
             g.focus({ preventScroll: true });
             this.isDraggingBand = true;
             const rect = svg.getBoundingClientRect();
+            const rectHeight = rect.height || H;
             const startY = ev.clientY;
             let moved = false;
-            const updateFromEvent = (e) => {
-              const relY = ((e.clientY - rect.top) / rect.height) * H;
+            const computeDbFromEvent = (e) => {
+              const relY = ((e.clientY - rect.top) / rectHeight) * H;
               const norm = (relY - padY) / usableH;
-              setBand(12 - norm * 24, false);
+              return 12 - norm * 24;
             };
             const onMove = (e) => {
               if (e.pointerId !== ev.pointerId) return;
               if (e.pointerType === "mouse" && !(e.buttons & 1)) return onUp(e);
               if (!moved && Math.abs(e.clientY - startY) < 2) return;
               moved = true;
-              updateFromEvent(e);
+              setBand(computeDbFromEvent(e), false, true);
             };
             const onUp = (e) => {
               if (e.type !== "blur" && e.pointerId !== ev.pointerId) return;
@@ -808,8 +921,14 @@
               window.removeEventListener("pointercancel", onUp);
               window.removeEventListener("blur", onUp);
               if (moved) {
-                if (e.type === "pointerup") updateFromEvent(e);
-                this.emitUpdate(true);
+                if (e.type === "pointerup") {
+                  setBand(computeDbFromEvent(e), true, false);
+                } else {
+                  this.flushBandDragFrame();
+                  this.emitUpdate(true);
+                }
+              } else {
+                this.cancelBandDragFrame();
               }
             };
             window.addEventListener("pointermove", onMove);

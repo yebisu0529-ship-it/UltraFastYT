@@ -2,13 +2,14 @@ use std::time::Instant;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Background, Bounds, BoxShadow, Context, Corners, Hsla, InteractiveElement,
-    IntoElement, MouseButton, ObjectFit, ParentElement, PathBuilder, Pixels, Point, RenderImage,
-    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, linear_color_stop,
-    linear_gradient, point, px, rgb, size,
+    AnyElement, Background, Bounds, BoxShadow, Context, Corners, ElementId, Hsla,
+    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, PathBuilder, Pixels,
+    Point, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window,
+    canvas, div, img, linear_color_stop, linear_gradient, point, px, rgb, size,
 };
 use gpui_component::StyledExt as _;
 use rytm_core::{PlaybackStatus, QueueState, RepeatMode, Track, WaveformFxMode};
+use smallvec::SmallVec;
 
 use crate::{
     app::UltraFastApp,
@@ -39,6 +40,7 @@ struct CoverFlowState {
     prev_slots: Vec<(isize, String, String)>,
     departing_cover: Option<(isize, String)>,
     pending_jump: Option<(usize, isize, Instant)>,
+    nav_label: Option<(usize, usize, SharedString)>,
 }
 
 impl CoverFlowState {
@@ -56,6 +58,7 @@ impl CoverFlowState {
             prev_slots: Vec::new(),
             departing_cover: None,
             pending_jump: None,
+            nav_label: None,
         }
     }
 }
@@ -285,6 +288,103 @@ pub(crate) fn compute_slot_hit_rects(
         }
     }
     rects
+}
+
+fn track_key_matches(
+    current: &Option<(Option<usize>, String)>,
+    new_idx: Option<usize>,
+    new_track_id: Option<&str>,
+) -> bool {
+    match (current, new_track_id) {
+        (Some((idx, id)), Some(tid)) => *idx == new_idx && id == tid,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn reconcile_track_change_ref(
+    st: &mut CoverFlowState,
+    new_idx: Option<usize>,
+    new_track_id: Option<&str>,
+    show_outer: bool,
+    is_error: bool,
+    now: Instant,
+) -> bool {
+    if st.mounted
+        && st.pending_jump.is_none()
+        && track_key_matches(&st.track_key, new_idx, new_track_id)
+    {
+        return false;
+    }
+    let new_key = new_track_id.map(|id| (new_idx, id.to_owned()));
+    reconcile_track_change(
+        st,
+        new_key,
+        new_track_id,
+        new_idx,
+        show_outer,
+        is_error,
+        now,
+    )
+}
+
+fn cached_nav_label(st: &mut CoverFlowState, idx_display: usize, total: usize) -> SharedString {
+    if let Some((cached_idx, cached_total, ref label)) = st.nav_label
+        && cached_idx == idx_display
+        && cached_total == total
+    {
+        return label.clone();
+    }
+    let label = SharedString::from(format!("{idx_display} / {total}"));
+    st.nav_label = Some((idx_display, total, label.clone()));
+    label
+}
+
+fn collect_rest_slot_refs<'a>(
+    base_slots: &[ResolvedSlot],
+    queue: &'a QueueState,
+    current_track: Option<&'a Track>,
+    max_rest_offset: isize,
+) -> SmallVec<[(isize, &'a str, &'a str); 5]> {
+    let mut rest = SmallVec::new();
+    for slot in base_slots {
+        if !slot.is_ghost
+            && slot.offset.abs() <= max_rest_offset
+            && let Some(track) = slot
+                .queue_index
+                .and_then(|idx| queue.items.get(idx))
+                .or((slot.offset == 0).then_some(current_track).flatten())
+        {
+            rest.push((slot.offset, track.id.as_str(), track.thumbnail_url.as_str()));
+        }
+    }
+    rest
+}
+
+fn prev_slots_matches(
+    prev_slots: &[(isize, String, String)],
+    current_rest: &[(isize, &str, &str)],
+) -> bool {
+    prev_slots.len() == current_rest.len()
+        && prev_slots
+            .iter()
+            .zip(current_rest)
+            .all(|((o1, id1, th1), &(o2, id2, th2))| *o1 == o2 && id1 == id2 && th1 == th2)
+}
+
+fn sync_prev_slots(
+    prev_slots: &mut Vec<(isize, String, String)>,
+    current_rest: &[(isize, &str, &str)],
+) -> bool {
+    if prev_slots_matches(prev_slots, current_rest) {
+        return false;
+    }
+    prev_slots.clear();
+    prev_slots.reserve(current_rest.len());
+    for &(offset, id, thumb) in current_rest {
+        prev_slots.push((offset, id.to_owned(), thumb.to_owned()));
+    }
+    true
 }
 
 fn reconcile_track_change(
@@ -555,14 +655,18 @@ fn slot_bucket_px(offset: isize, hero_edge: f32) -> f32 {
     }
 }
 
-fn hit_target_id(offset: isize) -> &'static str {
+fn hit_target_id(offset: isize) -> ElementId {
     match offset {
-        -2 => "cf-slot-m2",
-        -1 => "cf-slot-m1",
-        0 => "cf-slot-0",
-        1 => "cf-slot-p1",
-        2 => "cf-slot-p2",
-        _ => "cf-slot-other",
+        -2 => "cf-slot-m2".into(),
+        -1 => "cf-slot-m1".into(),
+        0 => "cf-slot-0".into(),
+        1 => "cf-slot-p1".into(),
+        2 => "cf-slot-p2".into(),
+        other => (
+            "cover-flow-slot",
+            other.unsigned_abs() * 2 + usize::from(other < 0),
+        )
+            .into(),
     }
 }
 
@@ -788,26 +892,25 @@ pub(crate) fn render_with_visualizer(
         motes,
         animating,
         departing_cover,
+        nav_label,
     ) = {
         let now = Instant::now();
-        let new_key = current_idx
-            .map(|idx| (Some(idx), queue.items[idx].id.clone()))
-            .or_else(|| current_track.map(|t| (None, t.id.clone())));
         let new_track_id = current_idx
             .and_then(|idx| queue.items.get(idx))
             .or(current_track)
             .map(|t| t.id.as_str());
+        let nav_counter = (queue.items.len() > 1 && current_idx.is_some())
+            .then(|| (current_idx.map_or(1, |i| i + 1), queue.items.len()));
 
         state_entity.update(cx, |st, _| {
             st.pos.reduce_motion = reduce_motion;
             st.hover_phase.reduce_motion = reduce_motion;
             st.press_phase.reduce_motion = reduce_motion;
 
-            let track_switched = reconcile_track_change(
+            let track_switched = reconcile_track_change_ref(
                 st,
-                new_key,
-                new_track_id,
                 current_idx,
+                new_track_id,
                 show_outer,
                 is_error,
                 now,
@@ -832,6 +935,8 @@ pub(crate) fn render_with_visualizer(
             let is_animating = !st.pos.is_settled()
                 || !st.hover_phase.is_settled()
                 || !st.press_phase.is_settled();
+            let nav_label =
+                nav_counter.map(|(idx_display, total)| cached_nav_label(st, idx_display, total));
 
             (
                 st.pos.value,
@@ -842,6 +947,7 @@ pub(crate) fn render_with_visualizer(
                 st.motes,
                 is_animating,
                 st.departing_cover.clone(),
+                nav_label,
             )
         })
     };
@@ -907,21 +1013,13 @@ pub(crate) fn render_with_visualizer(
     // Persist rest slot map (-2..=2 or -1..=1) with raw thumbnail URLs for smooth exit slides.
     let max_rest_offset = if show_outer { 2 } else { 1 };
     {
-        let mut prev_map = Vec::with_capacity(5);
-        for slot in &base_slots {
-            if !slot.is_ghost
-                && slot.offset.abs() <= max_rest_offset
-                && let Some(track) = slot
-                    .queue_index
-                    .and_then(|idx| queue.items.get(idx))
-                    .or((slot.offset == 0).then_some(current_track).flatten())
-            {
-                prev_map.push((slot.offset, track.id.clone(), track.thumbnail_url.clone()));
-            }
+        let current_rest =
+            collect_rest_slot_refs(&base_slots, queue, current_track, max_rest_offset);
+        if !prev_slots_matches(&state_entity.read(cx).prev_slots, &current_rest) {
+            state_entity.update(cx, |st, _| {
+                sync_prev_slots(&mut st.prev_slots, &current_rest);
+            });
         }
-        state_entity.update(cx, |st, _| {
-            st.prev_slots = prev_map;
-        });
     }
 
     enum RenderSlotSource<'a> {
@@ -938,7 +1036,7 @@ pub(crate) fn render_with_visualizer(
         }
     }
 
-    let mut render_sources: Vec<RenderSlotSource<'_>> = base_slots
+    let mut render_sources: SmallVec<[RenderSlotSource<'_>; 8]> = base_slots
         .into_iter()
         .map(RenderSlotSource::Queue)
         .collect();
@@ -986,7 +1084,7 @@ pub(crate) fn render_with_visualizer(
         image: Option<std::sync::Arc<RenderImage>>,
     }
 
-    let mut prepared_slots: Vec<PreparedSlot<'_>> = Vec::with_capacity(render_sources.len());
+    let mut prepared_slots: SmallVec<[PreparedSlot<'_>; 8]> = SmallVec::new();
     for src in render_sources {
         let offset = src.offset();
         let u = offset as f32 + pos_val;
@@ -1180,7 +1278,7 @@ pub(crate) fn render_with_visualizer(
 
     // 4. Build far-to-near cover canvases and collect hit-target geometry for -2..=2.
     let mut slot_layers: Vec<AnyElement> = Vec::with_capacity(prepared_slots.len() * 2);
-    let mut raw_hit_slots: Vec<(isize, f32, f32)> = Vec::with_capacity(5);
+    let mut raw_hit_slots: SmallVec<[(isize, f32, f32); 5]> = SmallVec::new();
 
     struct InteractiveMeta<'a> {
         offset: isize,
@@ -1189,7 +1287,7 @@ pub(crate) fn render_with_visualizer(
         lift_y: f32,
         hit_h: f32,
     }
-    let mut interactive_meta: Vec<InteractiveMeta<'_>> = Vec::with_capacity(5);
+    let mut interactive_meta: SmallVec<[InteractiveMeta<'_>; 5]> = SmallVec::new();
 
     for ps in &prepared_slots {
         let u = ps.u;
@@ -1728,9 +1826,7 @@ pub(crate) fn render_with_visualizer(
         .and_then(|m| m.queue_index);
 
     // Subtle slot counter & prev/next controls when queue has multiple tracks.
-    let queue_nav = (queue.items.len() > 1 && current_idx.is_some()).then(|| {
-        let idx_display = current_idx.map_or(1, |i| i + 1);
-        let total = queue.items.len();
+    let queue_nav = nav_label.map(|counter_label| {
         let state_prev = state_entity.clone();
         let state_prev_err = state_entity.clone();
         let state_next = state_entity.clone();
@@ -1784,7 +1880,7 @@ pub(crate) fn render_with_visualizer(
                     .text_size(px(12.0))
                     .font_medium()
                     .text_color(rgb(p.muted_text))
-                    .child(format!("{idx_display} / {total}")),
+                    .child(counter_label),
             )
             .when_some(next_idx, |row, target| {
                 row.child(
@@ -2483,5 +2579,68 @@ mod tests {
         frame.fx_mode = WaveformFxMode::Off;
         assert_eq!(reflection_glow_multiplier(&frame, true, false), 1.0);
         assert_eq!(climax_rim_aura_intensity(&frame, true, false), 0.0);
+    }
+
+    #[test]
+    fn stationary_slot_helpers_preserve_exact_ids_and_avoid_steady_state_reallocations() {
+        assert_eq!(hit_target_id(-2), ElementId::from("cf-slot-m2"));
+        assert_eq!(hit_target_id(-1), ElementId::from("cf-slot-m1"));
+        assert_eq!(hit_target_id(0), ElementId::from("cf-slot-0"));
+        assert_eq!(hit_target_id(1), ElementId::from("cf-slot-p1"));
+        assert_eq!(hit_target_id(2), ElementId::from("cf-slot-p2"));
+        assert_eq!(
+            hit_target_id(3),
+            ElementId::from(("cover-flow-slot", 6usize))
+        );
+        assert_eq!(
+            hit_target_id(-3),
+            ElementId::from(("cover-flow-slot", 7usize))
+        );
+        assert_ne!(hit_target_id(-3), hit_target_id(3));
+
+        let now = Instant::now();
+        let mut st = CoverFlowState::new(false);
+        assert!(reconcile_track_change_ref(
+            &mut st,
+            Some(1),
+            Some("t1"),
+            true,
+            false,
+            now
+        ));
+        let key_ptr = st.track_key.as_ref().unwrap().1.as_ptr();
+        assert!(!reconcile_track_change_ref(
+            &mut st,
+            Some(1),
+            Some("t1"),
+            true,
+            false,
+            now + Duration::from_millis(16),
+        ));
+        assert_eq!(st.track_key.as_ref().unwrap().1.as_ptr(), key_ptr);
+
+        let mut q = sample_queue(5, Some(2), RepeatMode::All, false);
+        for (i, item) in q.items.iter_mut().enumerate() {
+            item.thumbnail_url = format!("https://img.example/{i}.jpg");
+        }
+        let slots = resolve_neighbor_slots(&q, 2, None, None, None, None, true);
+        let rest = collect_rest_slot_refs(&slots, &q, q.items.get(2), 2);
+        assert!(sync_prev_slots(&mut st.prev_slots, &rest));
+        let id0_ptr = st.prev_slots[0].1.as_ptr();
+        let thumb0_ptr = st.prev_slots[0].2.as_ptr();
+        assert!(!sync_prev_slots(&mut st.prev_slots, &rest));
+        assert_eq!(st.prev_slots[0].1.as_ptr(), id0_ptr);
+        assert_eq!(st.prev_slots[0].2.as_ptr(), thumb0_ptr);
+
+        let l1 = cached_nav_label(&mut st, 3, 5);
+        let l2 = cached_nav_label(&mut st, 3, 5);
+        assert_eq!(l1.as_ref(), "3 / 5");
+        assert_eq!(l2.as_ref(), "3 / 5");
+        let h1 = cached_nav_label(&mut st, 123_456_789_012, 987_654_321_098);
+        let h2 = cached_nav_label(&mut st, 123_456_789_012, 987_654_321_098);
+        assert_eq!(h1.as_ref(), "123456789012 / 987654321098");
+        assert_eq!(h1.as_ptr(), h2.as_ptr());
+        let l3 = cached_nav_label(&mut st, 4, 5);
+        assert_eq!(l3.as_ref(), "4 / 5");
     }
 }

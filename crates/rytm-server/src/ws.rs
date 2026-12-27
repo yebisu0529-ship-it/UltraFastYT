@@ -5,11 +5,11 @@
 //! it. Each session additionally polls the backend for [`SpectrumFrame`]s every
 //! [`SPECTRUM_INTERVAL`] while playback is running, exactly as the contract requires.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use rytm_core::{PlaybackStatus, WsEvent};
 use tokio::sync::broadcast;
@@ -20,34 +20,79 @@ use crate::ServerState;
 /// How often a playing session receives a `spectrum` frame.
 pub const SPECTRUM_INTERVAL: Duration = Duration::from_millis(250);
 
+struct PreSerializedWsEvent {
+    event: WsEvent,
+    json: OnceLock<Utf8Bytes>,
+}
+
+impl PreSerializedWsEvent {
+    fn new(event: WsEvent) -> Self {
+        Self {
+            event,
+            json: OnceLock::new(),
+        }
+    }
+
+    fn to_utf8_bytes(&self) -> Utf8Bytes {
+        self.json
+            .get_or_init(|| encode_ws_event(&self.event))
+            .clone()
+    }
+}
+
+fn encode_ws_event(event: &WsEvent) -> Utf8Bytes {
+    serde_json::to_string(event).map_or_else(|_| Utf8Bytes::from_static("{}"), Utf8Bytes::from)
+}
+
 /// Process-wide `WsEvent` fan-out hub.
 pub struct WsBroadcaster {
     tx: broadcast::Sender<WsEvent>,
+    wire_tx: broadcast::Sender<Arc<PreSerializedWsEvent>>,
 }
 
 impl WsBroadcaster {
     /// Create a broadcaster with a bounded queue of 256 events per subscriber.
     pub fn new() -> Self {
         let (tx, _rx) = broadcast::channel(256);
-        Self { tx }
+        let (wire_tx, _wire_rx) = broadcast::channel(256);
+        Self { tx, wire_tx }
     }
 
     /// Broadcast an event to all connected sessions (no-op when nobody listens).
     pub fn send(&self, event: WsEvent) {
-        if !self.has_listeners() {
-            return;
+        let has_in_proc = self.tx.receiver_count() > 0;
+        let has_wire = self.wire_tx.receiver_count() > 0;
+        match (has_in_proc, has_wire) {
+            (false, false) => {}
+            (true, false) => {
+                let _ = self.tx.send(event);
+            }
+            (false, true) => {
+                let _ = self
+                    .wire_tx
+                    .send(Arc::new(PreSerializedWsEvent::new(event)));
+            }
+            (true, true) => {
+                let _ = self.tx.send(event.clone());
+                let _ = self
+                    .wire_tx
+                    .send(Arc::new(PreSerializedWsEvent::new(event)));
+            }
         }
-        let _ = self.tx.send(event);
     }
 
     /// Whether anybody would receive an event sent now.
     pub fn has_listeners(&self) -> bool {
-        self.tx.receiver_count() > 0
+        self.tx.receiver_count() > 0 || self.wire_tx.receiver_count() > 0
     }
 
     /// Subscribe a new session (or test observer).
     pub fn subscribe(&self) -> broadcast::Receiver<WsEvent> {
         self.tx.subscribe()
+    }
+
+    fn subscribe_wire(&self) -> broadcast::Receiver<Arc<PreSerializedWsEvent>> {
+        self.wire_tx.subscribe()
     }
 }
 
@@ -86,28 +131,49 @@ pub struct LaggedEvents {
 }
 
 impl LaggedEvents {
+    fn observe(&mut self, event: WsEvent) {
+        match event {
+            WsEvent::State(_)
+            | WsEvent::VideoSync(_)
+            | WsEvent::Spectrum { .. }
+            | WsEvent::SignalPath(_)
+            | WsEvent::Loudness(_) => {}
+            WsEvent::SleepTimer(timer) => self.timer = Some(timer),
+            WsEvent::Handoff(handoff) => self.handoff = Some(handoff),
+            WsEvent::ChordChartUpdated(update) => {
+                self.retained.retain(|existing| {
+                    !matches!(existing, WsEvent::ChordChartUpdated(previous) if previous.track_id == update.track_id)
+                });
+                self.retained.push_back(WsEvent::ChordChartUpdated(update));
+            }
+            other => self.retained.push_back(other),
+        }
+    }
+
     pub fn drain(events: &mut broadcast::Receiver<WsEvent>) -> Self {
         let mut pending = Self::default();
         for _ in 0..events.len() {
             match events.try_recv() {
-                Ok(
+                Ok(event) => pending.observe(event),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        pending
+    }
+
+    fn drain_wire(events: &mut broadcast::Receiver<Arc<PreSerializedWsEvent>>) -> Self {
+        let mut pending = Self::default();
+        for _ in 0..events.len() {
+            match events.try_recv() {
+                Ok(item) => match &item.event {
                     WsEvent::State(_)
                     | WsEvent::VideoSync(_)
                     | WsEvent::Spectrum { .. }
                     | WsEvent::SignalPath(_)
-                    | WsEvent::Loudness(_),
-                ) => {}
-                Ok(WsEvent::SleepTimer(timer)) => pending.timer = Some(timer),
-                Ok(WsEvent::Handoff(handoff)) => pending.handoff = Some(handoff),
-                Ok(WsEvent::ChordChartUpdated(update)) => {
-                    pending.retained.retain(|event| {
-                        !matches!(event, WsEvent::ChordChartUpdated(previous) if previous.track_id == update.track_id)
-                    });
-                    pending
-                        .retained
-                        .push_back(WsEvent::ChordChartUpdated(update));
-                }
-                Ok(other) => pending.retained.push_back(other),
+                    | WsEvent::Loudness(_) => {}
+                    other => pending.observe(other.clone()),
+                },
                 Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
                 Err(_) => break,
             }
@@ -144,7 +210,7 @@ impl LaggedEvents {
 }
 
 async fn pump_session(socket: &mut WebSocket, state: &ServerState) {
-    let mut events = state.ws.subscribe();
+    let mut events = state.ws.subscribe_wire();
 
     // Push the current snapshot immediately so the UI boots into a known state.
     let Ok(mut is_playing) = send_snapshot(socket, state).await else {
@@ -158,17 +224,17 @@ async fn pump_session(socket: &mut WebSocket, state: &ServerState) {
     loop {
         tokio::select! {
             event = events.recv() => match event {
-                Ok(event) => {
-                    if let WsEvent::State(ref snapshot) = event {
+                Ok(item) => {
+                    if let WsEvent::State(ref snapshot) = item.event {
                         is_playing = snapshot.status == PlaybackStatus::Playing;
                     }
-                    if send_event(socket, event).await.is_err() {
+                    if socket.send(Message::Text(item.to_utf8_bytes())).await.is_err() {
                         break;
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::debug!(skipped, "ws session lagged behind broadcasts");
-                    let pending = LaggedEvents::drain(&mut events);
+                    let pending = LaggedEvents::drain_wire(&mut events);
                     let (snapshot, timer) = tokio::join!(
                         state.backend.snapshot(),
                         state.backend.sleep_timer_status()
@@ -226,8 +292,7 @@ async fn send_snapshot(socket: &mut WebSocket, state: &ServerState) -> Result<bo
 }
 
 async fn send_event(socket: &mut WebSocket, event: WsEvent) -> Result<(), axum::Error> {
-    let text = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
-    socket.send(Message::Text(text.into())).await
+    socket.send(Message::Text(encode_ws_event(&event))).await
 }
 
 #[cfg(test)]
@@ -526,6 +591,68 @@ mod tests {
             WsEvent::Spectrum { .. }
         ));
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wire_broadcast_serializes_once_for_multiple_clients_and_stays_lazy() {
+        let ws = WsBroadcaster::new();
+        let mut wire_a = ws.subscribe_wire();
+        let mut wire_b = ws.subscribe_wire();
+        let mut in_proc = ws.subscribe();
+        assert!(ws.has_listeners());
+
+        let toast = WsEvent::Toast {
+            level: "info".into(),
+            message: "single-serialize".into(),
+        };
+        ws.send(toast.clone());
+
+        assert_eq!(in_proc.recv().await.unwrap(), toast);
+        let item_a = wire_a.recv().await.unwrap();
+        let item_b = wire_b.recv().await.unwrap();
+        assert!(Arc::ptr_eq(&item_a, &item_b));
+        assert!(
+            item_a.json.get().is_none(),
+            "lazy until first WS client encodes"
+        );
+
+        let bytes_a = item_a.to_utf8_bytes();
+        let bytes_b = item_b.to_utf8_bytes();
+        assert_eq!(bytes_a.as_str().as_ptr(), bytes_b.as_str().as_ptr());
+        assert_eq!(
+            serde_json::from_str::<WsEvent>(bytes_a.as_str()).unwrap(),
+            toast
+        );
+
+        drop(in_proc);
+        assert!(ws.has_listeners(), "wire listeners still count");
+        drop(wire_a);
+        drop(wire_b);
+        assert!(!ws.has_listeners());
+
+        let state = test_state();
+        let (port, server) = start_server(state.clone(), 0).await.unwrap();
+        let mut client_1 = connect(port).await;
+        let mut client_2 = connect(port).await;
+        let mut client_3 = connect(port).await;
+        let _ = read_frame(&mut client_1).await;
+        let _ = read_frame(&mut client_2).await;
+        let _ = read_frame(&mut client_3).await;
+
+        let broadcast_event = WsEvent::Toast {
+            level: "info".into(),
+            message: "fan-out-3".into(),
+        };
+        state.ws.send(broadcast_event.clone());
+        for client in [&mut client_1, &mut client_2, &mut client_3] {
+            let (opcode, payload) = read_frame(client).await;
+            assert_eq!(opcode, 1);
+            assert_eq!(
+                serde_json::from_slice::<WsEvent>(&payload).unwrap(),
+                broadcast_event
+            );
+        }
         server.abort();
     }
 }

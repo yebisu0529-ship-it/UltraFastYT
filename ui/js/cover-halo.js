@@ -319,9 +319,13 @@
       try {
         ctx.globalCompositeOperation = "lighter";
         for (let c = 0; c < 3; c++) {
-          ctx.fillStyle = colors[c];
+          let styleSet = false;
           for (let i = 0; i < POOL; i++) {
             if (!this.on[i] || this.color[i] !== c || this.a[i] < 0.012) continue;
+            if (!styleSet) {
+              ctx.fillStyle = colors[c];
+              styleSet = true;
+            }
             if (this.kind[i] === MOTE) {
               ctx.globalAlpha = this.a[i];
               ctx.beginPath();
@@ -337,13 +341,19 @@
             }
           }
         }
-        ctx.fillStyle = colors[2];
-        for (let i = 0; i < POOL; i++) {
-          if (!this.on[i] || this.kind[i] !== LIGHT || this.a[i] < 0.012) continue;
-          ctx.globalAlpha = this.a[i];
-          ctx.beginPath();
-          ctx.arc(this.x[i], this.y[i], this.r[i] * 0.55, 0, TAU);
-          ctx.fill();
+        if (this.count[LIGHT] > 0) {
+          let coreStyleSet = false;
+          for (let i = 0; i < POOL; i++) {
+            if (!this.on[i] || this.kind[i] !== LIGHT || this.a[i] < 0.012) continue;
+            if (!coreStyleSet) {
+              ctx.fillStyle = colors[2];
+              coreStyleSet = true;
+            }
+            ctx.globalAlpha = this.a[i];
+            ctx.beginPath();
+            ctx.arc(this.x[i], this.y[i], this.r[i] * 0.55, 0, TAU);
+            ctx.fill();
+          }
         }
       } finally {
         ctx.restore();

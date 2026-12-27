@@ -692,6 +692,7 @@ struct LiveInner {
     recovery: Mutex<failures::Recovery>,
     autoplay: Mutex<autoplay::Autoplay>,
     listening: Mutex<listening::Listening>,
+    listen_writer: Mutex<Option<(u64, i64)>>,
     personal_home: tokio::sync::Mutex<personal_home::PersonalHome>,
     /// Waits for a client that can show it.
     config_problem: Mutex<Option<ConfigProblem>>,
@@ -723,6 +724,7 @@ struct LiveInner {
     sheetsage: Arc<SheetSageServerManager>,
     chord_charts: Mutex<ChordChartCoordinator>,
     next_analysis_generation: AtomicU64,
+    last_prefetched_next_id: Mutex<Option<String>>,
     prefetch_waveforms: Mutex<std::collections::HashSet<String>>,
     sidecars_shutting_down: AtomicBool,
     lyrics_locks: Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
@@ -1001,6 +1003,7 @@ impl LiveBackend {
                 recovery: Mutex::default(),
                 autoplay: Mutex::default(),
                 listening: Mutex::default(),
+                listen_writer: Mutex::new(None),
                 personal_home: tokio::sync::Mutex::default(),
                 config_problem: Mutex::new(config_problem),
                 #[cfg(test)]
@@ -1031,6 +1034,7 @@ impl LiveBackend {
                 sheetsage,
                 chord_charts: Mutex::default(),
                 next_analysis_generation: AtomicU64::new(0),
+                last_prefetched_next_id: Mutex::new(None),
                 prefetch_waveforms: Mutex::default(),
                 sidecars_shutting_down: AtomicBool::new(false),
                 lyrics_locks: Mutex::default(),
@@ -1603,6 +1607,8 @@ impl LiveBackend {
         self.handle_gapless_promotions();
         self.checkpoint_playback(Checkpoint::Boundary);
         self.save_listen();
+        self.flush_listens_sync();
+        *self.inner.last_prefetched_next_id.lock() = None;
         {
             let mut gapless = self.inner.gapless_state.lock();
             let mut player = self.inner.player.write();
@@ -1817,6 +1823,7 @@ impl LiveBackend {
         self.measure_listen();
         if tick_count.is_multiple_of(10) {
             self.keep_music_going();
+            self.maybe_prefetch_next_track_stream();
         }
         // Two seconds in, the window is up and can show a message.
         if tick_count >= 40 && tick_count.is_multiple_of(20) {
@@ -2548,6 +2555,7 @@ impl LiveBackend {
         state.reset();
         let result = edit(&mut self.inner.player.write());
         self.schedule_next_analysis();
+        self.maybe_prefetch_next_track_stream();
         result
     }
 
@@ -3968,6 +3976,84 @@ impl LiveBackend {
                 bg.resolve_and_cache_audio(&id, &bg.audio_id(&id)).await;
             });
         }
+    }
+
+    pub(super) fn clear_next_track_prefetch_if(&self, track_id: &str) {
+        let mut last = self.inner.last_prefetched_next_id.lock();
+        if last.as_deref() == Some(track_id) {
+            *last = None;
+        }
+    }
+
+    pub(super) fn claim_next_track_prefetch(&self) -> Option<(String, String)> {
+        if !self.should_use_native_audio() || self.inner.video_mode.read().is_some() {
+            return None;
+        }
+        let (current_id, next) = {
+            let player = self.inner.player.read();
+            let snap = &player.snapshot;
+            if !matches!(
+                snap.status,
+                PlaybackStatus::Playing | PlaybackStatus::Loading
+            ) {
+                return None;
+            }
+            let current_id = snap.current_track.as_ref()?.id.clone();
+            (current_id, player.peek_next())
+        };
+        let Some(next) = next else {
+            *self.inner.last_prefetched_next_id.lock() = None;
+            return None;
+        };
+        if next.id.is_empty()
+            || next.id == current_id
+            || next.source == MediaSource::Local
+            || next.id.starts_with("local:")
+        {
+            if next.id != current_id {
+                *self.inner.last_prefetched_next_id.lock() = None;
+            }
+            return None;
+        }
+        let resolve_id = self.audio_id(&next.id);
+        if next.is_cached
+            || resolve_id.starts_with("local:")
+            || self
+                .inner
+                .cache
+                .read()
+                .get_cached_file(&resolve_id)
+                .is_some()
+        {
+            *self.inner.last_prefetched_next_id.lock() = None;
+            return None;
+        }
+        let mut last = self.inner.last_prefetched_next_id.lock();
+        if last.as_deref() == Some(next.id.as_str()) {
+            return None;
+        }
+        *last = Some(next.id.clone());
+        Some((next.id, resolve_id))
+    }
+
+    pub(super) fn maybe_prefetch_next_track_stream(&self) {
+        #[cfg(test)]
+        if self.inner.fake_youtube.lock().is_some() {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Some((track_id, resolve_id)) = self.claim_next_track_prefetch() else {
+            return;
+        };
+        let bg = self.clone();
+        rt.spawn(async move {
+            let innertube = bg.innertube();
+            if innertube.resolver.resolve_audio(&resolve_id).await.is_err() {
+                bg.clear_next_track_prefetch_if(&track_id);
+            }
+        });
     }
 
     fn schedule_next_analysis(&self) {
@@ -9345,11 +9431,17 @@ impl RytmBackend for LiveBackend {
 
     fn history(&self) -> BoxedFut<'_, BackendResult<Vec<Track>>> {
         // Some weeks of music. The page draws only the rows on screen.
-        Box::pin(async move { self.inner.db.list_history(500).map_err(map_db_err) })
+        Box::pin(async move {
+            self.flush_listens().await;
+            self.inner.db.list_history(500).map_err(map_db_err)
+        })
     }
 
     fn stats(&self) -> BoxedFut<'_, BackendResult<ListeningStats>> {
-        Box::pin(async move { self.inner.db.listening_stats().map_err(map_db_err) })
+        Box::pin(async move {
+            self.flush_listens().await;
+            self.inner.db.listening_stats().map_err(map_db_err)
+        })
     }
 
     fn cache_summary(&self) -> BoxedFut<'_, BackendResult<CacheSummary>> {
@@ -18929,6 +19021,150 @@ mod tests {
 
         backend.stop_playback();
         drop((rx, state, backend));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn next_track_prefetch_guards_playback_state_cache_local_and_deduplication() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-next-prefetch-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            false,
+        )
+        .unwrap();
+
+        let mk_track = |id: &str, source: MediaSource| Track {
+            id: id.to_string(),
+            title: id.to_string(),
+            artist: "Artist".to_string(),
+            duration_ms: 180_000,
+            source,
+            ..Default::default()
+        };
+
+        let a = mk_track("track-a", MediaSource::YouTubeMusic);
+        let b = mk_track("track-b", MediaSource::YouTubeMusic);
+        let c = mk_track("track-c", MediaSource::YouTubeMusic);
+        let local = mk_track("local:123", MediaSource::Local);
+        let cached = mk_track("track-cached", MediaSource::YouTubeMusic);
+
+        backend
+            .store_cached_audio(
+                "track-cached".to_string(),
+                "audio/mp4".to_string(),
+                b"cached-bytes".to_vec(),
+            )
+            .await
+            .unwrap();
+
+        {
+            let mut player = backend.inner.player.write();
+            player.snapshot.queue.items = vec![a.clone(), b.clone(), c.clone()];
+            player.snapshot.queue.current_index = Some(0);
+            player.snapshot.current_track = Some(a.clone());
+            player.set_status(PlaybackStatus::Stopped);
+        }
+        assert_eq!(
+            backend.claim_next_track_prefetch(),
+            None,
+            "stopped never prefetches"
+        );
+
+        backend
+            .inner
+            .player
+            .write()
+            .set_status(PlaybackStatus::Paused);
+        assert_eq!(
+            backend.claim_next_track_prefetch(),
+            None,
+            "paused never prefetches"
+        );
+
+        backend
+            .inner
+            .player
+            .write()
+            .set_status(PlaybackStatus::Playing);
+        *backend.inner.video_mode.write() = Some(CinemaVideoMode::SyncedNative);
+        assert_eq!(
+            backend.claim_next_track_prefetch(),
+            None,
+            "cinema video mode skips"
+        );
+        *backend.inner.video_mode.write() = None;
+
+        backend.inner.config.write().audio_engine = "browser".to_string();
+        assert_eq!(
+            backend.claim_next_track_prefetch(),
+            None,
+            "browser audio engine skips native resolver prefetch"
+        );
+        backend.inner.config.write().audio_engine = "native".to_string();
+
+        assert_eq!(
+            backend.claim_next_track_prefetch(),
+            Some(("track-b".to_string(), "track-b".to_string()))
+        );
+        assert_eq!(
+            backend.claim_next_track_prefetch(),
+            None,
+            "identical peek_next track is prefetched at most once"
+        );
+
+        backend.clear_next_track_prefetch_if("other");
+        assert_eq!(backend.claim_next_track_prefetch(), None);
+        backend.clear_next_track_prefetch_if("track-b");
+        assert_eq!(
+            backend.claim_next_track_prefetch(),
+            Some(("track-b".to_string(), "track-b".to_string())),
+            "clearing on error allows retry"
+        );
+
+        {
+            let mut player = backend.inner.player.write();
+            player.snapshot.queue.current_index = Some(1);
+            player.snapshot.current_track = Some(b.clone());
+        }
+        backend.clear_next_track_prefetch_if("track-b");
+        assert_eq!(
+            backend.claim_next_track_prefetch(),
+            Some(("track-c".to_string(), "track-c".to_string())),
+            "advancing to next track prefetches new peek_next"
+        );
+
+        {
+            let mut player = backend.inner.player.write();
+            player.snapshot.queue.items = vec![a.clone(), local];
+            player.snapshot.queue.current_index = Some(0);
+            player.snapshot.current_track = Some(a.clone());
+        }
+        assert_eq!(
+            backend.claim_next_track_prefetch(),
+            None,
+            "local track skips"
+        );
+
+        {
+            let mut player = backend.inner.player.write();
+            player.snapshot.queue.items = vec![a.clone(), cached];
+            player.snapshot.queue.current_index = Some(0);
+            player.snapshot.current_track = Some(a);
+        }
+        assert_eq!(
+            backend.claim_next_track_prefetch(),
+            None,
+            "cached track skips"
+        );
+
+        backend.stop_playback();
+        assert_eq!(*backend.inner.last_prefetched_next_id.lock(), None);
+        drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

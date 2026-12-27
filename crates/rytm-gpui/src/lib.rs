@@ -57,10 +57,7 @@ pub(crate) fn rect_from_bounds(bounds: Bounds<Pixels>) -> RectF32 {
 }
 
 pub(crate) fn bounds_from_rect(rect: RectF32) -> Bounds<Pixels> {
-    Bounds::new(
-        point(px(rect.x), px(rect.y)),
-        size(px(rect.w), px(rect.h)),
-    )
+    Bounds::new(point(px(rect.x), px(rect.y)), size(px(rect.w), px(rect.h)))
 }
 
 pub(crate) fn clamp_window_rect(
@@ -184,15 +181,14 @@ pub fn run_gpui_desktop(
     signals: mpsc::UnboundedReceiver<GpuiSignal>,
     on_ready: impl FnOnce() + 'static,
 ) -> anyhow::Result<()> {
-    let artwork_cache = match rytm_db::ArtworkCache::with_default_cap(
-        config.data_dir.join("artwork_cache"),
-    ) {
-        Ok(cache) => Some(Arc::new(cache)),
-        Err(error) => {
-            tracing::warn!(%error, "artwork disk cache is unavailable");
-            None
-        }
-    };
+    let artwork_cache =
+        match rytm_db::ArtworkCache::with_default_cap(config.data_dir.join("artwork_cache")) {
+            Ok(cache) => Some(Arc::new(cache)),
+            Err(error) => {
+                tracing::warn!(%error, "artwork disk cache is unavailable");
+                None
+            }
+        };
     let http = RytmHttpClient::with_disk_cache(
         config.runtime.clone(),
         &config.local_base_url,
@@ -219,9 +215,10 @@ pub fn run_gpui_desktop(
                 .collect();
             let restored =
                 initial_window_bounds(&config.initial_config, config.initial_mini, &displays, size);
-            options.window_bounds = Some(restored.unwrap_or_else(|| {
-                WindowBounds::Windowed(Bounds::centered(None, size, cx))
-            }));
+            options.window_bounds = Some(
+                restored
+                    .unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size, cx))),
+            );
             options.window_min_size = Some(MINI_SIZE);
             if let Some(titlebar) = options.titlebar.as_mut() {
                 titlebar.title = Some("UltraFastYT".into());
@@ -458,11 +455,48 @@ fn subscribe(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskbarSnapshot {
+    Stopped,
+    Loading,
+    Error,
+    Progress {
+        paused: bool,
+        bucket: u64,
+        total_non_zero: bool,
+    },
+}
+
+impl TaskbarSnapshot {
+    fn from_playback(status: &PlaybackStatus, pos_ms: u64, duration_ms: u64) -> Self {
+        let progress = |paused| {
+            let bucket = if duration_ms > 0 {
+                (pos_ms.saturating_mul(1000) / duration_ms).min(1000)
+            } else {
+                0
+            };
+            Self::Progress {
+                paused,
+                bucket,
+                total_non_zero: duration_ms > 0,
+            }
+        };
+        match status {
+            PlaybackStatus::Stopped => Self::Stopped,
+            PlaybackStatus::Loading => Self::Loading,
+            PlaybackStatus::Error(_) => Self::Error,
+            PlaybackStatus::Playing => progress(false),
+            PlaybackStatus::Paused => progress(true),
+        }
+    }
+}
+
 struct Integrations {
     tray: Option<TrayController>,
     hotkeys: Option<HotkeyController>,
     smtc: Option<SmtcController>,
     taskbar: Option<TaskbarProgress>,
+    last_taskbar: Option<TaskbarSnapshot>,
     wake_guard: WakeGuard,
     #[cfg(windows)]
     artwork_cache: Option<Arc<rytm_db::ArtworkCache>>,
@@ -493,6 +527,7 @@ impl Integrations {
             hotkeys,
             smtc,
             taskbar,
+            last_taskbar: None,
             wake_guard: WakeGuard::new(),
             #[cfg(windows)]
             artwork_cache,
@@ -572,23 +607,25 @@ impl Integrations {
         self.wake_guard.set_keep_display_awake(keep_awake);
 
         if let Some(taskbar) = self.taskbar.as_mut() {
-            let result = match &app.store.playback.status {
-                PlaybackStatus::Stopped => taskbar.clear(),
-                PlaybackStatus::Loading => taskbar.set_state(TaskbarProgressState::Indeterminate),
-                PlaybackStatus::Error(_) => taskbar.set_state(TaskbarProgressState::Error),
-                PlaybackStatus::Playing => taskbar.set_progress(
-                    app.store.playback_position_ms(),
-                    app.store.playback.duration_ms,
-                    false,
-                ),
-                PlaybackStatus::Paused => taskbar.set_progress(
-                    app.store.playback_position_ms(),
-                    app.store.playback.duration_ms,
-                    true,
-                ),
-            };
-            if let Err(err) = result {
-                tracing::debug!(%err, "taskbar progress update failed");
+            let pos_ms = app.store.playback_position_ms();
+            let duration_ms = app.store.playback.duration_ms;
+            let next =
+                TaskbarSnapshot::from_playback(&app.store.playback.status, pos_ms, duration_ms);
+            if self.last_taskbar != Some(next) {
+                let result = match next {
+                    TaskbarSnapshot::Stopped => taskbar.clear(),
+                    TaskbarSnapshot::Loading => {
+                        taskbar.set_state(TaskbarProgressState::Indeterminate)
+                    }
+                    TaskbarSnapshot::Error => taskbar.set_state(TaskbarProgressState::Error),
+                    TaskbarSnapshot::Progress { paused, .. } => {
+                        taskbar.set_progress(pos_ms, duration_ms, paused)
+                    }
+                };
+                match result {
+                    Ok(()) => self.last_taskbar = Some(next),
+                    Err(err) => tracing::debug!(%err, "taskbar progress update failed"),
+                }
             }
         }
 
@@ -652,6 +689,7 @@ struct SmtcSync {
     published: SmtcMetadata,
     retry_after: Option<Instant>,
     artwork_probe_at: Option<Instant>,
+    last_smtc_artwork: Option<(String, Vec<u8>)>,
 }
 
 impl SmtcSync {
@@ -662,6 +700,13 @@ impl SmtcSync {
         load: Option<impl FnOnce(&str) -> Option<Vec<u8>>>,
         set_metadata: impl FnOnce(&SmtcMetadata) -> Result<(), E>,
     ) {
+        if self
+            .last_smtc_artwork
+            .as_ref()
+            .is_some_and(|(cached_url, _)| Some(cached_url.as_str()) != next.cover_url.as_deref())
+        {
+            self.last_smtc_artwork = None;
+        }
         let unchanged = self.published == next;
         let already_published = unchanged && self.retry_after.is_none();
         if already_published && !self.artwork_probe_at.is_some_and(|at| now >= at) {
@@ -671,13 +716,23 @@ impl SmtcSync {
             return;
         }
         let mut probe_at = None;
-        if let (Some(url), Some(load)) = (next.cover_url.as_deref(), load) {
-            next.artwork_png = load(url).filter(|bytes| !bytes.is_empty());
-            if next.artwork_png.is_none() {
-                probe_at = Some(now + Duration::from_secs(5));
-                if already_published {
-                    self.artwork_probe_at = probe_at;
-                    return;
+        if let Some(url) = next.cover_url.as_deref() {
+            if let Some((_, bytes)) = self
+                .last_smtc_artwork
+                .as_ref()
+                .filter(|(cached_url, _)| cached_url == url)
+            {
+                next.artwork_png = Some(bytes.clone());
+            } else if let Some(load) = load {
+                if let Some(bytes) = load(url).filter(|bytes| !bytes.is_empty()) {
+                    self.last_smtc_artwork = Some((url.to_owned(), bytes.clone()));
+                    next.artwork_png = Some(bytes);
+                } else {
+                    probe_at = Some(now + Duration::from_secs(5));
+                    if already_published {
+                        self.artwork_probe_at = probe_at;
+                        return;
+                    }
                 }
             }
         }
@@ -728,7 +783,7 @@ fn poll_integrations(
                     }
                     if app.is_effectively_visible()
                         && !crate::app::is_window_minimized(window)
-                        && (expired || app.store.playback.status == PlaybackStatus::Playing)
+                        && expired
                     {
                         cx.notify();
                     }
@@ -1112,5 +1167,113 @@ mod tests {
             WaveformFxMode::Dynamic,
             VisualizerMode::NeonBar,
         ));
+    }
+
+    #[test]
+    fn taskbar_snapshot_buckets_progress_and_diffs_states() {
+        use super::TaskbarSnapshot;
+        use rytm_core::PlaybackStatus;
+
+        assert_eq!(
+            TaskbarSnapshot::from_playback(&PlaybackStatus::Stopped, 1200, 300_000),
+            TaskbarSnapshot::Stopped
+        );
+        assert_eq!(
+            TaskbarSnapshot::from_playback(&PlaybackStatus::Loading, 0, 0),
+            TaskbarSnapshot::Loading
+        );
+        assert_eq!(
+            TaskbarSnapshot::from_playback(&PlaybackStatus::Error("net".into()), 50, 100),
+            TaskbarSnapshot::Error
+        );
+
+        let unknown_dur = TaskbarSnapshot::from_playback(&PlaybackStatus::Playing, 500, 0);
+        let zero_pos_known_dur =
+            TaskbarSnapshot::from_playback(&PlaybackStatus::Playing, 0, 300_000);
+        assert_eq!(
+            unknown_dur,
+            TaskbarSnapshot::Progress {
+                paused: false,
+                bucket: 0,
+                total_non_zero: false,
+            }
+        );
+        assert_ne!(unknown_dur, zero_pos_known_dur);
+
+        let sub_bucket_a = TaskbarSnapshot::from_playback(&PlaybackStatus::Playing, 100, 300_000);
+        let sub_bucket_b = TaskbarSnapshot::from_playback(&PlaybackStatus::Playing, 299, 300_000);
+        let next_bucket = TaskbarSnapshot::from_playback(&PlaybackStatus::Playing, 300, 300_000);
+        assert_eq!(sub_bucket_a, sub_bucket_b);
+        assert_ne!(sub_bucket_a, next_bucket);
+
+        let paused_same_bucket =
+            TaskbarSnapshot::from_playback(&PlaybackStatus::Paused, 300, 300_000);
+        assert_ne!(next_bucket, paused_same_bucket);
+
+        let clamped = TaskbarSnapshot::from_playback(&PlaybackStatus::Playing, u64::MAX, 300_000);
+        assert_eq!(
+            clamped,
+            TaskbarSnapshot::Progress {
+                paused: false,
+                bucket: 1000,
+                total_non_zero: true,
+            }
+        );
+    }
+
+    #[test]
+    fn sync_smtc_memoizes_artwork_across_retries_and_clears_on_cover_change() {
+        let mut sync = SmtcSync::default();
+        let t0 = Instant::now();
+        let mut disk_reads = 0usize;
+        let track_a = SmtcMetadata {
+            title: "Song A".into(),
+            cover_url: Some("cover-a".into()),
+            ..Default::default()
+        };
+
+        sync.sync(
+            track_a.clone(),
+            t0,
+            Some(|_: &str| {
+                disk_reads += 1;
+                Some(vec![9, 8, 7])
+            }),
+            |_| Err("transient COM failure"),
+        );
+        assert_eq!(disk_reads, 1);
+        assert_eq!(
+            sync.last_smtc_artwork.as_ref().map(|(u, _)| u.as_str()),
+            Some("cover-a")
+        );
+
+        let mut published_art = None;
+        sync.sync(
+            track_a,
+            t0 + Duration::from_secs(3),
+            Some(|_: &str| {
+                disk_reads += 1;
+                Some(vec![9, 8, 7])
+            }),
+            |msg| {
+                published_art = msg.artwork_png.clone();
+                Ok::<(), &str>(())
+            },
+        );
+        assert_eq!(disk_reads, 1);
+        assert_eq!(published_art, Some(vec![9, 8, 7]));
+
+        let track_no_cover = SmtcMetadata {
+            title: "No Cover".into(),
+            cover_url: None,
+            ..Default::default()
+        };
+        sync.sync(
+            track_no_cover,
+            t0 + Duration::from_secs(4),
+            Some(|_: &str| Some(vec![1])),
+            |_| Ok::<(), &str>(()),
+        );
+        assert!(sync.last_smtc_artwork.is_none());
     }
 }

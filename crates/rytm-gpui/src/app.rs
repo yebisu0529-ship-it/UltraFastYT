@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     future::Future,
     path::PathBuf,
     sync::Arc,
@@ -130,7 +130,10 @@ struct LruBudget {
     hard_max_bytes: usize,
     total_bytes: usize,
     tick: u64,
+    last_touch_gen: u64,
+    non_monotonic_gen: bool,
     entries: HashMap<u64, (usize, u64, u64)>,
+    order: BTreeMap<(u64, u64), ()>,
 }
 
 impl LruBudget {
@@ -157,20 +160,31 @@ impl LruBudget {
             hard_max_bytes,
             total_bytes: 0,
             tick: 0,
+            last_touch_gen: 0,
+            non_monotonic_gen: false,
             entries: HashMap::new(),
+            order: BTreeMap::new(),
         }
     }
 
     fn touch(&mut self, key: u64, paint_gen: u64) {
+        if paint_gen < self.last_touch_gen {
+            self.non_monotonic_gen = true;
+        }
+        self.last_touch_gen = paint_gen;
         self.tick = self.tick.wrapping_add(1);
+        if self.tick == 0 {
+            self.non_monotonic_gen = true;
+        }
         let tick = self.tick;
-        self.entries
-            .entry(key)
-            .and_modify(|(_, last_used, last_gen)| {
-                *last_used = tick;
-                *last_gen = paint_gen;
-            })
-            .or_insert((0, tick, paint_gen));
+        if let Some((_, last_used, last_gen)) = self.entries.get_mut(&key) {
+            self.order.remove(&(*last_used, key));
+            *last_used = tick;
+            *last_gen = paint_gen;
+        } else {
+            self.entries.insert(key, (0, tick, paint_gen));
+        }
+        self.order.insert((tick, key), ());
     }
 
     fn set_bytes(&mut self, key: u64, bytes: usize) {
@@ -184,9 +198,19 @@ impl LruBudget {
     }
 
     fn remove(&mut self, key: u64) {
-        if let Some((old_bytes, _, _)) = self.entries.remove(&key) {
+        if let Some((old_bytes, last_used, _)) = self.entries.remove(&key) {
+            self.order.remove(&(last_used, key));
             self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
         }
+    }
+
+    fn clear(&mut self) {
+        self.total_bytes = 0;
+        self.tick = 0;
+        self.last_touch_gen = 0;
+        self.non_monotonic_gen = false;
+        self.entries.clear();
+        self.order.clear();
     }
 
     fn pop_evictions(&mut self, protect_key: u64, current_paint_gen: u64) -> Vec<u64> {
@@ -194,34 +218,41 @@ impl LruBudget {
         while self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes {
             // Never evict entries painted in the active frame or previous 2 frames
             // below the hard ceiling, eliminating wide-grid thumbnail thrashing.
-            let stale_victim = self
-                .entries
-                .iter()
-                .filter(|(k, (_, _, gen_id))| {
-                    **k != protect_key && gen_id.saturating_add(2) < current_paint_gen
-                })
-                .min_by_key(|(_, (_, last_used, _))| *last_used)
-                .map(|(k, _)| *k);
+            let mut stale_victim = None;
+            if current_paint_gen > 2 {
+                for &(last_used, k) in self.order.keys() {
+                    if k == protect_key {
+                        continue;
+                    }
+                    let is_stale = self.entries.get(&k).is_some_and(|&(_, _, gen_id)| {
+                        gen_id.saturating_add(2) < current_paint_gen
+                    });
+                    if is_stale {
+                        stale_victim = Some((last_used, k));
+                        break;
+                    }
+                    if !self.non_monotonic_gen {
+                        break;
+                    }
+                }
+            }
             let victim = stale_victim.or_else(|| {
                 if self.entries.len() > self.hard_max_entries
                     || self.total_bytes > self.hard_max_bytes
                 {
-                    self.entries
-                        .iter()
-                        .filter(|(k, _)| **k != protect_key)
-                        .min_by_key(|(_, (_, last_used, _))| *last_used)
-                        .map(|(k, _)| *k)
+                    self.order.keys().copied().find(|&(_, k)| k != protect_key)
                 } else {
                     None
                 }
             });
-            let Some(victim) = victim else {
+            let Some((last_used, victim_key)) = victim else {
                 break;
             };
-            if let Some((bytes, _, _)) = self.entries.remove(&victim) {
+            self.order.remove(&(last_used, victim_key));
+            if let Some((bytes, _, _)) = self.entries.remove(&victim_key) {
                 self.total_bytes = self.total_bytes.saturating_sub(bytes);
             }
-            evicted.push(victim);
+            evicted.push(victim_key);
         }
         evicted
     }
@@ -239,11 +270,29 @@ fn handle_failed_artwork_key<T>(
     failed.record(key, now);
 }
 
+fn record_rejected_oversize(
+    rejected: &mut (VecDeque<u64>, HashSet<u64>),
+    key: u64,
+    max_entries: usize,
+) {
+    if max_entries == 0 || !rejected.1.insert(key) {
+        return;
+    }
+    if rejected.0.len() >= max_entries
+        && let Some(evicted) = rejected.0.pop_front()
+    {
+        rejected.1.remove(&evicted);
+    }
+    rejected.0.push_back(key);
+}
+
 #[derive(Debug)]
 struct FailedArtworkTracker {
     ttl: Duration,
     max_entries: usize,
-    entries: HashMap<u64, Instant>,
+    tick: u64,
+    entries: HashMap<u64, (Instant, u64)>,
+    order: BTreeMap<(u64, u64), ()>,
 }
 
 impl FailedArtworkTracker {
@@ -251,45 +300,53 @@ impl FailedArtworkTracker {
         Self {
             ttl,
             max_entries,
+            tick: 0,
             entries: HashMap::new(),
+            order: BTreeMap::new(),
         }
     }
 
     fn check_fresh(&mut self, key: u64, now: Instant) -> bool {
-        let Some(&recorded) = self.entries.get(&key) else {
+        let Some(&(recorded, seq)) = self.entries.get(&key) else {
             return false;
         };
         if now.saturating_duration_since(recorded) < self.ttl {
             true
         } else {
             self.entries.remove(&key);
+            self.order.remove(&(seq, key));
             false
         }
     }
 
     fn record(&mut self, key: u64, now: Instant) {
-        if !self.entries.contains_key(&key)
-            && self.entries.len() >= self.max_entries
-            && let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, ts)| *ts)
-                .map(|(k, _)| *k)
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some(&(_, old_seq)) = self.entries.get(&key) {
+            self.order.remove(&(old_seq, key));
+        } else if self.entries.len() >= self.max_entries
+            && let Some(((_, oldest_key), ())) = self.order.pop_first()
         {
             self.entries.remove(&oldest_key);
         }
-        self.entries.insert(key, now);
+        self.tick = self.tick.wrapping_add(1);
+        let seq = self.tick;
+        self.entries.insert(key, (now, seq));
+        self.order.insert((seq, key), ());
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.order.clear();
     }
 }
 
 pub(crate) struct BoundedImageCache {
     items: HashMap<u64, ImageCacheItem>,
+    pending_keys: HashSet<u64>,
     budget: LruBudget,
-    rejected_oversize: VecDeque<u64>,
+    rejected_oversize: (VecDeque<u64>, HashSet<u64>),
     failed: FailedArtworkTracker,
     paint_gen: u64,
 }
@@ -298,13 +355,14 @@ impl BoundedImageCache {
     pub(crate) fn new(cx: &mut App) -> Entity<Self> {
         let cache = cx.new(|_| Self {
             items: HashMap::new(),
+            pending_keys: HashSet::new(),
             budget: LruBudget::new_with_hard(
                 ARTWORK_CACHE_MAX_ENTRIES,
                 ARTWORK_CACHE_MAX_BYTES,
                 ARTWORK_CACHE_HARD_MAX_ENTRIES,
                 ARTWORK_CACHE_HARD_MAX_BYTES,
             ),
-            rejected_oversize: VecDeque::new(),
+            rejected_oversize: (VecDeque::new(), HashSet::new()),
             failed: FailedArtworkTracker::new(ARTWORK_FAILURE_RETRY_TTL, ARTWORK_REJECTED_MAX),
             paint_gen: 0,
         });
@@ -314,9 +372,10 @@ impl BoundedImageCache {
                     cx.drop_image(image, None);
                 }
             }
-            cache.budget.total_bytes = 0;
-            cache.budget.entries.clear();
-            cache.rejected_oversize.clear();
+            cache.pending_keys.clear();
+            cache.budget.clear();
+            cache.rejected_oversize.0.clear();
+            cache.rejected_oversize.1.clear();
             cache.failed.clear();
         })
         .detach();
@@ -347,6 +406,7 @@ impl BoundedImageCache {
         let mut dropped = 0;
         for key in drop_keys {
             if let Some(item) = self.items.remove(&key) {
+                self.pending_keys.remove(&key);
                 if let Some(Ok(image)) = item.get() {
                     cx.drop_image(image, window.as_deref_mut());
                 }
@@ -366,7 +426,7 @@ impl ImageCache for BoundedImageCache {
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         let key = hash(resource);
-        if self.rejected_oversize.contains(&key) {
+        if self.rejected_oversize.1.contains(&key) {
             return Some(Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
                 "artwork exceeds {} MiB decoded budget",
                 ARTWORK_CACHE_MAX_ENTRY_BYTES / (1024 * 1024)
@@ -378,13 +438,12 @@ impl ImageCache for BoundedImageCache {
                 "artwork fetch failed recently; retrying after cooldown"
             )))));
         }
-        if !self.items.contains_key(&key) {
-            let in_flight = self
-                .items
-                .values()
-                .filter(|item| item.get().is_none())
-                .count();
-            if in_flight >= ARTWORK_MAX_CONCURRENT_DECODES {
+        if !self.items.contains_key(&key)
+            && self.pending_keys.len() >= ARTWORK_MAX_CONCURRENT_DECODES
+        {
+            self.pending_keys
+                .retain(|k| self.items.get(k).is_some_and(|item| item.get().is_none()));
+            if self.pending_keys.len() >= ARTWORK_MAX_CONCURRENT_DECODES {
                 return None;
             }
         }
@@ -394,32 +453,42 @@ impl ImageCache for BoundedImageCache {
             .entry(key)
             .or_insert_with(|| ImageCacheItem::new(resource, cx))
             .use_image(window);
-        if let Some(Ok(image)) = &result {
-            let entry_bytes = render_image_bytes(image);
-            if entry_bytes > ARTWORK_CACHE_MAX_ENTRY_BYTES {
-                self.items.remove(&key);
-                self.budget.remove(key);
-                if self.rejected_oversize.len() >= ARTWORK_REJECTED_MAX {
-                    self.rejected_oversize.pop_front();
-                }
-                self.rejected_oversize.push_back(key);
-                cx.drop_image(Arc::clone(image), Some(window));
-                return Some(Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
-                    "artwork exceeds {} MiB decoded budget",
-                    ARTWORK_CACHE_MAX_ENTRY_BYTES / (1024 * 1024)
-                )))));
+        match &result {
+            None => {
+                self.pending_keys.insert(key);
             }
-            self.budget.set_bytes(key, entry_bytes);
-        } else if let Some(Err(_)) = &result {
-            handle_failed_artwork_key(
-                &mut self.items,
-                &mut self.budget,
-                &mut self.failed,
-                key,
-                now,
-            );
+            Some(Ok(image)) => {
+                self.pending_keys.remove(&key);
+                let entry_bytes = render_image_bytes(image);
+                if entry_bytes > ARTWORK_CACHE_MAX_ENTRY_BYTES {
+                    self.items.remove(&key);
+                    self.budget.remove(key);
+                    record_rejected_oversize(
+                        &mut self.rejected_oversize,
+                        key,
+                        ARTWORK_REJECTED_MAX,
+                    );
+                    cx.drop_image(Arc::clone(image), Some(window));
+                    return Some(Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
+                        "artwork exceeds {} MiB decoded budget",
+                        ARTWORK_CACHE_MAX_ENTRY_BYTES / (1024 * 1024)
+                    )))));
+                }
+                self.budget.set_bytes(key, entry_bytes);
+            }
+            Some(Err(_)) => {
+                self.pending_keys.remove(&key);
+                handle_failed_artwork_key(
+                    &mut self.items,
+                    &mut self.budget,
+                    &mut self.failed,
+                    key,
+                    now,
+                );
+            }
         }
         for evicted_key in self.budget.pop_evictions(key, self.paint_gen) {
+            self.pending_keys.remove(&evicted_key);
             if let Some(item) = self.items.remove(&evicted_key)
                 && let Some(Ok(old_image)) = item.get()
             {
@@ -4012,5 +4081,71 @@ mod tests {
         .expect("mini placement");
         assert_eq!((mini.mini_x, mini.mini_y), (Some(33.0), Some(64.0)));
         assert_eq!((mini.width, mini.height), (Some(1280.0), Some(820.0)));
+    }
+
+    #[test]
+    fn btree_indexed_lru_failed_tracker_and_rejected_oversize_evict_oldest_first() {
+        use super::{FailedArtworkTracker, LruBudget, record_rejected_oversize};
+        use std::collections::{HashSet, VecDeque};
+        use std::time::{Duration, Instant};
+
+        let mut budget = LruBudget::new_with_hard(2, 200, 3, 300);
+        for key in [10_u64, 20, 30, 40] {
+            budget.touch(key, 1);
+            budget.set_bytes(key, 10);
+        }
+        budget.touch(10, 1);
+        budget.touch(20, 1);
+        // Active-frame count 4 exceeds hard_max_entries 3; oldest entry (30) is evicted first.
+        assert_eq!(budget.pop_evictions(20, 1), vec![30]);
+        assert_eq!(budget.entries.len(), budget.order.len());
+
+        // Advancing past 2 frames evicts remaining stale entries in exact oldest-first order (40, then 10).
+        budget.touch(50, 5);
+        budget.set_bytes(50, 10);
+        assert_eq!(budget.pop_evictions(50, 5), vec![40, 10]);
+        assert!(budget.entries.contains_key(&20));
+        assert!(budget.entries.contains_key(&50));
+        assert_eq!(budget.entries.len(), budget.order.len());
+
+        budget.remove(20);
+        assert_eq!(budget.entries.len(), 1);
+        assert_eq!(budget.order.len(), 1);
+        budget.clear();
+        assert!(budget.entries.is_empty() && budget.order.is_empty());
+
+        let t0 = Instant::now();
+        let mut failed = FailedArtworkTracker::new(Duration::from_secs(30), 3);
+        failed.record(100, t0);
+        failed.record(200, t0 + Duration::from_secs(1));
+        failed.record(300, t0 + Duration::from_secs(2));
+        // Re-recording 100 refreshes its sequence position so 200 becomes oldest.
+        failed.record(100, t0 + Duration::from_secs(3));
+        failed.record(400, t0 + Duration::from_secs(4));
+        assert!(!failed.check_fresh(200, t0 + Duration::from_secs(5)));
+        assert!(failed.check_fresh(300, t0 + Duration::from_secs(5)));
+        assert!(failed.check_fresh(100, t0 + Duration::from_secs(5)));
+        assert!(failed.check_fresh(400, t0 + Duration::from_secs(5)));
+        assert_eq!(failed.entries.len(), failed.order.len());
+
+        assert!(!failed.check_fresh(300, t0 + Duration::from_secs(33)));
+        assert_eq!(failed.entries.len(), failed.order.len());
+        failed.clear();
+        assert!(failed.entries.is_empty() && failed.order.is_empty());
+
+        let mut rejected = (VecDeque::new(), HashSet::new());
+        record_rejected_oversize(&mut rejected, 1, 3);
+        record_rejected_oversize(&mut rejected, 2, 3);
+        record_rejected_oversize(&mut rejected, 3, 3);
+        record_rejected_oversize(&mut rejected, 1, 3);
+        assert_eq!(rejected.0.len(), 3);
+        assert_eq!(rejected.1.len(), 3);
+
+        record_rejected_oversize(&mut rejected, 4, 3);
+        assert!(!rejected.1.contains(&1));
+        assert!(rejected.1.contains(&2));
+        assert!(rejected.1.contains(&3));
+        assert!(rejected.1.contains(&4));
+        assert_eq!(rejected.0.len(), rejected.1.len());
     }
 }

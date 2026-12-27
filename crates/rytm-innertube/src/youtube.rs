@@ -56,6 +56,7 @@ const HOME_FALLBACK_QUERIES: [(&str, &str); 3] = [
     ("Acoustic Sessions", "acoustic session"),
     ("Tech Documentaries", "tech documentary"),
 ];
+const HOME_INITIAL_MIN_ITEMS: usize = 12;
 
 impl YouTubeClient {
     /// Build a client; `locale` may be `en`, `en-US`, ...
@@ -220,32 +221,38 @@ impl YouTubeClient {
     /// YouTube Home feed (`FEwhat_to_watch`) with `FEtrending` and curated
     /// search fallbacks when signed out, respecting `hide_shorts`.
     ///
-    /// The first page is enriched with up to three continuation pages (until
-    /// ~72 items or no next token) so the Home section becomes a rich,
-    /// scrollable feed instead of only the first two rows.
+    /// Returns immediately in one round trip when the initial browse response
+    /// already yields at least 12 items (preserving its continuation token),
+    /// and only fetches up to three continuation pages when first-page
+    /// filtering leaves `1..12` items.
     pub async fn home_feed(&self, hide_shorts: bool) -> Result<YouTubeHomeData> {
         let root = self
             .post("browse", json!({ "browseId": "FEwhat_to_watch" }))
             .await?;
         let mut home = parse_home_feed(&root, hide_shorts);
+        let mut total_items: usize = home.sections.iter().map(|s| s.items.len()).sum();
 
-        let mut seen_ids: HashSet<String> = home
-            .sections
-            .iter()
-            .flat_map(|s| s.items.iter().map(|i| i.id.clone()))
-            .collect();
+        if total_items >= HOME_INITIAL_MIN_ITEMS {
+            home.continuation = extract_continuation_token(&root);
+            return Ok(home);
+        }
 
-        if !seen_ids.is_empty() {
+        if total_items > 0 {
+            let mut seen_ids: HashSet<String> = home
+                .sections
+                .iter()
+                .flat_map(|s| s.items.iter().map(|i| i.id.clone()))
+                .collect();
             let mut next_token = extract_continuation_token(&root);
             let mut remaining_token = next_token.clone();
             for _ in 0..3 {
+                if total_items >= HOME_INITIAL_MIN_ITEMS {
+                    break;
+                }
                 let Some(token) = next_token else {
                     remaining_token = None;
                     break;
                 };
-                if home.sections.iter().map(|s| s.items.len()).sum::<usize>() >= 72 {
-                    break;
-                }
                 match self.home_feed_continuation(&token, hide_shorts).await {
                     Ok((items, next)) => {
                         let fresh: Vec<VideoItem> = items
@@ -253,6 +260,7 @@ impl YouTubeClient {
                             .filter(|i| seen_ids.insert(i.id.clone()))
                             .collect();
                         if !fresh.is_empty() {
+                            total_items += fresh.len();
                             let pos = match home.sections.iter().position(|s| s.title == "Home") {
                                 Some(pos) => pos,
                                 None => {
@@ -278,9 +286,6 @@ impl YouTubeClient {
                 }
             }
             home.continuation = remaining_token;
-        }
-
-        if home.sections.iter().any(|s| !s.items.is_empty()) {
             return Ok(home);
         }
 
@@ -3329,6 +3334,205 @@ mod tests {
             client.cached_comments_token("vidStale002").as_deref(),
             Some("TOK_FRESH_2")
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn home_feed_returns_in_one_rtt_at_twelve_items_and_backfills_sparse_first_page() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        fn rich_video(id: &str) -> Value {
+            json!({
+                "richItemRenderer": { "content": { "videoRenderer": {
+                    "videoId": id,
+                    "title": { "runs": [{ "text": format!("Title {id}") }] },
+                    "ownerText": { "runs": [{ "text": "Channel" }] },
+                    "lengthText": { "simpleText": "10:00" },
+                    "thumbnail": { "thumbnails": [{ "url": "https://thumb", "width": 480 }] }
+                } } }
+            })
+        }
+
+        fn rich_short(id: &str) -> Value {
+            json!({
+                "richItemRenderer": { "content": { "shortsLockupViewModel": {
+                    "onTap": { "innertubeCommand": { "reelWatchEndpoint": { "videoId": id } } },
+                    "overlayMetadata": { "primaryText": { "content": "Short" } }
+                } } }
+            })
+        }
+
+        fn cont_marker(token: &str) -> Value {
+            json!({
+                "continuationItemRenderer": {
+                    "continuationEndpoint": { "continuationCommand": { "token": token } }
+                }
+            })
+        }
+
+        fn grid_page(mut contents: Vec<Value>, next_token: Option<&str>) -> Value {
+            if let Some(tok) = next_token {
+                contents.push(cont_marker(tok));
+            }
+            json!({
+                "contents": { "twoColumnBrowseResultsRenderer": { "tabs": [{ "tabRenderer": {
+                    "content": { "richGridRenderer": { "contents": contents } }
+                } }] } }
+            })
+        }
+
+        fn cont_page(mut items: Vec<Value>, next_token: Option<&str>) -> Value {
+            if let Some(tok) = next_token {
+                items.push(cont_marker(tok));
+            }
+            json!({
+                "onResponseReceivedActions": [{
+                    "appendContinuationItemsAction": { "continuationItems": items }
+                }]
+            })
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let mode = Arc::new(AtomicU8::new(0));
+        let mode_srv = mode.clone();
+        let recorded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let recorded_srv = recorded.clone();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mode_conn = mode_srv.clone();
+                let recorded_conn = recorded_srv.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (req_line, body) = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        raw.extend_from_slice(&chunk[..n]);
+                        if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&raw[..sep]);
+                            let expected = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(str::trim)
+                                        .and_then(|v| v.parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            let body_bytes = &raw[sep + 4..];
+                            if body_bytes.len() >= expected || n == 0 {
+                                let first_line = head.lines().next().unwrap_or("").to_string();
+                                let body_str = String::from_utf8_lossy(
+                                    &body_bytes[..body_bytes.len().min(expected)],
+                                )
+                                .into_owned();
+                                break (first_line, body_str);
+                            }
+                        }
+                        if n == 0 {
+                            break (String::new(), String::new());
+                        }
+                    };
+                    recorded_conn.lock().push((req_line, body.clone()));
+
+                    let payload = match mode_conn.load(Ordering::SeqCst) {
+                        0 => {
+                            let items: Vec<Value> = (0..12)
+                                .map(|i| rich_video(&format!("fastVid{i:04}")))
+                                .collect();
+                            grid_page(items, Some("CONT_FAST_NEXT"))
+                        }
+                        1 => {
+                            if body.contains("\"continuation\":\"CONT_SPARSE_1\"") {
+                                let items: Vec<Value> = (0..4)
+                                    .map(|i| rich_video(&format!("cont1Vid{i:03}")))
+                                    .collect();
+                                cont_page(items, Some("CONT_SPARSE_2"))
+                            } else if body.contains("\"continuation\":\"CONT_SPARSE_2\"") {
+                                let items: Vec<Value> = (0..5)
+                                    .map(|i| rich_video(&format!("cont2Vid{i:03}")))
+                                    .collect();
+                                cont_page(items, Some("CONT_SPARSE_3"))
+                            } else {
+                                let mut items: Vec<Value> = (0..5)
+                                    .map(|i| rich_video(&format!("sparseVid{i:02}")))
+                                    .collect();
+                                for i in 0..10 {
+                                    items.push(rich_short(&format!("sparseSh{i:03}")));
+                                }
+                                grid_page(items, Some("CONT_SPARSE_1"))
+                            }
+                        }
+                        _ => {
+                            if body.contains("\"continuation\":\"CONT_TAIL_1\"") {
+                                let items: Vec<Value> = (0..3)
+                                    .map(|i| rich_video(&format!("tailCont{i:03}")))
+                                    .collect();
+                                cont_page(items, None)
+                            } else {
+                                let items: Vec<Value> = (0..4)
+                                    .map(|i| rich_video(&format!("tailInit{i:03}")))
+                                    .collect();
+                                grid_page(items, Some("CONT_TAIL_1"))
+                            }
+                        }
+                    };
+
+                    let body_str = payload.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                        body_str.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let client = YouTubeClient::with_auth("en-US", crate::auth::shared_auth(), true)
+            .with_api_base(format!("http://127.0.0.1:{port}"));
+
+        // (a) >= 12 videos on page 1: returns in 1 HTTP POST and preserves continuation token.
+        let fast = client.home_feed(true).await.expect("fast home_feed");
+        let fast_count: usize = fast.sections.iter().map(|s| s.items.len()).sum();
+        assert_eq!(fast_count, 12);
+        assert_eq!(fast.continuation.as_deref(), Some("CONT_FAST_NEXT"));
+        {
+            let calls = recorded.lock();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].0.starts_with("POST /browse?"));
+            assert!(calls[0].1.contains("\"browseId\":\"FEwhat_to_watch\""));
+        }
+
+        // (b1) < 12 non-Short videos on page 1 (5 after hide_shorts): fetches continuations
+        // until reaching >= 12 items (5 + 4 + 5 = 14) and stops before CONT_SPARSE_3.
+        recorded.lock().clear();
+        mode.store(1, Ordering::SeqCst);
+        let backfilled = client.home_feed(true).await.expect("backfilled home_feed");
+        let backfilled_count: usize = backfilled.sections.iter().map(|s| s.items.len()).sum();
+        assert_eq!(backfilled_count, 14);
+        assert_eq!(backfilled.continuation.as_deref(), Some("CONT_SPARSE_3"));
+        {
+            let calls = recorded.lock();
+            assert_eq!(calls.len(), 3);
+            assert!(calls[0].1.contains("\"browseId\":\"FEwhat_to_watch\""));
+            assert!(calls[1].1.contains("\"continuation\":\"CONT_SPARSE_1\""));
+            assert!(calls[2].1.contains("\"continuation\":\"CONT_SPARSE_2\""));
+        }
+
+        // (b2) < 12 items and continuation runs out of tokens: stops cleanly with continuation = None.
+        recorded.lock().clear();
+        mode.store(2, Ordering::SeqCst);
+        let exhausted = client.home_feed(true).await.expect("exhausted home_feed");
+        let exhausted_count: usize = exhausted.sections.iter().map(|s| s.items.len()).sum();
+        assert_eq!(exhausted_count, 7);
+        assert_eq!(exhausted.continuation, None);
+        assert_eq!(recorded.lock().len(), 2);
 
         server.abort();
     }

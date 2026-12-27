@@ -759,6 +759,13 @@ impl NativeVideoEngine for HybridVideoEngine {
             {
                 decoder.restore_full_size = !exceeds_720p(decoder.dimensions);
             }
+            if let (Some(source), Some(decoder)) = (&self.source, &mut ffmpeg.decoder)
+                && decoder.decode_fps < effective_decode_fps(source.format.fps, speed)
+            {
+                decoder.restore_full_size = true;
+                ffmpeg.failed_resize = None;
+                ffmpeg.resize_pending = true;
+            }
             ffmpeg.downscale_fallback = false;
             ffmpeg.consecutive_reseeks = 0;
         }
@@ -780,8 +787,13 @@ impl NativeVideoEngine for HybridVideoEngine {
                 engine.standby_pending = None;
             }
         } else if let (Some(source), Some(engine)) = (&self.source, &mut self.ffmpeg) {
-            let dims = decode_size(&source.format, bounds, window.scale_factor());
-            engine.resize_pending = engine.needs_resize(engine.target_dimensions(dims));
+            let target = engine.target_dimensions(decode_size(
+                &source.format,
+                bounds,
+                window.scale_factor(),
+            ));
+            engine.resize_pending = engine.needs_resize(target)
+                || engine.needs_fps_upgrade(source.format.fps, self.speed, target);
         }
     }
 
@@ -1116,6 +1128,20 @@ fn build_video_filter_graph(
 }
 
 static NEXT_DECODER_SESSION: AtomicU64 = AtomicU64::new(1);
+const DECODER_FRAME_QUEUE_CAP: usize = 4;
+
+fn effective_decode_fps(source_fps: u32, speed: f32) -> u32 {
+    let base_fps = if source_fps == 0 {
+        30
+    } else {
+        source_fps.min(60)
+    };
+    if !speed.is_finite() || speed <= 1.25 {
+        return base_fps;
+    }
+    let capped = ((60.0 / f64::from(speed)).floor() as u32).max(12);
+    capped.min(base_fps)
+}
 
 struct RawFrame {
     session_id: u64,
@@ -1127,8 +1153,10 @@ struct Decoder {
     session_id: u64,
     child: Option<Child>,
     receiver: Option<mpsc::Receiver<RawFrame>>,
+    recycle: Option<mpsc::SyncSender<Vec<u8>>>,
     reader: Option<JoinHandle<()>>,
     dimensions: (u32, u32),
+    decode_fps: u32,
     restore_full_size: bool,
     started: Instant,
     first_frame_at: Option<Instant>,
@@ -1136,15 +1164,31 @@ struct Decoder {
 }
 
 impl Decoder {
+    fn recycle_buffer(&self, buf: Vec<u8>) {
+        if buf.capacity() > 0
+            && let Some(recycle) = &self.recycle
+        {
+            let _ = recycle.try_send(buf);
+        }
+    }
+
     fn try_frame(&mut self, now: Instant) -> Option<RawFrame> {
         let rx = self.receiver.as_ref()?;
+        let recycle = self.recycle.as_ref();
         loop {
             match rx.try_recv() {
                 Ok(frame) if frame.session_id == self.session_id => {
                     self.first_frame_at.get_or_insert(now);
                     return Some(frame);
                 }
-                Ok(_) => continue,
+                Ok(stale) => {
+                    if stale.pixels.capacity() > 0
+                        && let Some(tx) = recycle
+                    {
+                        let _ = tx.try_send(stale.pixels);
+                    }
+                    continue;
+                }
                 Err(mpsc::TryRecvError::Empty) => {
                     if self.first_frame_at.is_none()
                         && now.saturating_duration_since(self.started) >= FIRST_FRAME_TIMEOUT
@@ -1166,15 +1210,12 @@ impl Decoder {
         source: &Source,
         dimensions: (u32, u32),
         position: u64,
+        speed: f32,
         hardware: bool,
     ) -> Result<Self> {
         let session_id = NEXT_DECODER_SESSION.fetch_add(1, Ordering::Relaxed);
         let (width, height) = dimensions;
-        let fps = if source.format.fps == 0 {
-            30
-        } else {
-            source.format.fps.min(60)
-        };
+        let fps = effective_decode_fps(source.format.fps, speed);
         let frame_bytes = width as usize * height as usize * 4;
         let seconds = format_seconds(position);
         let filters = build_video_filter_graph(
@@ -1236,12 +1277,21 @@ impl Decoder {
             .stderr(Stdio::null())
             .spawn()?;
         let mut stdout = child.stdout.take().expect("piped FFmpeg output");
-        let (sender, receiver) = mpsc::sync_channel(12);
+        let (sender, receiver) = mpsc::sync_channel(DECODER_FRAME_QUEUE_CAP);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(DECODER_FRAME_QUEUE_CAP);
         let reader = match thread::Builder::new()
             .name("cinema-ffmpeg".into())
             .spawn(move || {
                 for index in 0_u64.. {
-                    let mut pixels = vec![0; frame_bytes];
+                    let mut pixels = match recycle_rx.try_recv() {
+                        Ok(mut buf) => {
+                            if buf.len() != frame_bytes {
+                                buf.resize(frame_bytes, 0);
+                            }
+                            buf
+                        }
+                        Err(_) => vec![0; frame_bytes],
+                    };
                     if stdout.read_exact(&mut pixels).is_err() {
                         break;
                     }
@@ -1270,8 +1320,10 @@ impl Decoder {
             session_id,
             child: Some(child),
             receiver: Some(receiver),
+            recycle: Some(recycle_tx),
             reader: Some(reader),
             dimensions,
+            decode_fps: fps,
             restore_full_size: false,
             started: Instant::now(),
             first_frame_at: None,
@@ -1282,6 +1334,7 @@ impl Decoder {
 
 impl Drop for Decoder {
     fn drop(&mut self) {
+        self.recycle = None;
         let receiver = self.receiver.take();
         let child = self.child.take();
         let reader = self.reader.take();
@@ -1353,6 +1406,8 @@ struct FfmpegFrameBackend {
     downscale_fallback: bool,
     hardware: bool,
     midstream_reconnect: MidstreamReconnect,
+    paused_since: Option<Instant>,
+    hibernated_while_paused: bool,
     /// One more start is owed to the decoder that follows a start-up a restart cut short. A
     /// start right after such a cut has been seen to fail where the same start a moment later
     /// worked. A start that fails on its own gets no second try, which would only double the
@@ -1379,6 +1434,8 @@ impl FfmpegFrameBackend {
             downscale_fallback: false,
             hardware: true,
             midstream_reconnect: MidstreamReconnect::Unarmed,
+            paused_since: None,
+            hibernated_while_paused: false,
             spare_start: false,
             failed: false,
         }
@@ -1409,6 +1466,8 @@ impl FfmpegFrameBackend {
         self.downscale_fallback = false;
         self.hardware = true;
         self.midstream_reconnect = MidstreamReconnect::Unarmed;
+        self.paused_since = None;
+        self.hibernated_while_paused = false;
         self.spare_start = false;
         self.failed = false;
     }
@@ -1422,6 +1481,8 @@ impl FfmpegFrameBackend {
             .any(|decoder| decoder.first_frame_at.is_none());
         self.spare_start |= cut_short;
         self.midstream_reconnect = MidstreamReconnect::Unarmed;
+        self.paused_since = None;
+        self.hibernated_while_paused = false;
         self.failed_resize = None;
         self.decoder = None;
         self.pending = None;
@@ -1457,6 +1518,14 @@ impl FfmpegFrameBackend {
                     || height.abs_diff(target.1) >= 128
                     || (decoder.restore_full_size && exceeds_720p(target))
             })
+    }
+
+    fn needs_fps_upgrade(&self, source_fps: u32, speed: f32, target: (u32, u32)) -> bool {
+        self.failed_resize != Some(target)
+            && self
+                .decoder
+                .as_ref()
+                .is_some_and(|decoder| decoder.decode_fps < effective_decode_fps(source_fps, speed))
     }
 
     fn poll_standby(&mut self, now: Instant) {
@@ -1495,13 +1564,37 @@ impl FfmpegFrameBackend {
         playing: bool,
         speed: f32,
         allow_seek: bool,
+        retire_image: impl FnMut(Arc<RenderImage>),
+    ) -> Result<bool> {
+        self.sync_at(
+            source,
+            dimensions,
+            position,
+            playing,
+            speed,
+            allow_seek,
+            Instant::now(),
+            retire_image,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_at(
+        &mut self,
+        source: &Source,
+        dimensions: (u32, u32),
+        position: u64,
+        playing: bool,
+        speed: f32,
+        allow_seek: bool,
+        now: Instant,
         mut retire_image: impl FnMut(Arc<RenderImage>),
     ) -> Result<bool> {
-        let now = Instant::now();
         let jump = allow_seek
             && self.last_clock.is_some_and(|(when, previous)| {
-                let elapsed =
-                    (now.duration_since(when).as_secs_f64() * 1000.0 * f64::from(speed)) as u64;
+                let elapsed = (now.saturating_duration_since(when).as_secs_f64()
+                    * 1000.0
+                    * f64::from(speed)) as u64;
                 position < previous.saturating_sub(150)
                     || position > previous.saturating_add(elapsed + RESEEK_MS)
             });
@@ -1514,14 +1607,32 @@ impl FfmpegFrameBackend {
         if self.failed {
             bail!("FFmpeg failed to open the video stream");
         }
+        if playing {
+            self.paused_since = None;
+            self.hibernated_while_paused = false;
+        } else if self.hibernated_while_paused && self.current.is_some() && !jump && !self.restart {
+            return Ok(true);
+        } else if self.current.is_some() && self.decoder.is_some() {
+            let since = *self.paused_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= Duration::from_secs(5) {
+                self.decoder = None;
+                self.pending = None;
+                self.standby = None;
+                self.standby_pending = None;
+                self.resize_pending = false;
+                self.hibernated_while_paused = true;
+                return Ok(true);
+            }
+        }
         let target_dims = self.target_dimensions(dimensions);
+        let target_fps = effective_decode_fps(source.format.fps, speed);
         if self.failed_resize != Some(target_dims) {
             self.failed_resize = None;
         }
         if self
             .standby
             .as_ref()
-            .is_some_and(|s| s.dimensions != target_dims)
+            .is_some_and(|s| s.dimensions != target_dims || s.decode_fps != target_fps)
         {
             self.standby = None;
             self.standby_pending = None;
@@ -1533,7 +1644,14 @@ impl FfmpegFrameBackend {
                 self.decoder = self.standby.take();
                 self.pending = self.standby_pending.take();
             } else {
-                match Decoder::start(&self.binary, source, target_dims, position, self.hardware) {
+                match Decoder::start(
+                    &self.binary,
+                    source,
+                    target_dims,
+                    position,
+                    speed,
+                    self.hardware,
+                ) {
                     Ok(decoder) => self.decoder = Some(decoder),
                     Err(error) => {
                         // The next call starts it once more.
@@ -1545,18 +1663,26 @@ impl FfmpegFrameBackend {
                     }
                 }
             }
-        } else if self.needs_resize(target_dims)
+        } else if (self.needs_resize(target_dims)
+            || self.needs_fps_upgrade(source.format.fps, speed, target_dims))
             && self.standby.is_none()
-            && self
-                .decoder
-                .as_ref()
-                .is_some_and(|decoder| decoder.started.elapsed() >= Duration::from_millis(350))
+            && self.decoder.as_ref().is_some_and(|decoder| {
+                now.saturating_duration_since(decoder.started) >= Duration::from_millis(350)
+            })
         {
             self.standby_pending = None;
-            self.standby =
-                Decoder::start(&self.binary, source, target_dims, position, self.hardware).ok();
+            self.standby = Decoder::start(
+                &self.binary,
+                source,
+                target_dims,
+                position,
+                speed,
+                self.hardware,
+            )
+            .ok();
             if self.standby.is_none() {
                 self.failed_resize = Some(target_dims);
+                self.resize_pending = false;
             }
             self.poll_standby(now);
         }
@@ -1568,6 +1694,7 @@ impl FfmpegFrameBackend {
         {
             self.decoder = self.standby.take();
             self.pending = self.standby_pending.take();
+            self.resize_pending = false;
         }
 
         let decoder = self.decoder.as_mut().expect("active FFmpeg decoder");
@@ -1593,7 +1720,7 @@ impl FfmpegFrameBackend {
             }
             return Ok(self.current.is_some());
         }
-        let mut candidate = None;
+        let mut candidate: Option<RawFrame> = None;
         for _ in 0..32 {
             if self.pending.is_none() {
                 let Some(frame) = decoder.try_frame(now) else {
@@ -1605,7 +1732,9 @@ impl FfmpegFrameBackend {
             if frame_pts > position {
                 break;
             }
-            candidate = self.pending.take();
+            if let Some(skipped) = candidate.replace(self.pending.take().expect("pending frame")) {
+                decoder.recycle_buffer(skipped.pixels);
+            }
         }
         if decoder.first_frame_at.is_some() {
             self.spare_start = false;
@@ -1627,17 +1756,24 @@ impl FfmpegFrameBackend {
             if playing
                 && allow_seek
                 && !decoder.exhausted
-                && decoder
-                    .first_frame_at
-                    .is_some_and(|first| first.elapsed() > Duration::from_millis(2500))
+                && decoder.first_frame_at.is_some_and(|first| {
+                    now.saturating_duration_since(first) > Duration::from_millis(2500)
+                })
                 && drift == AvDriftDecision::Reseek
             {
+                decoder.recycle_buffer(frame.pixels);
                 if let Some(next_dims) = self.reseek_dimensions(dimensions, now) {
                     self.standby = None;
                     self.standby_pending = None;
-                    self.standby =
-                        Decoder::start(&self.binary, source, next_dims, position, self.hardware)
-                            .ok();
+                    self.standby = Decoder::start(
+                        &self.binary,
+                        source,
+                        next_dims,
+                        position,
+                        speed,
+                        self.hardware,
+                    )
+                    .ok();
                 }
                 return Ok(self.current.is_some());
             }
@@ -1663,7 +1799,12 @@ impl FfmpegFrameBackend {
                 if let Some(old) = old {
                     retire_image(old.image);
                 }
+            } else {
+                decoder.recycle_buffer(frame.pixels);
             }
+        }
+        if !playing && self.current.is_some() && self.decoder.is_some() {
+            self.paused_since.get_or_insert(now);
         }
         Ok(self.current.is_some())
     }
@@ -3161,8 +3302,10 @@ mod tests {
                 session_id: 8,
                 child: None,
                 receiver: Some(rx),
+                recycle: None,
                 reader: None,
                 dimensions,
+                decode_fps: 30,
                 restore_full_size: false,
                 started,
                 first_frame_at: None,
@@ -3741,7 +3884,7 @@ mod tests {
             user_agent: None,
             format: format(137, 2160, 24, false),
         };
-        let decoder = Decoder::start(&ffmpeg, &source, (192, 108), 0, true)?;
+        let decoder = Decoder::start(&ffmpeg, &source, (192, 108), 0, 1.0, true)?;
         let receiver = decoder.receiver.as_ref().unwrap();
         let first = receiver.recv_timeout(Duration::from_secs(10))?;
         let second = receiver.recv_timeout(Duration::from_secs(10))?;
@@ -3752,7 +3895,7 @@ mod tests {
         };
         assert!(blue < 6 && green < 6 && red > 240 && alpha == 255);
         drop(decoder);
-        let decoder = Decoder::start(&ffmpeg, &source, (192, 108), 125, false)?;
+        let decoder = Decoder::start(&ffmpeg, &source, (192, 108), 125, 1.0, false)?;
         let frame = decoder
             .receiver
             .as_ref()
@@ -3762,6 +3905,222 @@ mod tests {
         drop(decoder);
         done.store(true, Ordering::Relaxed);
         served.join().expect("loopback fixture panicked")?;
+        Ok(())
+    }
+
+    #[test]
+    fn effective_decode_fps_caps_high_speed_playback_without_exceeding_source_fps() {
+        for (speed, expected_30, expected_60) in [
+            (1.0_f32, 30, 60),
+            (1.25, 30, 60),
+            (2.0, 30, 30),
+            (3.0, 20, 20),
+        ] {
+            assert_eq!(
+                effective_decode_fps(30, speed),
+                expected_30,
+                "30fps @{speed}x"
+            );
+            assert_eq!(
+                effective_decode_fps(60, speed),
+                expected_60,
+                "60fps @{speed}x"
+            );
+            if speed > 1.25 {
+                assert!(f64::from(expected_30) * f64::from(speed) <= 60.0);
+                assert!(f64::from(expected_60) * f64::from(speed) <= 60.0);
+            }
+        }
+        assert_eq!(effective_decode_fps(60, 4.0), 15);
+        assert_eq!(effective_decode_fps(60, 8.0), 12);
+        assert_eq!(effective_decode_fps(10, 3.0), 10);
+        assert_eq!(effective_decode_fps(0, 1.0), 30);
+        assert_eq!(effective_decode_fps(0, 3.0), 20);
+        assert_eq!(effective_decode_fps(60, f32::NAN), 60);
+        assert_eq!(effective_decode_fps(60, f32::INFINITY), 60);
+
+        let mut engine = test_engine();
+        engine.source = Some(Source {
+            url: stream_endpoint("http://127.0.0.1:7890", "test", "fixture", 299).unwrap(),
+            user_agent: None,
+            format: format(299, 720, 60, false),
+        });
+        let mut backend = FfmpegFrameBackend::new(PathBuf::new());
+        let (_tx, mut active) = test_decoder(Instant::now(), (1280, 720));
+        active.decode_fps = 30;
+        backend.decoder = Some(active);
+        engine.speed = 2.0;
+        engine.ffmpeg = Some(backend);
+
+        engine.set_speed(1.0);
+        let backend = engine.ffmpeg.as_ref().unwrap();
+        assert!(backend.resize_pending);
+        assert!(backend.needs_fps_upgrade(60, 1.0, (1280, 720)));
+        assert!(!backend.needs_fps_upgrade(60, 2.0, (1280, 720)));
+    }
+
+    #[test]
+    fn pause_hibernation_drops_decoder_after_five_seconds_and_resumes_cleanly() -> Result<()> {
+        let dimensions = (2, 2);
+        let source = Source {
+            url: stream_endpoint("http://127.0.0.1:7890", "test", "fixture", 137).unwrap(),
+            user_agent: None,
+            format: format(137, 1080, 30, false),
+        };
+        let t0 = Instant::now();
+        let mut backend = FfmpegFrameBackend::new(PathBuf::new());
+        let (frames, active) = test_decoder(t0, dimensions);
+        backend.decoder = Some(active);
+        frames.send(RawFrame {
+            session_id: 8,
+            pts_ms: 1_000,
+            pixels: vec![0xff; 16],
+        })?;
+
+        let mut retired = 0usize;
+        assert!(
+            backend.sync_at(&source, dimensions, 1_000, true, 1.0, true, t0, |_| {
+                retired += 1;
+            })?
+        );
+        assert_eq!(backend.current.as_ref().map(|f| f.position_ms), Some(1_000));
+        assert!(backend.paused_since.is_none() && !backend.hibernated_while_paused);
+
+        let t_pause = t0 + Duration::from_secs(1);
+        assert!(backend.sync_at(
+            &source,
+            dimensions,
+            1_000,
+            false,
+            1.0,
+            true,
+            t_pause,
+            |_| {
+                retired += 1;
+            }
+        )?);
+        assert_eq!(backend.paused_since, Some(t_pause));
+        assert!(backend.decoder.is_some() && !backend.hibernated_while_paused);
+
+        assert!(backend.sync_at(
+            &source,
+            dimensions,
+            1_000,
+            false,
+            1.0,
+            true,
+            t_pause + Duration::from_millis(4_999),
+            |_| retired += 1,
+        )?);
+        assert!(backend.decoder.is_some() && !backend.hibernated_while_paused);
+
+        assert!(backend.sync_at(
+            &source,
+            dimensions,
+            1_000,
+            false,
+            1.0,
+            true,
+            t_pause + Duration::from_secs(5),
+            |_| retired += 1,
+        )?);
+        assert!(backend.decoder.is_none());
+        assert!(backend.hibernated_while_paused);
+        assert!(backend.hardware);
+        assert_eq!(retired, 0);
+        assert_eq!(backend.current.as_ref().map(|f| f.position_ms), Some(1_000));
+
+        // Staying paused must not respawn `Decoder::start` (which would fail on empty `binary`).
+        assert!(backend.sync_at(
+            &source,
+            dimensions,
+            1_000,
+            false,
+            1.0,
+            true,
+            t_pause + Duration::from_secs(9),
+            |_| retired += 1,
+        )?);
+        assert!(backend.decoder.is_none() && !backend.failed);
+        assert_eq!(backend.current.as_ref().map(|f| f.position_ms), Some(1_000));
+
+        // Resuming clears hibernation state and advances to fresh frames cleanly.
+        let t_resume = t_pause + Duration::from_secs(10);
+        let (resume_tx, mut resumed) = test_decoder(t_resume, dimensions);
+        resumed.session_id = 9;
+        resume_tx.send(RawFrame {
+            session_id: 9,
+            pts_ms: 1_033,
+            pixels: vec![0x7f; 16],
+        })?;
+        backend.standby = Some(resumed);
+        assert!(backend.sync_at(
+            &source,
+            dimensions,
+            1_033,
+            true,
+            1.0,
+            true,
+            t_resume,
+            |_| retired += 1,
+        )?);
+        assert!(backend.paused_since.is_none() && !backend.hibernated_while_paused);
+        assert!(backend.decoder.is_some());
+        assert_eq!(backend.current.as_ref().map(|f| f.position_ms), Some(1_033));
+        assert_eq!(retired, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn recycle_buffer_round_trips_and_never_panics_or_blocks_when_full() -> Result<()> {
+        let now = Instant::now();
+        let (frames, mut active) = test_decoder(now, (2, 2));
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(DECODER_FRAME_QUEUE_CAP);
+        active.recycle = Some(recycle_tx);
+
+        let buf = vec![0xab_u8; 16];
+        let orig_ptr = buf.as_ptr();
+        active.recycle_buffer(buf);
+        let recycled = recycle_rx.try_recv().expect("recycled frame buffer");
+        assert_eq!(recycled.as_ptr(), orig_ptr);
+
+        for i in 0..(DECODER_FRAME_QUEUE_CAP + 3) {
+            active.recycle_buffer(vec![i as u8; 16]);
+        }
+        let mut drained = 0usize;
+        while recycle_rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, DECODER_FRAME_QUEUE_CAP);
+
+        let source = Source {
+            url: stream_endpoint("http://127.0.0.1:7890", "test", "fixture", 137).unwrap(),
+            user_agent: None,
+            format: format(137, 1080, 30, false),
+        };
+        let mut backend = FfmpegFrameBackend::new(PathBuf::new());
+        backend.decoder = Some(active);
+        for pts_ms in [0_u64, 33, 66, 100] {
+            frames.send(RawFrame {
+                session_id: 8,
+                pts_ms,
+                pixels: vec![0x11; 16],
+            })?;
+        }
+        assert!(backend.sync_at(&source, (2, 2), 100, true, 1.0, false, now, |_| {})?);
+        assert_eq!(backend.current.as_ref().map(|f| f.position_ms), Some(100));
+        let mut catchup_recycled = 0usize;
+        while recycle_rx.try_recv().is_ok() {
+            catchup_recycled += 1;
+        }
+        assert_eq!(catchup_recycled, 3);
+
+        drop(recycle_rx);
+        backend
+            .decoder
+            .as_ref()
+            .unwrap()
+            .recycle_buffer(vec![0x22; 16]);
         Ok(())
     }
 }

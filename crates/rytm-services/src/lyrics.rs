@@ -7,7 +7,10 @@
 //! `[offset:+/-ms]` tag, metadata tags (`[ar:...]`, ...), CJK/UTF-8 text and
 //! enhanced word-level `<mm:ss.xx>` tags (stripped from the displayed text).
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use reqwest::header::USER_AGENT;
 use rytm_core::{LyricLine, LyricWord, LyricsBundle};
@@ -21,6 +24,10 @@ const USER_AGENT_VALUE: &str = concat!("UltraFastYT/", env!("CARGO_PKG_VERSION")
 const GET_TIMEOUT: Duration = Duration::from_secs(6);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
 const TIMED_UPGRADE_TIMEOUT: Duration = Duration::from_secs(2);
+const CLEANED_LOOKUP_HEDGE_DELAY: Duration = Duration::from_millis(180);
+const LYRICS_CACHE_CAPACITY: usize = 256;
+const LYRICS_POSITIVE_TTL: Duration = Duration::from_secs(30 * 60);
+const LYRICS_NEGATIVE_TTL: Duration = Duration::from_secs(5 * 60);
 /// It answers with lyrics in about a second, but takes six or more to say it has none.
 const LYRICS_OVH_TIMEOUT: Duration = Duration::from_millis(2_500);
 const MAX_LYRICS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -118,6 +125,27 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
+        }
+
+        if let Some(after_open) = line.strip_prefix('[')
+            && let Some(close) = after_open.find(']')
+        {
+            let tag = after_open[..close].trim();
+            let tail = &after_open[close + 1..];
+            if let Some(stamp) = parse_time_tag(tag)
+                && !tail.trim_start().starts_with('[')
+            {
+                let (text, words) = parse_enhanced_words(tail, stamp);
+                parsed.push(LyricLine {
+                    time_ms: stamp,
+                    end_ms: None,
+                    text,
+                    translation: None,
+                    words,
+                    vocal_curve_ms: Vec::new(),
+                });
+                continue;
+            }
         }
 
         let mut stamps: Vec<u64> = Vec::new();
@@ -235,6 +263,9 @@ fn parse_time_tag(tag: &str) -> Option<u64> {
 /// `words` vector.
 fn parse_enhanced_words(raw: &str, line_time_ms: u64) -> (String, Vec<LyricWord>) {
     let trimmed = raw.trim();
+    if !trimmed.contains('<') {
+        return (trimmed.to_string(), Vec::new());
+    }
     let mut plain_text = String::with_capacity(trimmed.len());
     let mut segments: Vec<(u64, String)> = Vec::new();
     let mut current_start: Option<u64> = None;
@@ -1033,15 +1064,114 @@ fn is_vtt_noise_cue(text: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LyricsCacheKey {
+    title: String,
+    artist: String,
+    duration_secs: u64,
+    allow_instrumental: bool,
+}
+
+impl LyricsCacheKey {
+    fn new(title: &str, artist: &str, duration_secs: u64, allow_instrumental: bool) -> Self {
+        Self {
+            title: title.trim().to_lowercase(),
+            artist: artist.trim().to_lowercase(),
+            duration_secs,
+            allow_instrumental,
+        }
+    }
+}
+
+struct LyricsCacheEntry {
+    bundle: LyricsBundle,
+    expires_at: Instant,
+    last_used: u64,
+}
+
+struct LyricsLruCache {
+    entries: HashMap<LyricsCacheKey, LyricsCacheEntry>,
+    clock: u64,
+}
+
+impl LyricsLruCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn get(&mut self, key: &LyricsCacheKey, now: Instant) -> Option<LyricsBundle> {
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|entry| now >= entry.expires_at)
+        {
+            self.entries.remove(key);
+            return None;
+        }
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(entry.bundle.clone())
+    }
+
+    fn insert(&mut self, key: LyricsCacheKey, bundle: LyricsBundle, ttl: Duration, now: Instant) {
+        let expires_at = now + ttl;
+        self.clock = self.clock.wrapping_add(1);
+        let last_used = self.clock;
+
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.bundle = bundle;
+            existing.expires_at = expires_at;
+            existing.last_used = last_used;
+            return;
+        }
+
+        if self.entries.len() >= LYRICS_CACHE_CAPACITY {
+            self.entries.retain(|_, entry| now < entry.expires_at);
+        }
+        if self.entries.len() >= LYRICS_CACHE_CAPACITY
+            && let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&lru_key);
+        }
+
+        self.entries.insert(
+            key,
+            LyricsCacheEntry {
+                bundle,
+                expires_at,
+                last_used,
+            },
+        );
+    }
+}
+
+fn is_found_lyrics_bundle(bundle: &LyricsBundle) -> bool {
+    bundle.synced || bundle.plain.is_some() || bundle.instrumental
+}
+
+fn is_transient_http_status(status: u16) -> bool {
+    status == 408 || status == 429 || (500..600).contains(&status)
+}
+
 /// HTTP client for LRCLIB: exact `/api/get` lookups (raw metadata first,
 /// then cleaned metadata for noisy YouTube titles), `/api/search` fallbacks
 /// ranked by duration agreement, and a graceful empty bundle when nothing
 /// is found, plus a `lyrics.ovh` plain-lyrics fallback helper.
+#[derive(Clone)]
 pub struct LyricsClient {
     http: reqwest::Client,
     base_url: String,
     lyrics_ovh_base_url: String,
-    cooldown: std::sync::Arc<crate::request_policy::HostCooldown>,
+    cooldown: Arc<crate::request_policy::HostCooldown>,
+    cache: Arc<Mutex<LyricsLruCache>>,
 }
 
 impl LyricsClient {
@@ -1051,13 +1181,18 @@ impl LyricsClient {
             http,
             base_url: LRCLIB_BASE.to_string(),
             lyrics_ovh_base_url: LYRICS_OVH_BASE.to_string(),
-            cooldown: std::sync::Arc::new(crate::request_policy::HostCooldown::new()),
+            cooldown: Arc::new(crate::request_policy::HostCooldown::new()),
+            cache: Arc::new(Mutex::new(LyricsLruCache::new())),
         }
     }
 
     /// Point the client at a different LRCLIB deployment (self-hosting, tests).
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        let next = base_url.into().trim_end_matches('/').to_string();
+        if self.base_url != next {
+            self.base_url = next;
+            self.cache = Arc::new(Mutex::new(LyricsLruCache::new()));
+        }
         self
     }
 
@@ -1065,6 +1200,16 @@ impl LyricsClient {
     pub fn with_lyrics_ovh_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.lyrics_ovh_base_url = base_url.into().trim_end_matches('/').to_string();
         self
+    }
+
+    fn get_cached_lyrics(&self, key: &LyricsCacheKey) -> Option<LyricsBundle> {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(key, Instant::now())
+    }
+
+    fn put_cached_lyrics(&self, key: LyricsCacheKey, bundle: LyricsBundle, ttl: Duration) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(key, bundle, ttl, Instant::now());
     }
 
     /// Fetch lyrics for a track. "Not found" (404, empty search, hit without
@@ -1103,6 +1248,42 @@ impl LyricsClient {
         allow_instrumental: bool,
     ) -> Result<LyricsBundle> {
         let duration_secs = duration_ms / 1000;
+        let cache_key = LyricsCacheKey::new(title, artist, duration_secs, allow_instrumental);
+        if let Some(mut cached) = self.get_cached_lyrics(&cache_key) {
+            cached.track_id = track_id.to_string();
+            return Ok(cached);
+        }
+
+        let transient_failure = AtomicBool::new(false);
+        let bundle = self
+            .fetch_lyrics_uncached(
+                track_id,
+                title,
+                artist,
+                duration_secs,
+                allow_instrumental,
+                &transient_failure,
+            )
+            .await?;
+
+        if is_found_lyrics_bundle(&bundle) {
+            self.put_cached_lyrics(cache_key, bundle.clone(), LYRICS_POSITIVE_TTL);
+        } else if !transient_failure.load(Ordering::Relaxed) {
+            self.put_cached_lyrics(cache_key, bundle.clone(), LYRICS_NEGATIVE_TTL);
+        }
+
+        Ok(bundle)
+    }
+
+    async fn fetch_lyrics_uncached(
+        &self,
+        track_id: &str,
+        title: &str,
+        artist: &str,
+        duration_secs: u64,
+        allow_instrumental: bool,
+        transient_failure: &AtomicBool,
+    ) -> Result<LyricsBundle> {
         let ((clean_title, clean_artist), was_split) =
             normalize_metadata_with_split_flag(title, artist);
         let credited_artist =
@@ -1111,44 +1292,81 @@ impl LyricsClient {
             clean_title.as_str(),
             credited_artist.as_deref().unwrap_or(&clean_artist),
         );
+        let raw_only_pairs = [(title, artist)];
+        let split_pairs = [(title, artist), clean_pair];
         let pairs: HitMatchCriteria<'_> = if was_split {
-            &[(title, artist), clean_pair]
+            &split_pairs
         } else {
-            &[(title, artist)]
+            &raw_only_pairs
         };
+        let clean_only_pairs = [clean_pair];
+        let needs_clean_retry =
+            !clean_title.is_empty() && (clean_title != title || clean_artist != artist);
 
-        // 1) Exact lookup with the raw metadata. `duration` is sent in whole
-        //    seconds, as the API expects, and omitted when unknown.
-        let mut direct = self
-            .get_lookup_verified(title, artist, title, duration_secs, pairs)
+        let raw_fut = async {
+            self.get_lookup_verified(
+                title,
+                artist,
+                title,
+                duration_secs,
+                pairs,
+                transient_failure,
+            )
             .await
             .filter(|hit| allow_instrumental || hit.instrumental != Some(true))
-            .and_then(|hit| bundle_from_hit(track_id, &hit, "lrclib:get"));
+            .and_then(|hit| bundle_from_hit(track_id, &hit, "lrclib:get"))
+        };
 
-        // 2) Cleaned retry: YouTube Music / YouTube uploads append noise
-        //    ("(Official Music Video)", "- Topic") or encode "Artist - Song"
-        //    directly in the title even when the uploader channel differs.
-        if direct.is_none()
-            && !clean_title.is_empty()
-            && (clean_title != title || clean_artist != artist)
-        {
-            direct = self
-                .get_lookup_verified(
-                    &clean_title,
-                    &clean_artist,
+        let mut direct = if !needs_clean_retry {
+            raw_fut.await
+        } else {
+            let clean_title_ref = clean_title.as_str();
+            let clean_artist_ref = clean_artist.as_str();
+            let clean_pairs_ref: HitMatchCriteria<'_> = &clean_only_pairs;
+            let clean_fut = async {
+                self.get_lookup_verified(
+                    clean_title_ref,
+                    clean_artist_ref,
                     title,
                     duration_secs,
-                    &[clean_pair],
+                    clean_pairs_ref,
+                    transient_failure,
                 )
                 .await
                 .filter(|hit| allow_instrumental || hit.instrumental != Some(true))
-            .and_then(|hit| bundle_from_hit(track_id, &hit, "lrclib:get"));
-        }
+                .and_then(|hit| bundle_from_hit(track_id, &hit, "lrclib:get"))
+            };
 
-        if let Some(mut bundle) = direct.take_if(|bundle| !bundle.instrumental || duration_secs > 0) {
+            tokio::pin!(raw_fut);
+            tokio::select! {
+                biased;
+                raw_res = &mut raw_fut => match raw_res {
+                    Some(bundle) => Some(bundle),
+                    None => clean_fut.await,
+                },
+                _ = tokio::time::sleep(CLEANED_LOOKUP_HEDGE_DELAY) => {
+                    tokio::pin!(clean_fut);
+                    tokio::select! {
+                        biased;
+                        raw_res = &mut raw_fut => match raw_res {
+                            Some(bundle) => Some(bundle),
+                            None => clean_fut.await,
+                        },
+                        clean_res = &mut clean_fut => match clean_res {
+                            Some(bundle) => Some(bundle),
+                            None => raw_fut.await,
+                        },
+                    }
+                }
+            }
+        };
+
+        if let Some(mut bundle) = direct.take_if(|bundle| !bundle.instrumental || duration_secs > 0)
+        {
             if bundle.instrumental {
                 return Ok(bundle);
             }
+            let upgrade_transient = AtomicBool::new(false);
             if !bundle.synced
                 && duration_secs > 0
                 && !clean_title.is_empty()
@@ -1156,7 +1374,7 @@ impl LyricsClient {
                 && let Some(plain) = bundle.plain.as_deref()
                 && let Ok(Ok(hits)) = tokio::time::timeout(
                     TIMED_UPGRADE_TIMEOUT,
-                    self.search_hits(&format!("{clean_artist} {clean_title}")),
+                    self.search_hits(&format!("{clean_artist} {clean_title}"), &upgrade_transient),
                 )
                 .await
                 && let Some(mut timed) =
@@ -1178,7 +1396,7 @@ impl LyricsClient {
                 (!search.is_empty() && (index == 0 || search != query)).then_some(search)
             })
         {
-            let hits = match self.search_hits(search).await {
+            let hits = match self.search_hits(search, transient_failure).await {
                 Ok(hits) => hits,
                 Err(err) => return direct.ok_or(err),
             };
@@ -1307,6 +1525,7 @@ impl LyricsClient {
         version_title: &str,
         duration_secs: u64,
         accepted_pairs: &[(&str, &str)],
+        transient_failure: &AtomicBool,
     ) -> Option<LrclibHit> {
         let mut params: Vec<(&str, String)> = vec![
             ("track_name", title.to_string()),
@@ -1323,6 +1542,7 @@ impl LyricsClient {
             .and_then(|key| self.cooldown.remaining(key))
             .is_some()
         {
+            transient_failure.store(true, Ordering::Relaxed);
             tracing::debug!("lrclib /api/get skipped during Retry-After cooldown");
             return None;
         }
@@ -1354,16 +1574,21 @@ impl LyricsClient {
                 }
             }
             Ok(response) => {
+                let status = response.status().as_u16();
+                if is_transient_http_status(status) {
+                    transient_failure.store(true, Ordering::Relaxed);
+                }
                 record_response_cooldown(
                     &self.cooldown,
                     cooldown_key.as_deref(),
-                    response.status().as_u16(),
+                    status,
                     response.headers(),
                 );
                 tracing::debug!(status = %response.status(), "lrclib /api/get miss");
                 None
             }
             Err(err) => {
+                transient_failure.store(true, Ordering::Relaxed);
                 tracing::warn!(error = %err, "lrclib /api/get transport failure");
                 None
             }
@@ -1373,7 +1598,11 @@ impl LyricsClient {
     /// One `/api/search` call. Transport failures return `Err`; every other
     /// miss (non-success status, unparsable body) degrades to an empty hit
     /// list.
-    async fn search_hits(&self, query: &str) -> Result<Vec<LrclibHit>> {
+    async fn search_hits(
+        &self,
+        query: &str,
+        transient_failure: &AtomicBool,
+    ) -> Result<Vec<LrclibHit>> {
         let url = format!("{}/api/search", self.base_url);
         let cooldown_key = crate::request_policy::cooldown_key_for_url(&url);
         if cooldown_key
@@ -1381,6 +1610,7 @@ impl LyricsClient {
             .and_then(|key| self.cooldown.remaining(key))
             .is_some()
         {
+            transient_failure.store(true, Ordering::Relaxed);
             tracing::debug!("lrclib /api/search skipped during Retry-After cooldown");
             return Ok(Vec::new());
         }
@@ -1405,16 +1635,21 @@ impl LyricsClient {
                 }
             }
             Ok(response) => {
+                let status = response.status().as_u16();
+                if is_transient_http_status(status) {
+                    transient_failure.store(true, Ordering::Relaxed);
+                }
                 record_response_cooldown(
                     &self.cooldown,
                     cooldown_key.as_deref(),
-                    response.status().as_u16(),
+                    status,
                     response.headers(),
                 );
                 tracing::debug!(status = %response.status(), "lrclib /api/search miss");
                 Ok(Vec::new())
             }
             Err(err) => {
+                transient_failure.store(true, Ordering::Relaxed);
                 tracing::warn!(error = %err, "lrclib /api/search transport failure");
                 Err(ServiceError::Http(err))
             }
@@ -2965,7 +3200,10 @@ mod tests {
 
         let binding = [remix_hit, studio_hit];
         let picks_studio = pick_best_hit(&binding, "Midnight Song", 200).unwrap();
-        assert_eq!(picks_studio.synced_lyrics.as_deref(), Some("[00:01.00]studio"));
+        assert_eq!(
+            picks_studio.synced_lyrics.as_deref(),
+            Some("[00:01.00]studio")
+        );
 
         let acoustic_hit = LrclibHit {
             track_name: Some("Midnight Song (Acoustic Version)".to_string()),
@@ -3444,5 +3682,336 @@ mod tests {
 
             server.await.unwrap();
         });
+    }
+
+    async fn read_http_head(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = Vec::with_capacity(512);
+        let mut chunk = [0u8; 512];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 8192 {
+            match socket.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    async fn write_http_reply(socket: &mut tokio::net::TcpStream, status: &str, body: &str) {
+        use tokio::io::AsyncWriteExt as _;
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(resp.as_bytes()).await;
+        let _ = socket.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn positive_cache_hit_rewrites_track_id_and_skips_http() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = Arc::clone(&requests);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                server_requests.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_head(&mut socket).await;
+                let body = serde_json::json!({
+                    "trackName": "夜に駆ける",
+                    "artistName": "YOASOBI",
+                    "syncedLyrics": "[00:01.000]夜に\n[00:03.500]駆ける\n",
+                    "plainLyrics": "夜に\n駆ける\n",
+                    "duration": 254.0,
+                })
+                .to_string();
+                write_http_reply(&mut socket, "200 OK", &body).await;
+            }
+        });
+
+        let cli = client(&format!("http://{addr}"));
+        let first = cli
+            .fetch_lyrics("track-alpha", "  夜に駆ける  ", " YOASOBI ", 254_100)
+            .await
+            .unwrap();
+        assert_eq!(first.track_id, "track-alpha");
+        assert!(first.synced);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        let cloned = cli.clone();
+        let second = cloned
+            .fetch_lyrics("track-beta", "夜に駆ける", "yoasobi", 254_900)
+            .await
+            .unwrap();
+        assert_eq!(second.track_id, "track-beta");
+        assert_eq!(second.lines.len(), first.lines.len());
+        assert_eq!(second.lines[0].text, "夜に");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        let third = cli
+            .fetch_lyrics_opts("track-gamma", "夜に駆ける", "YOASOBI", 254_000, false)
+            .await
+            .unwrap();
+        assert_eq!(third.track_id, "track-gamma");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graceful_miss_negative_cache_skips_http_within_ttl_and_bounds_capacity() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = Arc::clone(&requests);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                server_requests.fetch_add(1, Ordering::SeqCst);
+                let head = read_http_head(&mut socket).await;
+                if head.starts_with("GET /api/get") {
+                    write_http_reply(&mut socket, "404 Not Found", "").await;
+                } else {
+                    write_http_reply(&mut socket, "200 OK", "[]").await;
+                }
+            }
+        });
+
+        let cli = client(&format!("http://{addr}"));
+        let miss1 = cli
+            .fetch_lyrics("miss-1", "Unlisted Étude", "Unlisted Artist", 180_000)
+            .await
+            .unwrap();
+        assert_eq!(miss1.track_id, "miss-1");
+        assert!(!miss1.synced && miss1.plain.is_none() && !miss1.instrumental);
+        let first_pass_requests = requests.load(Ordering::SeqCst);
+        assert!(first_pass_requests >= 2);
+
+        let miss2 = cli
+            .fetch_lyrics("miss-2", " unlisted étude ", " UNLISTED ARTIST ", 180_400)
+            .await
+            .unwrap();
+        assert_eq!(miss2.track_id, "miss-2");
+        assert!(!miss2.synced && miss2.plain.is_none() && !miss2.instrumental);
+        assert_eq!(requests.load(Ordering::SeqCst), first_pass_requests);
+
+        server.abort();
+
+        let mut cache = LyricsLruCache::new();
+        let t0 = Instant::now();
+        let pos_key = LyricsCacheKey::new("Found", "Artist", 200, true);
+        let neg_key = LyricsCacheKey::new("Miss", "Artist", 200, true);
+        let empty_bundle = LyricsBundle {
+            track_id: "x".to_string(),
+            synced: false,
+            instrumental: false,
+            source: "lrclib".to_string(),
+            lines: Vec::new(),
+            plain: None,
+        };
+        let mut found_bundle = empty_bundle.clone();
+        found_bundle.plain = Some("lyrics".to_string());
+
+        cache.insert(
+            pos_key.clone(),
+            found_bundle.clone(),
+            LYRICS_POSITIVE_TTL,
+            t0,
+        );
+        cache.insert(
+            neg_key.clone(),
+            empty_bundle.clone(),
+            LYRICS_NEGATIVE_TTL,
+            t0,
+        );
+        assert!(cache.get(&neg_key, t0 + Duration::from_secs(299)).is_some());
+        assert!(cache.get(&neg_key, t0 + LYRICS_NEGATIVE_TTL).is_none());
+        assert!(
+            cache
+                .get(&pos_key, t0 + Duration::from_secs(1_799))
+                .is_some()
+        );
+        assert!(cache.get(&pos_key, t0 + LYRICS_POSITIVE_TTL).is_none());
+
+        for idx in 0..(LYRICS_CACHE_CAPACITY + 8) {
+            let key = LyricsCacheKey::new(&format!("song-{idx}"), "artist", 100, true);
+            cache.insert(key, found_bundle.clone(), LYRICS_POSITIVE_TTL, t0);
+            if idx == 0 {
+                let keep = LyricsCacheKey::new("song-0", "artist", 100, true);
+                let _ = cache.get(&keep, t0);
+            }
+            assert!(cache.entries.len() <= LYRICS_CACHE_CAPACITY);
+        }
+        assert_eq!(cache.entries.len(), LYRICS_CACHE_CAPACITY);
+        assert!(
+            cache
+                .get(&LyricsCacheKey::new("song-1", "artist", 100, true), t0)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_errors_are_never_cached() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let step = Arc::new(AtomicUsize::new(0));
+        let server_step = Arc::clone(&step);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let idx = server_step.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_head(&mut socket).await;
+                match idx {
+                    0 => write_http_reply(&mut socket, "404 Not Found", "").await,
+                    1 => drop(socket),
+                    2..=4 => write_http_reply(&mut socket, "500 Internal Server Error", "").await,
+                    _ => {
+                        let body = serde_json::json!({
+                            "trackName": "Fragile Song",
+                            "artistName": "Daybreak",
+                            "plainLyrics": "Recovered lyrics",
+                            "duration": 200.0,
+                        })
+                        .to_string();
+                        write_http_reply(&mut socket, "200 OK", &body).await;
+                    }
+                }
+            }
+        });
+
+        let cli = client(&format!("http://{addr}"));
+        assert!(
+            cli.fetch_lyrics("err-1", "Fragile Song", "Daybreak", 200_000)
+                .await
+                .is_err()
+        );
+
+        let degraded = cli
+            .fetch_lyrics("err-2", "Fragile Song", "Daybreak", 200_000)
+            .await
+            .unwrap();
+        assert!(degraded.plain.is_none());
+
+        let recovered = cli
+            .fetch_lyrics("ok-3", "Fragile Song", "Daybreak", 200_000)
+            .await
+            .unwrap();
+        assert_eq!(recovered.track_id, "ok-3");
+        assert_eq!(recovered.plain.as_deref(), Some("Recovered lyrics"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn hedged_cleaned_lookup_fires_after_180ms_when_raw_stalls_and_resolves_fast() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let raw_hits = Arc::new(AtomicUsize::new(0));
+        let clean_hits = Arc::new(AtomicUsize::new(0));
+        let server_raw = Arc::clone(&raw_hits);
+        let server_clean = Arc::clone(&clean_hits);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let raw_counter = Arc::clone(&server_raw);
+                let clean_counter = Arc::clone(&server_clean);
+                tokio::spawn(async move {
+                    let head = read_http_head(&mut socket).await;
+                    let first_line = head.lines().next().unwrap_or("");
+                    if first_line.contains("Official") || first_line.contains("Topic") {
+                        raw_counter.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(2_000)).await;
+                        write_http_reply(&mut socket, "404 Not Found", "").await;
+                    } else {
+                        clean_counter.fetch_add(1, Ordering::SeqCst);
+                        let body = serde_json::json!({
+                            "trackName": "夜に駆ける",
+                            "artistName": "YOASOBI",
+                            "syncedLyrics": "[00:01.000]夜に\n[00:03.500]駆ける\n",
+                            "duration": 254.0,
+                        })
+                        .to_string();
+                        write_http_reply(&mut socket, "200 OK", &body).await;
+                    }
+                });
+            }
+        });
+
+        let cli = client(&format!("http://{addr}"));
+        let started = Instant::now();
+        let bundle = cli
+            .fetch_lyrics(
+                "hedge-track",
+                "夜に駆ける (Official Music Video)",
+                "YOASOBI - Topic",
+                254_000,
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(bundle.synced);
+        assert_eq!(bundle.track_id, "hedge-track");
+        assert_eq!(bundle.lines[0].text, "夜に");
+        assert_eq!(raw_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(clean_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "cleaned hedge fired too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_200),
+            "cleaned hedge did not resolve fast while raw stalled: {elapsed:?}"
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn single_tag_and_multi_tag_lrc_parsing_remain_identical() {
+        let multi_doc = "\
+[ar:YOASOBI]
+[offset:+150]
+[00:10.00][00:30.50]Chorus [live]
+[00:15.25]<00:15.25>Word <00:15.75>sync<00:16.00>
+[00:20.00] [Literal bracket]
+[00:22.00][00:35.00]<00:22.00>Echo <00:22.40>line
+[00:40.00]
+";
+        let single_doc = "\
+[ar:YOASOBI]
+[offset:+150]
+[00:10.00]Chorus [live]
+[00:15.25]<00:15.25>Word <00:15.75>sync<00:16.00>
+[00:20.00] [Literal bracket]
+[00:22.00]<00:22.00>Echo <00:22.40>line
+[00:30.50]Chorus [live]
+[00:35.00]<00:22.00>Echo <00:22.40>line
+[00:40.00]
+";
+        let multi = parse_lrc(multi_doc);
+        let single = parse_lrc(single_doc);
+        assert_eq!(multi.len(), single.len());
+        for (lhs, rhs) in multi.iter().zip(single.iter()) {
+            assert_eq!(lhs.time_ms, rhs.time_ms);
+            assert_eq!(lhs.end_ms, rhs.end_ms);
+            assert_eq!(lhs.text, rhs.text);
+            assert_eq!(lhs.translation, rhs.translation);
+            assert_eq!(lhs.words, rhs.words);
+            assert_eq!(lhs.vocal_curve_ms, rhs.vocal_curve_ms);
+        }
     }
 }

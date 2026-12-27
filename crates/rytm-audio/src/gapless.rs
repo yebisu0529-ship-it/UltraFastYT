@@ -3,18 +3,18 @@
 
 use std::collections::VecDeque;
 use std::f64::consts::FRAC_PI_2;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, RwLock};
 use rytm_core::TrackWaveformMap;
 
+use crate::AudioError;
 use crate::decoder::{DecodedSource, DecoderDescription, UrlRefreshFn};
 use crate::engine::{LiveWaveformSnapshot, WaveformCallback};
 use crate::eq_advice::{EqAdvice, TonalBalance};
 use crate::waveform::LiveWaveformAccumulator;
-use crate::AudioError;
 
 /// Stereo channel count used internally by the engine.
 const STEREO: usize = 2;
@@ -74,8 +74,7 @@ pub fn crossfade_window_frames(crossfade_secs: f32, output_rate: u32) -> usize {
     if !crossfade_secs.is_finite() || crossfade_secs <= 0.0 {
         return 0;
     }
-    let frames =
-        f64::from(crossfade_secs.min(MAX_CROSSFADE_SECS)) * f64::from(output_rate.max(1));
+    let frames = f64::from(crossfade_secs.min(MAX_CROSSFADE_SECS)) * f64::from(output_rate.max(1));
     frames.round() as usize
 }
 
@@ -641,7 +640,9 @@ impl SourceTap {
     }
 
     pub fn set_track_peak(&self, peak: Option<f32>) {
-        let sanitized = peak.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(f32::NAN);
+        let sanitized = peak
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(f32::NAN);
         self.track_peak_bits
             .store(sanitized.to_bits(), Ordering::Release);
     }
@@ -705,7 +706,9 @@ impl SourceTap {
         if !is_active || epoch == 0 {
             return None;
         }
-        self.waveform.lock().poll_callback_snapshot(is_active, epoch)
+        self.waveform
+            .lock()
+            .poll_callback_snapshot(is_active, epoch)
     }
 
     pub(crate) fn live_waveform_snapshot(&self) -> LiveWaveformSnapshot {
@@ -904,7 +907,10 @@ impl GaplessController {
             .push_back((Arc::clone(tap), frames_already_played));
     }
 
-    fn promote_standby(&mut self, frames_already_played: u64) -> Option<(Option<f32>, Option<f32>)> {
+    fn promote_standby(
+        &mut self,
+        frames_already_played: u64,
+    ) -> Option<(Option<f32>, Option<f32>)> {
         let next = self.standby.take()?;
         let epoch = self.capture_epoch_counter.fetch_add(1, Ordering::AcqRel) + 1;
         next.set_capture_epoch(epoch);
@@ -1125,9 +1131,14 @@ impl GaplessController {
         }
 
         if !self.xfade_active && written_frames < req_frames {
-            let still_active = self.active.as_ref().is_some_and(|c| Arc::ptr_eq(c, &active));
+            let still_active = self
+                .active
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &active));
             if let Some(curr) = self.active.as_ref() {
-                let got = curr.ring.pop(&mut out[written_frames * STEREO..req_frames * STEREO]);
+                let got = curr
+                    .ring
+                    .pop(&mut out[written_frames * STEREO..req_frames * STEREO]);
                 let gf = got / STEREO;
                 written_frames += gf;
                 self.active_frames_pulled += gf as u64;
@@ -1141,10 +1152,9 @@ impl GaplessController {
                 && !active.failed.load(Ordering::Acquire)
                 && active.ring.len() < STEREO
             {
-                let standby_failed = self
-                    .standby
-                    .as_ref()
-                    .is_some_and(|sb| sb.failed.load(Ordering::Acquire) && !sb.has_buffered_frames());
+                let standby_failed = self.standby.as_ref().is_some_and(|sb| {
+                    sb.failed.load(Ordering::Acquire) && !sb.has_buffered_frames()
+                });
                 if standby_failed {
                     self.xfade_active = false;
                     self.xfade_pos = 0;
@@ -1168,8 +1178,9 @@ impl GaplessController {
                         new_track_peak = peak;
                     }
                     if let Some(curr) = self.active.as_ref() {
-                        let got2 =
-                            curr.ring.pop(&mut out[written_frames * STEREO..req_frames * STEREO]);
+                        let got2 = curr
+                            .ring
+                            .pop(&mut out[written_frames * STEREO..req_frames * STEREO]);
                         let gf2 = got2 / STEREO;
                         written_frames += gf2;
                         self.active_frames_pulled += gf2 as u64;
@@ -1308,13 +1319,22 @@ pub(crate) fn spawn_standby_predecoder_with_hooks(
                 }
 
                 if tap.eof.load(Ordering::Acquire) {
-                    tap.wait_pump(Duration::from_millis(40));
+                    let wait = if tap.is_active() {
+                        Duration::from_millis(40)
+                    } else {
+                        Duration::from_millis(250)
+                    };
+                    tap.wait_pump(wait);
                     continue;
                 }
 
                 if tap.ring.free() < chunk {
                     tap.ready.store(true, Ordering::Release);
-                    tap.ring.wait_for_free(chunk, Duration::from_millis(25));
+                    if tap.is_active() {
+                        tap.ring.wait_for_free(chunk, Duration::from_millis(25));
+                    } else {
+                        tap.wait_pump(Duration::from_millis(250));
+                    }
                     continue;
                 }
 
@@ -1386,8 +1406,24 @@ mod tests {
     #[test]
     fn bit_exact_zero_ms_gapless_seam_preserves_phase_and_continuity() {
         let mut ctrl = GaplessController::new();
-        let tap_a = SourceTap::new(8_192, 100, "pcm".into(), Some(-12.0), Some("A".into()), 1, true);
-        let tap_b = SourceTap::new(STANDBY_RING_SAMPLES, 100, "pcm".into(), Some(-16.0), Some("B".into()), 2, false);
+        let tap_a = SourceTap::new(
+            8_192,
+            100,
+            "pcm".into(),
+            Some(-12.0),
+            Some("A".into()),
+            1,
+            true,
+        );
+        let tap_b = SourceTap::new(
+            STANDBY_RING_SAMPLES,
+            100,
+            "pcm".into(),
+            Some(-16.0),
+            Some("B".into()),
+            2,
+            false,
+        );
 
         // Continuous 440 Hz stereo sine split cleanly across Track A and Track B.
         let total_frames = 2_000usize;
@@ -1427,14 +1463,25 @@ mod tests {
 
         assert_eq!(promotions.len(), 1);
         assert_eq!(promotions[0].media_id.as_deref(), Some("B"));
-        assert_eq!(out, full, "0-ms gapless splice must be bit-exact across seam");
+        assert_eq!(
+            out, full,
+            "0-ms gapless splice must be bit-exact across seam"
+        );
     }
 
     #[test]
     fn equal_power_crossfade_maintains_constant_energy_and_caps_to_available_frames() {
         let mut ctrl = GaplessController::new();
         let tap_a = SourceTap::new(16_384, 200, "pcm".into(), None, Some("A".into()), 1, true);
-        let tap_b = SourceTap::new(STANDBY_RING_SAMPLES, 200, "pcm".into(), None, Some("B".into()), 2, false);
+        let tap_b = SourceTap::new(
+            STANDBY_RING_SAMPLES,
+            200,
+            "pcm".into(),
+            None,
+            Some("B".into()),
+            2,
+            false,
+        );
 
         // Two orthogonal signals (cos and sin at 1 kHz) with equal amplitude 0.5:
         // E[A*g_a + B*g_b]^2 = 0.5^2 * (g_a^2 + g_b^2) / 2 = constant across crossfade!
@@ -1492,7 +1539,15 @@ mod tests {
     fn cancel_next_and_seek_drop_standby_cleanly() {
         let mut ctrl = GaplessController::new();
         let tap_a = SourceTap::new(4_096, 100, "pcm".into(), None, Some("A".into()), 1, true);
-        let tap_b = SourceTap::new(STANDBY_RING_SAMPLES, 100, "pcm".into(), None, Some("B".into()), 2, false);
+        let tap_b = SourceTap::new(
+            STANDBY_RING_SAMPLES,
+            100,
+            "pcm".into(),
+            None,
+            Some("B".into()),
+            2,
+            false,
+        );
         tap_a.ring.push(&vec![0.25_f32; 512]);
         tap_b.ring.push(&vec![0.75_f32; 512]);
         tap_b.ready.store(true, Ordering::Release);
@@ -1570,7 +1625,10 @@ mod tests {
         let desc = tap.decoder_desc.read().clone().expect("decoder desc");
         assert_eq!(desc.source_rate, 44_100);
         assert_eq!(desc.target_rate, 48_000);
-        assert_eq!(desc.resampler_mode, crate::decoder::ResamplerKind::RubatoSinc64);
+        assert_eq!(
+            desc.resampler_mode,
+            crate::decoder::ResamplerKind::RubatoSinc64
+        );
 
         let _ = std::fs::remove_file(&path);
     }
@@ -1625,7 +1683,11 @@ mod tests {
         assert!(res.promoted);
         assert_eq!(res.frames_written, 4);
         assert_eq!(out, vec![0.5, 0.5, 0.25, -0.25, -0.5, 0.5, 0.75, -0.75]);
-        assert_eq!(ctrl.retired_taps.len(), 1, "old tap drop must defer off RT thread");
+        assert_eq!(
+            ctrl.retired_taps.len(),
+            1,
+            "old tap drop must defer off RT thread"
+        );
 
         let promotions = ctrl.drain_promotions();
         assert_eq!(promotions.len(), 1);
@@ -1705,7 +1767,15 @@ mod tests {
         tap_a.eof.store(true, Ordering::Release);
         tap_a.ready.store(true, Ordering::Release);
 
-        let tap_b = SourceTap::new(64, 50, "wav".into(), Some(-20.0), Some("b".into()), 1, false);
+        let tap_b = SourceTap::new(
+            64,
+            50,
+            "wav".into(),
+            Some(-20.0),
+            Some("b".into()),
+            1,
+            false,
+        );
         tap_b.set_track_peak(Some(0.625));
         assert_eq!(tap_b.ring.push(&[0.2, 0.2]), 2);
         tap_b.eof.store(true, Ordering::Release);
@@ -1732,7 +1802,8 @@ mod tests {
             let frames = SR as usize * 2;
             let mut pcm = Vec::with_capacity(frames * 4);
             for i in 0..frames {
-                let s = ((std::f32::consts::TAU * 440.0 * i as f32 / SR as f32).sin() * 0.4
+                let s = ((std::f32::consts::TAU * 440.0 * i as f32 / SR as f32).sin()
+                    * 0.4
                     * 32_767.0) as i16;
                 pcm.extend_from_slice(&s.to_le_bytes());
                 pcm.extend_from_slice(&s.to_le_bytes());
@@ -1815,13 +1886,19 @@ mod tests {
         assert!(res.promoted, "expected seamless promotion to tap_b");
 
         let promo_snap = tap_b.live_waveform_snapshot();
-        assert!(promo_snap.capture_epoch > 0, "promotion must bump capture_epoch");
+        assert!(
+            promo_snap.capture_epoch > 0,
+            "promotion must bump capture_epoch"
+        );
         assert!(promo_snap.map.covered_ms >= pre_snap.map.covered_ms);
         assert!(!promo_snap.map.peaks.is_empty());
 
         let cb_deadline = Instant::now() + Duration::from_secs(2);
         while received.lock().is_empty() {
-            assert!(Instant::now() < cb_deadline, "promoted gapless tap never emitted callback");
+            assert!(
+                Instant::now() < cb_deadline,
+                "promoted gapless tap never emitted callback"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         let first_cb = received.lock()[0].clone();
@@ -1829,6 +1906,126 @@ mod tests {
         assert!(!first_cb.map.peaks.is_empty());
 
         ctrl.set_active(None);
+        let _ = std::fs::remove_file(&wav_path);
+    }
+
+    #[test]
+    fn inactive_full_standby_waits_on_pump_and_wakes_promptly_on_activate_or_cancel() {
+        let wav_path = std::env::temp_dir().join("rytm_gapless_standby_idle_wait.wav");
+        {
+            let frames = SR as usize * 5 / 2;
+            let mut pcm = Vec::with_capacity(frames * 4);
+            for i in 0..frames {
+                let s = ((std::f32::consts::TAU * 330.0 * i as f32 / SR as f32).sin()
+                    * 0.4
+                    * 32_767.0) as i16;
+                pcm.extend_from_slice(&s.to_le_bytes());
+                pcm.extend_from_slice(&s.to_le_bytes());
+            }
+            let mut file = std::fs::File::create(&wav_path).expect("create wav");
+            let data_len = pcm.len() as u32;
+            file.write_all(b"RIFF").unwrap();
+            file.write_all(&(36 + data_len).to_le_bytes()).unwrap();
+            file.write_all(b"WAVEfmt ").unwrap();
+            file.write_all(&16_u32.to_le_bytes()).unwrap();
+            file.write_all(&1_u16.to_le_bytes()).unwrap();
+            file.write_all(&2_u16.to_le_bytes()).unwrap();
+            file.write_all(&SR.to_le_bytes()).unwrap();
+            file.write_all(&(SR * 4).to_le_bytes()).unwrap();
+            file.write_all(&4_u16.to_le_bytes()).unwrap();
+            file.write_all(&16_u16.to_le_bytes()).unwrap();
+            file.write_all(b"data").unwrap();
+            file.write_all(&data_len.to_le_bytes()).unwrap();
+            file.write_all(&pcm).unwrap();
+        }
+
+        let chunk = (SR as usize * STEREO * DECODER_CHUNK_MS / 1_000).max(STEREO * 2);
+        let curr_gen = Arc::new(AtomicU64::new(1));
+        let tap = SourceTap::new(
+            STANDBY_RING_SAMPLES,
+            2_500,
+            "wav".into(),
+            None,
+            Some("sb-idle".into()),
+            1,
+            false,
+        );
+        spawn_standby_predecoder(
+            Arc::clone(&tap),
+            TapSourceSpec::File(wav_path.clone()),
+            SR,
+            Arc::clone(&curr_gen),
+        )
+        .expect("spawn standby");
+
+        let fill_deadline = Instant::now() + Duration::from_secs(3);
+        while !tap.ready.load(Ordering::Acquire) || tap.ring.free() >= chunk {
+            assert!(Instant::now() < fill_deadline, "standby never filled ring");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!tap.eof.load(Ordering::Acquire));
+        std::thread::sleep(Duration::from_millis(15));
+
+        let mut drain = vec![0.0_f32; 16_384];
+        let pop_started = Instant::now();
+        assert_eq!(tap.ring.pop(&mut drain), drain.len());
+        std::thread::sleep(Duration::from_millis(20));
+        if pop_started.elapsed() < Duration::from_millis(150) {
+            assert!(
+                tap.ring.free() >= drain.len(),
+                "inactive standby should stay parked on pump_cv instead of 5ms ring polling"
+            );
+        }
+
+        let activate_started = Instant::now();
+        tap.set_active(true);
+        while tap.ring.free() >= chunk && !tap.eof.load(Ordering::Acquire) {
+            assert!(
+                activate_started.elapsed() < Duration::from_millis(180),
+                "set_active(true) did not wake parked standby promptly"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        tap.cancel();
+
+        let tap_cancel = SourceTap::new(
+            STANDBY_RING_SAMPLES,
+            2_500,
+            "wav".into(),
+            None,
+            Some("sb-cancel".into()),
+            1,
+            false,
+        );
+        spawn_standby_predecoder(
+            Arc::clone(&tap_cancel),
+            TapSourceSpec::File(wav_path.clone()),
+            SR,
+            Arc::clone(&curr_gen),
+        )
+        .expect("spawn standby cancel");
+        let fill_deadline2 = Instant::now() + Duration::from_secs(3);
+        while !tap_cancel.ready.load(Ordering::Acquire) || tap_cancel.ring.free() >= chunk {
+            assert!(
+                Instant::now() < fill_deadline2,
+                "second standby never filled ring"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+
+        let weak = Arc::downgrade(&tap_cancel);
+        let cancel_started = Instant::now();
+        tap_cancel.cancel();
+        drop(tap_cancel);
+        while weak.upgrade().is_some() {
+            assert!(
+                cancel_started.elapsed() < Duration::from_millis(180),
+                "cancel() did not wake parked standby promptly"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
         let _ = std::fs::remove_file(&wav_path);
     }
 }

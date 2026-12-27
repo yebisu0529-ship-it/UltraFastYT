@@ -13,7 +13,7 @@
 //!   and for remote/streaming URLs.
 
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::hash::{BuildHasher as _, Hasher as _};
@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -78,6 +78,8 @@ fn codec_display_name(codec: CodecType) -> String {
 const FFMPEG_BLOCK_FRAMES: usize = 2_048;
 /// Cap for the collected ffmpeg stderr tail used in error messages.
 const FFMPEG_STDERR_CAP: usize = 4_096;
+/// Initial HTTP Range bootstrap fetch size for rapid TTFA (256 KiB).
+const HTTP_BOOTSTRAP_BYTES: usize = 256 * 1024;
 /// HTTP Range fetch chunk size (2 MiB).
 const HTTP_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 /// Minimum HTTP Range chunk size before falling back to URL refresh on 403 (256 KiB).
@@ -87,6 +89,12 @@ const HTTP_RANGE_TIMEOUT: Duration = Duration::from_secs(20);
 const FFMPEG_HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum cached HTTP Range chunks (16 * 2 MiB = 32 MiB).
 const HTTP_MAX_CACHED_CHUNKS: usize = 16;
+/// Maximum total cached HTTP Range bytes across variable-sized chunks (32 MiB).
+const HTTP_MAX_CACHED_BYTES: usize = HTTP_MAX_CACHED_CHUNKS * HTTP_CHUNK_SIZE;
+/// Verified public DNS cache TTL (30 seconds).
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Maximum cached public DNS host entries.
+const DNS_CACHE_MAX_HOSTS: usize = 64;
 /// Maximum full response size buffered when an HTTP origin ignores `Range`.
 const HTTP_MAX_FULL_BYTES: usize = 64 * 1024 * 1024;
 /// Exponential retry backoff delays (ms) for transient network, 429, and 5xx errors.
@@ -145,27 +153,119 @@ struct UrlState {
 }
 
 struct ChunkCache {
-    chunks: HashMap<u64, Vec<u8>>,
+    chunks: BTreeMap<u64, Vec<u8>>,
     chunk_order: VecDeque<u64>,
+    total_cached_bytes: usize,
     total_len: Option<u64>,
     full_body: Option<Vec<u8>>,
-    in_flight: Option<u64>,
+    in_flight: Option<(u64, u64)>,
     pending_prefetch: Option<u64>,
+    prefetch_spawned: bool,
     stop: bool,
 }
 
 impl ChunkCache {
-    fn insert_chunk(&mut self, idx: u64, data: Vec<u8>) {
-        if self.chunks.contains_key(&idx) {
+    fn new() -> Self {
+        Self {
+            chunks: BTreeMap::new(),
+            chunk_order: VecDeque::new(),
+            total_cached_bytes: 0,
+            total_len: None,
+            full_body: None,
+            in_flight: None,
+            pending_prefetch: None,
+            prefetch_spawned: false,
+            stop: false,
+        }
+    }
+
+    fn find_chunk(&self, pos: u64) -> Option<(u64, &[u8])> {
+        let (&start, data) = self.chunks.range(..=pos).next_back()?;
+        (pos < start.saturating_add(data.len() as u64)).then_some((start, data.as_slice()))
+    }
+
+    fn contains_pos(&self, pos: u64) -> bool {
+        self.find_chunk(pos).is_some()
+    }
+
+    fn next_chunk_start_after(&self, pos: u64) -> Option<u64> {
+        self.chunks
+            .range(pos.saturating_add(1)..)
+            .next()
+            .map(|(&s, _)| s)
+    }
+
+    fn touch_chunk(&mut self, start: u64) {
+        if self.chunk_order.back() != Some(&start) && self.chunks.contains_key(&start) {
+            self.chunk_order.retain(|&s| s != start);
+            self.chunk_order.push_back(start);
+        }
+    }
+
+    fn remove_chunk(&mut self, start: u64) {
+        if let Some(removed) = self.chunks.remove(&start) {
+            self.total_cached_bytes = self.total_cached_bytes.saturating_sub(removed.len());
+            self.chunk_order.retain(|&s| s != start);
+        }
+    }
+
+    fn set_full_body(&mut self, body: Vec<u8>) {
+        self.chunks.clear();
+        self.chunk_order.clear();
+        self.total_cached_bytes = 0;
+        self.pending_prefetch = None;
+        self.total_len = Some(body.len() as u64);
+        self.full_body = Some(body);
+    }
+
+    fn insert_chunk(&mut self, mut start: u64, mut data: Vec<u8>) {
+        if data.is_empty() || self.full_body.is_some() {
             return;
         }
-        if self.chunks.len() >= HTTP_MAX_CACHED_CHUNKS {
-            if let Some(evicted) = self.chunk_order.pop_front() {
-                self.chunks.remove(&evicted);
+        if let Some((&prev_start, prev_data)) = self.chunks.range(..=start).next_back() {
+            let prev_end = prev_start.saturating_add(prev_data.len() as u64);
+            let new_end = start.saturating_add(data.len() as u64);
+            if prev_end >= new_end {
+                return;
+            }
+            if prev_end > start {
+                let trim = (prev_end - start) as usize;
+                data.drain(..trim);
+                start = prev_end;
             }
         }
-        self.chunks.insert(idx, data);
-        self.chunk_order.push_back(idx);
+        loop {
+            let new_end = start.saturating_add(data.len() as u64);
+            let next_overlap = self
+                .chunks
+                .range(start.saturating_add(1)..new_end)
+                .next()
+                .map(|(&ns, nd)| (ns, ns.saturating_add(nd.len() as u64)));
+            let Some((next_start, next_end)) = next_overlap else {
+                break;
+            };
+            if next_end <= new_end {
+                self.remove_chunk(next_start);
+            } else {
+                let keep = (next_start - start) as usize;
+                data.truncate(keep);
+                break;
+            }
+        }
+        if data.is_empty() {
+            return;
+        }
+        while self.total_cached_bytes.saturating_add(data.len()) > HTTP_MAX_CACHED_BYTES {
+            let Some(evicted) = self.chunk_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.chunks.remove(&evicted) {
+                self.total_cached_bytes = self.total_cached_bytes.saturating_sub(removed.len());
+            }
+        }
+        self.total_cached_bytes = self.total_cached_bytes.saturating_add(data.len());
+        self.chunks.insert(start, data);
+        self.chunk_order.push_back(start);
     }
 }
 
@@ -182,7 +282,7 @@ struct HttpSharedState {
     cooldown: rytm_core::request_policy::HostCooldown,
 }
 
-fn build_audio_http_clients(
+fn build_unshared_audio_http_clients(
     request_timeout: Duration,
 ) -> (
     Result<reqwest::blocking::Client, String>,
@@ -197,7 +297,7 @@ fn build_audio_http_clients(
             .timeout(request_timeout)
     };
     let public_client = apply_common(
-        reqwest::blocking::Client::builder().dns_resolver(Arc::new(PublicAudioDnsResolver)),
+        reqwest::blocking::Client::builder().dns_resolver(PublicAudioDnsResolver::shared()),
     )
     .build()
     .map_err(|e| format!("http client init: {e}"));
@@ -207,12 +307,178 @@ fn build_audio_http_clients(
     (public_client, allowed_origin_client)
 }
 
-struct PublicAudioDnsResolver;
+fn build_audio_http_clients(
+    request_timeout: Duration,
+) -> (
+    Result<reqwest::blocking::Client, String>,
+    Result<reqwest::blocking::Client, String>,
+) {
+    static RANGE_CLIENTS: OnceLock<(
+        Result<reqwest::blocking::Client, String>,
+        Result<reqwest::blocking::Client, String>,
+    )> = OnceLock::new();
+    static FFMPEG_IDLE_CLIENTS: OnceLock<(
+        Result<reqwest::blocking::Client, String>,
+        Result<reqwest::blocking::Client, String>,
+    )> = OnceLock::new();
+
+    if request_timeout == HTTP_RANGE_TIMEOUT {
+        return RANGE_CLIENTS
+            .get_or_init(|| build_unshared_audio_http_clients(HTTP_RANGE_TIMEOUT))
+            .clone();
+    }
+    if request_timeout == FFMPEG_HTTP_IDLE_TIMEOUT {
+        return FFMPEG_IDLE_CLIENTS
+            .get_or_init(|| build_unshared_audio_http_clients(FFMPEG_HTTP_IDLE_TIMEOUT))
+            .clone();
+    }
+    build_unshared_audio_http_clients(request_timeout)
+}
+
+struct DnsCacheEntry {
+    addrs: Vec<SocketAddr>,
+    expires_at: Instant,
+}
+
+struct DnsCache {
+    entries: HashMap<String, DnsCacheEntry>,
+    order: VecDeque<String>,
+    ttl: Duration,
+    max_hosts: usize,
+}
+
+fn normalize_dns_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn validate_public_dns_addrs(
+    host: &str,
+    addrs: Vec<SocketAddr>,
+) -> Result<Vec<SocketAddr>, String> {
+    if addrs.is_empty() {
+        Err(format!("no addresses resolved for `{host}`"))
+    } else if addrs
+        .iter()
+        .any(|addr| !rytm_core::is_global_public_ip(addr.ip()))
+    {
+        Err(format!(
+            "blocked audio host `{host}` resolving to private or local IP"
+        ))
+    } else {
+        Ok(addrs)
+    }
+}
+
+impl DnsCache {
+    fn new(ttl: Duration, max_hosts: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(max_hosts.min(64)),
+            order: VecDeque::with_capacity(max_hosts.min(64)),
+            ttl,
+            max_hosts,
+        }
+    }
+
+    fn purge_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| now < entry.expires_at);
+        let entries = &self.entries;
+        self.order.retain(|key| entries.contains_key(key));
+    }
+
+    fn get(&mut self, host: &str, now: Instant) -> Option<Vec<SocketAddr>> {
+        let key = normalize_dns_host(host);
+        if key.is_empty() {
+            return None;
+        }
+        let valid_addrs = match self.entries.get(&key) {
+            Some(entry)
+                if now < entry.expires_at
+                    && !entry.addrs.is_empty()
+                    && entry
+                        .addrs
+                        .iter()
+                        .all(|addr| rytm_core::is_global_public_ip(addr.ip())) =>
+            {
+                Some(entry.addrs.clone())
+            }
+            Some(_) => None,
+            None => return None,
+        };
+        if let Some(addrs) = valid_addrs {
+            if self.order.back().is_none_or(|back| back != &key) {
+                self.order.retain(|k| k != &key);
+                self.order.push_back(key);
+            }
+            Some(addrs)
+        } else {
+            self.entries.remove(&key);
+            self.order.retain(|k| k != &key);
+            None
+        }
+    }
+
+    fn insert(&mut self, host: &str, addrs: Vec<SocketAddr>, now: Instant) {
+        let key = normalize_dns_host(host);
+        if key.is_empty()
+            || addrs.is_empty()
+            || self.ttl.is_zero()
+            || self.max_hosts == 0
+            || addrs
+                .iter()
+                .any(|addr| !rytm_core::is_global_public_ip(addr.ip()))
+        {
+            return;
+        }
+        self.purge_expired(now);
+        if self.entries.remove(&key).is_some() {
+            self.order.retain(|k| k != &key);
+        }
+        while self.entries.len() >= self.max_hosts {
+            let Some(oldest) = self.order.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            key.clone(),
+            DnsCacheEntry {
+                addrs,
+                expires_at: now + self.ttl,
+            },
+        );
+        self.order.push_back(key);
+    }
+}
+
+struct PublicAudioDnsResolver {
+    cache: Arc<ParkingMutex<DnsCache>>,
+}
+
+impl PublicAudioDnsResolver {
+    fn shared() -> Arc<Self> {
+        static RESOLVER: OnceLock<Arc<PublicAudioDnsResolver>> = OnceLock::new();
+        Arc::clone(RESOLVER.get_or_init(|| {
+            Arc::new(Self {
+                cache: Arc::new(ParkingMutex::new(DnsCache::new(
+                    DNS_CACHE_TTL,
+                    DNS_CACHE_MAX_HOSTS,
+                ))),
+            })
+        }))
+    }
+}
 
 impl reqwest::dns::Resolve for PublicAudioDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
-        Box::pin(BlockingDnsResolve::spawn(host))
+        if let Some(cached) = self.cache.lock().get(&host, Instant::now()) {
+            let iter: reqwest::dns::Addrs = Box::new(cached.into_iter());
+            return Box::pin(std::future::ready::<
+                Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>>,
+            >(Ok(iter)));
+        }
+        Box::pin(BlockingDnsResolve::spawn(host, Arc::clone(&self.cache)))
     }
 }
 
@@ -226,7 +492,7 @@ struct DnsLookupSlot {
 }
 
 impl BlockingDnsResolve {
-    fn spawn(host: String) -> Self {
+    fn spawn(host: String, cache: Arc<ParkingMutex<DnsCache>>) -> Self {
         let state = Arc::new(DnsLookupSlot {
             result: Mutex::new(None),
             waker: Mutex::new(None),
@@ -239,20 +505,10 @@ impl BlockingDnsResolve {
                     .to_socket_addrs()
                     .map(|iter| iter.collect::<Vec<_>>())
                     .map_err(|e| e.to_string())
-                    .and_then(|addrs| {
-                        if addrs.is_empty() {
-                            Err(format!("no addresses resolved for `{host}`"))
-                        } else if addrs
-                            .iter()
-                            .any(|addr| !rytm_core::is_global_public_ip(addr.ip()))
-                        {
-                            Err(format!(
-                                "blocked audio host `{host}` resolving to private or local IP"
-                            ))
-                        } else {
-                            Ok(addrs)
-                        }
-                    });
+                    .and_then(|addrs| validate_public_dns_addrs(&host, addrs));
+                if let Ok(ref addrs) = outcome {
+                    cache.lock().insert(&host, addrs.clone(), Instant::now());
+                }
                 *worker.result.lock().unwrap() = Some(outcome);
                 if let Some(waker) = worker.waker.lock().unwrap().take() {
                     waker.wake();
@@ -847,15 +1103,15 @@ fn fetch_range_with_retry(
 fn prefetch_worker(shared: Arc<HttpSharedState>) {
     struct InFlightGuard<'a> {
         shared: &'a HttpSharedState,
-        target_idx: u64,
+        span: (u64, u64),
         active: bool,
     }
 
     impl<'a> InFlightGuard<'a> {
-        fn new(shared: &'a HttpSharedState, target_idx: u64) -> Self {
+        fn new(shared: &'a HttpSharedState, span: (u64, u64)) -> Self {
             Self {
                 shared,
-                target_idx,
+                span,
                 active: true,
             }
         }
@@ -871,7 +1127,7 @@ fn prefetch_worker(shared: Arc<HttpSharedState>) {
                 return;
             }
             let mut cache = self.shared.cache.lock();
-            if cache.in_flight == Some(self.target_idx) {
+            if cache.in_flight == Some(self.span) {
                 cache.in_flight = None;
             }
             self.shared.cv.notify_all();
@@ -879,7 +1135,7 @@ fn prefetch_worker(shared: Arc<HttpSharedState>) {
     }
 
     loop {
-        let target_idx = {
+        let (start, end) = {
             let mut cache = shared.cache.lock();
             while !cache.stop && cache.pending_prefetch.is_none() {
                 shared.cv.wait(&mut cache);
@@ -887,38 +1143,37 @@ fn prefetch_worker(shared: Arc<HttpSharedState>) {
             if cache.stop {
                 break;
             }
-            let Some(idx) = cache.pending_prefetch.take() else {
+            let Some(target_start) = cache.pending_prefetch.take() else {
                 continue;
             };
             if cache.full_body.is_some()
-                || cache.chunks.contains_key(&idx)
-                || cache
-                    .total_len
-                    .is_some_and(|t| idx * HTTP_CHUNK_SIZE as u64 >= t)
+                || cache.contains_pos(target_start)
+                || cache.total_len.is_some_and(|t| target_start >= t)
             {
                 continue;
             }
-            cache.in_flight = Some(idx);
-            idx
-        };
-
-        let mut in_flight_guard = InFlightGuard::new(&shared, target_idx);
-
-        let start = target_idx * HTTP_CHUNK_SIZE as u64;
-        let known_total = shared.cache.lock().total_len;
-        let end = match known_total {
-            Some(t) if start < t => (start + HTTP_CHUNK_SIZE as u64 - 1).min(t - 1),
-            Some(_) => {
+            let mut target_end = target_start.saturating_add(HTTP_CHUNK_SIZE as u64 - 1);
+            if let Some(total) = cache.total_len {
+                target_end = target_end.min(total - 1);
+            }
+            if let Some(next_cached) = cache.next_chunk_start_after(target_start) {
+                target_end = target_end.min(next_cached.saturating_sub(1));
+            }
+            if target_end < target_start {
                 continue;
             }
-            None => start + HTTP_CHUNK_SIZE as u64 - 1,
+            let span = (target_start, target_end);
+            cache.in_flight = Some(span);
+            span
         };
+
+        let mut in_flight_guard = InFlightGuard::new(&shared, (start, end));
 
         let outcome = fetch_range_with_retry(&shared, start, end);
 
         {
             let mut cache = shared.cache.lock();
-            if cache.in_flight == Some(target_idx) {
+            if cache.in_flight == Some((start, end)) {
                 cache.in_flight = None;
             }
             if let Ok(res) = outcome {
@@ -932,17 +1187,18 @@ fn prefetch_worker(shared: Arc<HttpSharedState>) {
                         if let Some(t) = total_len {
                             cache.total_len = Some(t);
                         } else if truncated_hint {
-                            cache.total_len = Some(start + data.len() as u64);
+                            cache.total_len = Some(start.saturating_add(data.len() as u64));
                         }
-                        cache.insert_chunk(target_idx, data);
+                        cache.insert_chunk(start, data);
                     }
                     RangeOutcome::FullBody { body, .. } => {
-                        cache.total_len = Some(body.len() as u64);
-                        cache.full_body = Some(body);
+                        cache.set_full_body(body);
                     }
                     RangeOutcome::NotSatisfiable { total_len } => {
                         if let Some(t) = total_len {
                             cache.total_len = Some(t);
+                        } else if cache.total_len.is_none() {
+                            cache.total_len = Some(start);
                         }
                     }
                 }
@@ -955,9 +1211,10 @@ fn prefetch_worker(shared: Arc<HttpSharedState>) {
 
 /// Seekable, bounded-cache HTTP Range `MediaSource` for Symphonia streaming.
 ///
-/// Fetches 2 MiB byte ranges on demand with 1-chunk background lookahead
-/// prefetch, exponential retry backoff on transient/429/5xx errors, and
-/// transparent URL refresh on mid-stream HTTP 403/410.
+/// Bootstraps playback with a 256 KiB initial range request for fast TTFA, then
+/// fetches 2 MiB byte ranges on demand with 1-chunk background lookahead
+/// prefetch once past 50% of the current chunk, exponential retry backoff on
+/// transient/429/5xx errors, and transparent URL refresh on mid-stream HTTP 403/410.
 struct HttpRangeMediaSource {
     shared: Arc<HttpSharedState>,
     pos: u64,
@@ -990,22 +1247,14 @@ impl HttpRangeMediaSource {
             allowed_origin,
             allow_loopback_for_tests: cfg!(test),
             url_state: ParkingMutex::new(UrlState { source, refresh_cb }),
-            cache: ParkingMutex::new(ChunkCache {
-                chunks: HashMap::new(),
-                chunk_order: VecDeque::new(),
-                total_len: None,
-                full_body: None,
-                in_flight: None,
-                pending_prefetch: None,
-                stop: false,
-            }),
+            cache: ParkingMutex::new(ChunkCache::new()),
             cv: ParkingCondvar::new(),
             stop_flag: AtomicBool::new(false),
             adaptive_chunk_bytes: AtomicUsize::new(HTTP_CHUNK_SIZE),
             cooldown: rytm_core::request_policy::HostCooldown::new(),
         });
 
-        let end = HTTP_CHUNK_SIZE as u64 - 1;
+        let end = HTTP_BOOTSTRAP_BYTES as u64 - 1;
         let outcome = fetch_range_with_retry(&shared, 0, end)
             .map_err(|e| AudioError::Io(format!("HTTP open failed: {e}")))?;
 
@@ -1023,27 +1272,16 @@ impl HttpRangeMediaSource {
                         None
                     }
                 });
-                let needs_prefetch = effective_total.is_none_or(|len| len > HTTP_CHUNK_SIZE as u64);
                 {
                     let mut cache = shared.cache.lock();
                     cache.total_len = effective_total;
                     cache.insert_chunk(0, data);
-                    if needs_prefetch {
-                        cache.pending_prefetch = Some(1);
-                    }
-                }
-                if needs_prefetch {
-                    let worker_shared = Arc::clone(&shared);
-                    let _ = std::thread::Builder::new()
-                        .name("rytm-http-prefetch".into())
-                        .spawn(move || prefetch_worker(worker_shared));
                 }
                 content_type
             }
             RangeOutcome::FullBody { body, content_type } => {
                 let mut cache = shared.cache.lock();
-                cache.total_len = Some(body.len() as u64);
-                cache.full_body = Some(body);
+                cache.set_full_body(body);
                 content_type
             }
             RangeOutcome::NotSatisfiable { .. } => {
@@ -1063,45 +1301,77 @@ impl HttpRangeMediaSource {
             .or_else(|| ext_hint_from_url(&self.shared.url_state.lock().source.url))
     }
 
-    fn schedule_lookahead(&self, current_chunk_idx: u64) {
-        let next_idx = current_chunk_idx + 1;
-        let mut cache = self.shared.cache.lock();
-        if cache.full_body.is_some()
-            || cache.chunks.contains_key(&next_idx)
-            || cache.in_flight == Some(next_idx)
-            || cache.pending_prefetch == Some(next_idx)
-            || cache
-                .total_len
-                .is_some_and(|t| next_idx * HTTP_CHUNK_SIZE as u64 >= t)
-        {
-            return;
+    fn schedule_lookahead(&self, next_start: u64) {
+        let spawn_worker = {
+            let mut cache = self.shared.cache.lock();
+            if cache.stop
+                || cache.full_body.is_some()
+                || cache.contains_pos(next_start)
+                || cache
+                    .in_flight
+                    .is_some_and(|(s, e)| next_start >= s && next_start <= e)
+                || cache.pending_prefetch == Some(next_start)
+                || cache.total_len.is_some_and(|t| next_start >= t)
+            {
+                return;
+            }
+            cache.pending_prefetch = Some(next_start);
+            if !cache.prefetch_spawned {
+                cache.prefetch_spawned = true;
+                true
+            } else {
+                false
+            }
+        };
+        if spawn_worker {
+            let worker_shared = Arc::clone(&self.shared);
+            if std::thread::Builder::new()
+                .name("rytm-http-prefetch".into())
+                .spawn(move || prefetch_worker(worker_shared))
+                .is_err()
+            {
+                let mut cache = self.shared.cache.lock();
+                cache.prefetch_spawned = false;
+                cache.pending_prefetch = None;
+                return;
+            }
         }
-        cache.pending_prefetch = Some(next_idx);
         self.shared.cv.notify_all();
     }
 
-    fn ensure_chunk(&self, chunk_idx: u64) -> std::io::Result<()> {
-        let known_total = {
+    fn ensure_chunk_for_pos(&self, target_pos: u64) -> std::io::Result<()> {
+        let (start, end) = {
             let mut cache = self.shared.cache.lock();
-            while cache.in_flight == Some(chunk_idx) && !cache.stop {
+            while cache
+                .in_flight
+                .is_some_and(|(s, e)| target_pos >= s && target_pos <= e)
+                && !cache.stop
+            {
                 self.shared.cv.wait(&mut cache);
             }
-            if cache.full_body.is_some() || cache.chunks.contains_key(&chunk_idx) {
+            if cache.full_body.is_some() || cache.contains_pos(target_pos) {
                 return Ok(());
             }
-            let start = chunk_idx * HTTP_CHUNK_SIZE as u64;
             if let Some(total) = cache.total_len {
-                if start >= total {
+                if target_pos >= total {
                     return Ok(());
                 }
             }
-            cache.total_len
-        };
-
-        let start = chunk_idx * HTTP_CHUNK_SIZE as u64;
-        let end = match known_total {
-            Some(total) => (start + HTTP_CHUNK_SIZE as u64 - 1).min(total - 1),
-            None => start + HTTP_CHUNK_SIZE as u64 - 1,
+            let start = target_pos;
+            let mut end = start.saturating_add(HTTP_CHUNK_SIZE as u64 - 1);
+            if let Some(total) = cache.total_len {
+                end = end.min(total - 1);
+            }
+            if let Some(next_cached) = cache.next_chunk_start_after(start) {
+                end = end.min(next_cached.saturating_sub(1));
+            }
+            if cache
+                .pending_prefetch
+                .is_some_and(|p| p >= start && p <= end)
+            {
+                cache.pending_prefetch = None;
+            }
+            (start, end)
         };
 
         match fetch_range_with_retry(&self.shared, start, end)? {
@@ -1115,21 +1385,22 @@ impl HttpRangeMediaSource {
                 if let Some(t) = total_len {
                     cache.total_len = Some(t);
                 } else if truncated_hint {
-                    cache.total_len = Some(start + data.len() as u64);
+                    cache.total_len = Some(start.saturating_add(data.len() as u64));
                 }
-                cache.insert_chunk(chunk_idx, data);
+                cache.insert_chunk(start, data);
                 Ok(())
             }
             RangeOutcome::FullBody { body, .. } => {
                 let mut cache = self.shared.cache.lock();
-                cache.total_len = Some(body.len() as u64);
-                cache.full_body = Some(body);
+                cache.set_full_body(body);
                 Ok(())
             }
             RangeOutcome::NotSatisfiable { total_len } => {
                 let mut cache = self.shared.cache.lock();
                 if let Some(t) = total_len {
                     cache.total_len = Some(t);
+                } else if cache.total_len.is_none() {
+                    cache.total_len = Some(start);
                 }
                 if cache.total_len.is_some_and(|t| self.pos >= t) {
                     Ok(())
@@ -1157,56 +1428,58 @@ impl Read for HttpRangeMediaSource {
             }
             if let Some(full) = &cache.full_body {
                 let start = self.pos as usize;
-                let n = buf.len().min(full.len() - start);
+                let n = buf.len().min(full.len().saturating_sub(start));
                 buf[..n].copy_from_slice(&full[start..start + n]);
                 self.pos += n as u64;
                 return Ok(n);
             }
         }
 
-        let chunk_idx = self.pos / HTTP_CHUNK_SIZE as u64;
-        let offset = (self.pos % HTTP_CHUNK_SIZE as u64) as usize;
-        self.ensure_chunk(chunk_idx)?;
+        self.ensure_chunk_for_pos(self.pos)?;
 
-        let n = {
-            let cache = self.shared.cache.lock();
+        let (n, lookahead_next) = {
+            let mut cache = self.shared.cache.lock();
             if cache.total_len.is_some_and(|len| self.pos >= len) {
                 return Ok(0);
             }
             if let Some(full) = &cache.full_body {
                 let start = self.pos as usize;
-                let n = buf.len().min(full.len() - start);
+                let n = buf.len().min(full.len().saturating_sub(start));
                 buf[..n].copy_from_slice(&full[start..start + n]);
                 self.pos += n as u64;
                 return Ok(n);
             }
-            let Some(chunk) = cache.chunks.get(&chunk_idx) else {
+            let Some((chunk_start, chunk_len, n)) = (|| {
+                let (start, chunk) = cache.find_chunk(self.pos)?;
+                let offset = usize::try_from(self.pos - start).ok()?;
+                let avail = chunk.len().checked_sub(offset)?;
+                if avail == 0 {
+                    return None;
+                }
+                let n = buf.len().min(avail);
+                buf[..n].copy_from_slice(&chunk[offset..offset + n]);
+                Some((start, chunk.len(), n))
+            })() else {
                 return Err(std::io::Error::new(
                     ErrorKind::BrokenPipe,
-                    format!(
-                        "HTTP chunk {chunk_idx} unavailable before EOF at offset {}",
-                        self.pos
-                    ),
+                    format!("HTTP chunk unavailable before EOF at offset {}", self.pos),
                 ));
             };
-            if offset >= chunk.len() {
-                return Err(std::io::Error::new(
-                    ErrorKind::BrokenPipe,
-                    format!(
-                        "HTTP chunk {chunk_idx} truncated ({} <= offset {}) at pos {}",
-                        chunk.len(),
-                        offset,
-                        self.pos
-                    ),
-                ));
-            }
-            let n = buf.len().min(chunk.len() - offset);
-            buf[..n].copy_from_slice(&chunk[offset..offset + n]);
+            cache.touch_chunk(chunk_start);
             self.pos += n as u64;
-            n
+            let progressed = self.pos.saturating_sub(chunk_start);
+            let half = (chunk_len / 2) as u64;
+            let lookahead = if progressed >= half {
+                Some(chunk_start.saturating_add(chunk_len as u64))
+            } else {
+                None
+            };
+            (n, lookahead)
         };
 
-        self.schedule_lookahead(chunk_idx);
+        if let Some(next_start) = lookahead_next {
+            self.schedule_lookahead(next_start);
+        }
         Ok(n)
     }
 }
@@ -4327,7 +4600,7 @@ pub(crate) mod tests {
                     } else {
                         total
                     };
-                    let body = if request.contains("/broken") && start > 0 {
+                    let body = if request.contains("/broken") && start >= HTTP_CHUNK_SIZE {
                         &wav[start..start + 64]
                     } else {
                         &wav[start..=end]
@@ -4464,7 +4737,7 @@ pub(crate) mod tests {
 
         let server = range_wav_server("range_refresh_same_length.wav");
 
-        let fresh = HttpRangeMediaSource::open_with_refresh(
+        let mut fresh = HttpRangeMediaSource::open_with_refresh(
             RefreshedUrl {
                 url: server.url("fresh"),
                 user_agent: None,
@@ -4473,11 +4746,20 @@ pub(crate) mod tests {
             None,
         )
         .expect("open fresh stream");
+        let mut bootstrap_half = vec![0_u8; HTTP_BOOTSTRAP_BYTES / 2];
+        fresh
+            .read_exact(&mut bootstrap_half)
+            .expect("read 50% of bootstrap chunk");
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !fresh.shared.cache.lock().chunks.contains_key(&1) {
+        while !fresh
+            .shared
+            .cache
+            .lock()
+            .contains_pos(HTTP_BOOTSTRAP_BYTES as u64)
+        {
             assert!(
                 std::time::Instant::now() < deadline,
-                "lookahead never cached chunk 1"
+                "lookahead never cached continuation chunk at 256 KiB"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -5127,15 +5409,7 @@ pub(crate) mod tests {
                 },
                 refresh_cb: Some(refresh_cb),
             }),
-            cache: ParkingMutex::new(ChunkCache {
-                chunks: HashMap::new(),
-                chunk_order: VecDeque::new(),
-                total_len: None,
-                full_body: None,
-                in_flight: None,
-                pending_prefetch: None,
-                stop: false,
-            }),
+            cache: ParkingMutex::new(ChunkCache::new()),
             cv: ParkingCondvar::new(),
             stop_flag: AtomicBool::new(false),
             adaptive_chunk_bytes: AtomicUsize::new(HTTP_CHUNK_SIZE),
@@ -5202,15 +5476,7 @@ pub(crate) mod tests {
                 },
                 refresh_cb: None,
             }),
-            cache: ParkingMutex::new(ChunkCache {
-                chunks: HashMap::new(),
-                chunk_order: VecDeque::new(),
-                total_len: None,
-                full_body: None,
-                in_flight: None,
-                pending_prefetch: None,
-                stop: false,
-            }),
+            cache: ParkingMutex::new(ChunkCache::new()),
             cv: ParkingCondvar::new(),
             stop_flag: AtomicBool::new(false),
             adaptive_chunk_bytes: AtomicUsize::new(HTTP_CHUNK_SIZE),
@@ -5335,5 +5601,271 @@ pub(crate) mod tests {
         assert!(src.take_error().is_none());
         assert_eq!(src.decode_scratch.capacity(), initial_cap);
         assert_eq!(src.decode_scratch.as_ptr(), initial_ptr);
+    }
+
+    #[test]
+    fn http_range_bootstraps_256kib_transitions_to_2mib_and_handles_random_seeks() {
+        let total_bytes = 5 * 1024 * 1024 + 321;
+        let payload: Vec<u8> = (0..total_bytes)
+            .map(|i: usize| ((i.wrapping_mul(31)) ^ (i >> 8)) as u8)
+            .collect();
+        let srv_payload = Arc::new(payload.clone());
+        let recorded_ranges: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let srv_ranges = Arc::clone(&recorded_ranges);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind bootstrap range server");
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let Ok(clone) = stream.try_clone() else {
+                    continue;
+                };
+                let mut reader = BufReader::new(clone);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut parsed_range: Option<(u64, u64)> = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("range")
+                        && let Some((s, e)) = v
+                            .trim()
+                            .strip_prefix("bytes=")
+                            .and_then(|r| r.split_once('-'))
+                        && let (Ok(start), Ok(end)) = (s.parse::<u64>(), e.parse::<u64>())
+                    {
+                        parsed_range = Some((start, end));
+                    }
+                }
+                let Some((start, req_end)) = parsed_range else {
+                    continue;
+                };
+                srv_ranges.lock().unwrap().push((start, req_end));
+                let total = srv_payload.len() as u64;
+                if start >= total {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    continue;
+                }
+                let end = req_end.min(total - 1);
+                let slice = &srv_payload[start as usize..=end as usize];
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{total}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                let _ = stream.write_all(slice);
+            }
+        });
+
+        let mut src = HttpRangeMediaSource::open_with_refresh(
+            RefreshedUrl {
+                url: format!("http://127.0.0.1:{port}/bootstrap.m4a"),
+                user_agent: None,
+            },
+            None,
+            None,
+        )
+        .expect("open 256 KiB bootstrap range source");
+
+        // Initial open fetches strictly bytes=0-262143 (256 KiB) and does not prefetch yet.
+        assert_eq!(
+            *recorded_ranges.lock().unwrap(),
+            vec![(0, HTTP_BOOTSTRAP_BYTES as u64 - 1)]
+        );
+        assert_eq!(src.byte_len(), Some(total_bytes as u64));
+
+        // Reading < 50% of bootstrap chunk stays within the single 256 KiB request.
+        let mut prefix = vec![0_u8; 100 * 1024];
+        src.read_exact(&mut prefix).expect("read first 100 KiB");
+        assert_eq!(&prefix[..], &payload[..100 * 1024]);
+        assert_eq!(recorded_ranges.lock().unwrap().len(), 1);
+
+        // Reading past 50% and across the 256 KiB seam transitions seamlessly to a 2 MiB chunk.
+        let mut across_seam = vec![0_u8; 250 * 1024];
+        src.read_exact(&mut across_seam)
+            .expect("read across 256 KiB seam into 2 MiB continuation");
+        assert_eq!(
+            &across_seam[..],
+            &payload[100 * 1024..350 * 1024],
+            "seam across 256 KiB bootstrap and 2 MiB continuation must be byte-exact"
+        );
+        {
+            let ranges = recorded_ranges.lock().unwrap();
+            assert!(ranges.len() >= 2, "expected continuation chunk request");
+            assert_eq!(
+                ranges[1],
+                (
+                    HTTP_BOOTSTRAP_BYTES as u64,
+                    HTTP_BOOTSTRAP_BYTES as u64 + HTTP_CHUNK_SIZE as u64 - 1
+                )
+            );
+        }
+
+        // Random forward seek into uncached tail region.
+        let forward_off = 4 * 1024 * 1024 + 777;
+        assert_eq!(
+            src.seek(SeekFrom::Start(forward_off as u64)).unwrap(),
+            forward_off as u64
+        );
+        let mut forward_buf = vec![0_u8; 64 * 1024];
+        src.read_exact(&mut forward_buf)
+            .expect("read at forward seek");
+        assert_eq!(
+            &forward_buf[..],
+            &payload[forward_off..forward_off + 64 * 1024]
+        );
+
+        // Random backward seek into an uncached gap before `forward_off` stitches cleanly across `forward_off`.
+        let gap_off = 4 * 1024 * 1024 - 32 * 1024;
+        assert_eq!(
+            src.seek(SeekFrom::Start(gap_off as u64)).unwrap(),
+            gap_off as u64
+        );
+        let mut stitched_buf = vec![0_u8; 96 * 1024];
+        src.read_exact(&mut stitched_buf)
+            .expect("read across stitched seek boundary");
+        assert_eq!(
+            &stitched_buf[..],
+            &payload[gap_off..gap_off + 96 * 1024],
+            "stitched BTreeMap chunks must have zero gaps or off-by-one shifts"
+        );
+
+        // Seeking back into the cached 256 KiB bootstrap chunk hits cache with zero extra requests.
+        let req_count_before = recorded_ranges.lock().unwrap().len();
+        assert_eq!(src.seek(SeekFrom::Start(4_096)).unwrap(), 4_096);
+        let mut cached_buf = [0_u8; 1_024];
+        src.read_exact(&mut cached_buf)
+            .expect("read cached bootstrap bytes");
+        assert_eq!(&cached_buf[..], &payload[4_096..5_120]);
+        assert_eq!(recorded_ranges.lock().unwrap().len(), req_count_before);
+
+        {
+            let cache = src.shared.cache.lock();
+            let summed: usize = cache.chunks.values().map(Vec::len).sum();
+            assert_eq!(cache.total_cached_bytes, summed);
+            assert!(cache.total_cached_bytes <= HTTP_MAX_CACHED_BYTES);
+        }
+
+        drop(src);
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn dns_cache_enforces_30s_ttl_max_64_eviction_and_public_ip_guard() {
+        let t0 = Instant::now();
+        let mut cache = DnsCache::new(DNS_CACHE_TTL, DNS_CACHE_MAX_HOSTS);
+
+        let public_addr: SocketAddr = "8.8.8.8:443".parse().unwrap();
+        let public_v6: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let loopback_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let private_addr: SocketAddr = "10.0.0.1:443".parse().unwrap();
+
+        // Empty or non-public lookup results fail validation and are never cached.
+        assert!(validate_public_dns_addrs("empty.example.com", vec![]).is_err());
+        assert!(
+            validate_public_dns_addrs("local.example.com", vec![public_addr, loopback_addr])
+                .is_err()
+        );
+        assert!(validate_public_dns_addrs("priv.example.com", vec![private_addr]).is_err());
+        cache.insert("local.example.com", vec![loopback_addr], t0);
+        cache.insert("mixed.example.com", vec![public_addr, private_addr], t0);
+        cache.insert("empty.example.com", vec![], t0);
+        assert!(cache.entries.is_empty());
+        assert!(cache.get("local.example.com", t0).is_none());
+
+        // Verified public addresses cache for 30s (case-insensitive + trailing dot normalized).
+        let verified = validate_public_dns_addrs(
+            "RR1---SN-Test.GoogleVideo.COM.",
+            vec![public_addr, public_v6],
+        )
+        .expect("public addrs valid");
+        cache.insert("RR1---SN-Test.GoogleVideo.COM.", verified.clone(), t0);
+        assert_eq!(
+            cache.get(
+                "rr1---sn-test.googlevideo.com",
+                t0 + Duration::from_secs(29)
+            ),
+            Some(verified)
+        );
+        assert_eq!(
+            cache.get(
+                "rr1---sn-test.googlevideo.com",
+                t0 + Duration::from_secs(30)
+            ),
+            None,
+            "entry must expire at 30s TTL boundary"
+        );
+
+        // Max-64 host cap with LRU eviction.
+        let t1 = t0 + Duration::from_secs(60);
+        for i in 0..DNS_CACHE_MAX_HOSTS {
+            let ip = SocketAddr::new(
+                IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 4, (i as u8) + 1)),
+                443,
+            );
+            cache.insert(&format!("host-{i}.example.com"), vec![ip], t1);
+        }
+        assert_eq!(cache.entries.len(), DNS_CACHE_MAX_HOSTS);
+        assert_eq!(cache.order.len(), DNS_CACHE_MAX_HOSTS);
+
+        // Touch host-0 so host-1 becomes the least-recently-used entry.
+        assert!(
+            cache
+                .get("host-0.example.com", t1 + Duration::from_secs(1))
+                .is_some()
+        );
+        cache.insert(
+            "host-64.example.com",
+            vec![public_addr],
+            t1 + Duration::from_secs(1),
+        );
+        assert_eq!(cache.entries.len(), DNS_CACHE_MAX_HOSTS);
+        assert_eq!(cache.order.len(), DNS_CACHE_MAX_HOSTS);
+        assert!(
+            cache
+                .get("host-1.example.com", t1 + Duration::from_secs(2))
+                .is_none(),
+            "LRU host-1 should be evicted at max-64 cap"
+        );
+        assert!(
+            cache
+                .get("host-0.example.com", t1 + Duration::from_secs(2))
+                .is_some(),
+            "recently touched host-0 must remain cached"
+        );
+        assert_eq!(
+            cache.get("host-64.example.com", t1 + Duration::from_secs(2)),
+            Some(vec![public_addr])
+        );
+
+        // Shared HTTP clients for HTTP_RANGE_TIMEOUT reuse the same client handle via OnceLock.
+        let (pub_a, allow_a) = build_audio_http_clients(HTTP_RANGE_TIMEOUT);
+        let (pub_b, allow_b) = build_audio_http_clients(HTTP_RANGE_TIMEOUT);
+        assert!(pub_a.is_ok() && allow_a.is_ok() && pub_b.is_ok() && allow_b.is_ok());
+        let (custom_pub, custom_allow) = build_audio_http_clients(Duration::from_millis(750));
+        assert!(custom_pub.is_ok() && custom_allow.is_ok());
     }
 }

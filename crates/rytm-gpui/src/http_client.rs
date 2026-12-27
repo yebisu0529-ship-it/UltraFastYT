@@ -1,6 +1,5 @@
 use std::{
-    collections::VecDeque,
-    io::Cursor,
+    collections::{HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -12,10 +11,12 @@ use futures::AsyncReadExt;
 use futures_util::future::BoxFuture;
 use gpui::http_client::{AsyncBody, HttpClient, RedirectPolicy, RequestTimeout, Url};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
-use image::ImageFormat;
 use parking_lot::Mutex;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use tokio::{runtime::Handle, sync::Semaphore};
+use tokio::{
+    runtime::Handle,
+    sync::{Semaphore, watch},
+};
 
 const MAX_CACHE_BYTES: usize = 96 * 1024 * 1024;
 const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
@@ -106,6 +107,39 @@ impl ImageCache {
     }
 }
 
+type SingleflightOutcome = std::result::Result<CachedImage, String>;
+type SingleflightMap = HashMap<Url, watch::Sender<Option<SingleflightOutcome>>>;
+
+struct SingleflightGuard {
+    in_flight: Arc<Mutex<SingleflightMap>>,
+    url: Url,
+    tx: Option<watch::Sender<Option<SingleflightOutcome>>>,
+}
+
+impl SingleflightGuard {
+    fn complete(mut self, outcome: SingleflightOutcome) {
+        self.in_flight.lock().remove(&self.url);
+        if let Some(tx) = self.tx.take() {
+            tx.send_replace(Some(outcome));
+        }
+    }
+}
+
+impl Drop for SingleflightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            self.in_flight.lock().remove(&self.url);
+            tx.send_replace(Some(Err("singleflight leader cancelled".to_string())));
+        }
+    }
+}
+
+fn response_from_cached_image(image: CachedImage) -> Response<AsyncBody> {
+    let mut res = Response::new(image.bytes.into());
+    *res.headers_mut() = image.headers;
+    res
+}
+
 #[derive(Clone)]
 pub struct RytmHttpClient {
     runtime: Handle,
@@ -114,6 +148,7 @@ pub struct RytmHttpClient {
     local_http: reqwest::Client,
     allowed_local_origin: Option<String>,
     cache: Arc<Mutex<ImageCache>>,
+    in_flight: Arc<Mutex<SingleflightMap>>,
     disk_cache: Option<Arc<rytm_db::ArtworkCache>>,
     fetch_semaphore: Arc<Semaphore>,
     #[cfg(test)]
@@ -146,6 +181,7 @@ impl RytmHttpClient {
             local_http,
             allowed_local_origin,
             cache: Arc::new(Mutex::new(ImageCache::new(MAX_CACHE_BYTES, MAX_ENTRIES))),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
             disk_cache,
             fetch_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_EXTERNAL_FETCHES)),
             #[cfg(test)]
@@ -179,6 +215,7 @@ impl RytmHttpClient {
             local_http,
             allowed_local_origin: None,
             cache: Arc::new(Mutex::new(ImageCache::new(MAX_CACHE_BYTES, MAX_ENTRIES))),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
             disk_cache,
             fetch_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_EXTERNAL_FETCHES)),
             allow_loopback_external_for_test: true,
@@ -227,15 +264,119 @@ impl RytmHttpClient {
             && parts.headers.is_empty()
             && redirects == RedirectPolicy::FollowAll
             && !is_local_origin;
-        if cacheable && let Some(image) = self.cache.lock().get(&url) {
-            let mut res = Response::new(image.bytes.into());
-            *res.headers_mut() = image.headers;
-            return Ok(res);
+        if cacheable {
+            if let Some(image) = self.cache.lock().get(&url) {
+                return Ok(response_from_cached_image(image));
+            }
+            let mut rx_opt = None;
+            let mut guard_opt = None;
+            {
+                let mut in_flight = self.in_flight.lock();
+                if let Some(sender) = in_flight.get(&url) {
+                    rx_opt = Some(sender.subscribe());
+                } else {
+                    let (tx, _) = watch::channel(None);
+                    in_flight.insert(url.clone(), tx.clone());
+                    guard_opt = Some(SingleflightGuard {
+                        in_flight: Arc::clone(&self.in_flight),
+                        url: url.clone(),
+                        tx: Some(tx),
+                    });
+                }
+            }
+            if let Some(mut rx) = rx_opt {
+                let outcome = match rx.wait_for(|v| v.is_some()).await {
+                    Ok(val) => val
+                        .as_ref()
+                        .cloned()
+                        .unwrap_or_else(|| Err("singleflight leader missing result".to_string())),
+                    Err(_) => Err("singleflight leader cancelled".to_string()),
+                };
+                return match outcome {
+                    Ok(image) => Ok(response_from_cached_image(image)),
+                    Err(msg) => bail!("{msg}"),
+                };
+            }
+            let guard = guard_opt.expect("singleflight leader guard");
+            if let Some(image) = self.cache.lock().get(&url) {
+                guard.complete(Ok(image.clone()));
+                return Ok(response_from_cached_image(image));
+            }
+            let result = self
+                .fetch_uncached(
+                    &url,
+                    parts.method,
+                    parts.headers,
+                    body,
+                    request_body,
+                    is_local_origin,
+                    redirects,
+                    timeout,
+                    true,
+                )
+                .await;
+            return match result {
+                Ok((status, version, headers, bytes)) => {
+                    if status == StatusCode::OK {
+                        guard.complete(Ok(CachedImage {
+                            headers: headers.clone(),
+                            bytes: bytes.clone(),
+                        }));
+                    } else {
+                        guard.complete(Err(format!("upstream HTTP {status}")));
+                    }
+                    let mut out = Response::new(bytes.into());
+                    *out.status_mut() = status;
+                    *out.headers_mut() = headers;
+                    *out.version_mut() = version;
+                    Ok(out)
+                }
+                Err(err) => {
+                    guard.complete(Err(err.to_string()));
+                    Err(err)
+                }
+            };
         }
+
+        let (status, version, headers, bytes) = self
+            .fetch_uncached(
+                &url,
+                parts.method,
+                parts.headers,
+                body,
+                request_body,
+                is_local_origin,
+                redirects,
+                timeout,
+                false,
+            )
+            .await?;
+        let mut out = Response::new(bytes.into());
+        *out.status_mut() = status;
+        *out.headers_mut() = headers;
+        *out.version_mut() = version;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_uncached(
+        &self,
+        url: &Url,
+        method: Method,
+        req_headers: HeaderMap,
+        body: AsyncBody,
+        request_body: bool,
+        is_local_origin: bool,
+        redirects: RedirectPolicy,
+        timeout: Duration,
+        cacheable: bool,
+    ) -> Result<(StatusCode, http::Version, HeaderMap, Bytes)> {
         if cacheable && let Some(disk) = self.disk_cache.clone() {
             let url_key = url.to_string();
-            if let Ok(Some((content_type, raw_bytes))) =
-                self.runtime.spawn_blocking(move || disk.get(&url_key)).await
+            if let Ok(Some((content_type, raw_bytes))) = self
+                .runtime
+                .spawn_blocking(move || disk.get(&url_key))
+                .await
                 && let Ok(ct_header) = HeaderValue::from_str(&content_type)
             {
                 let mut hit_headers = HeaderMap::new();
@@ -248,14 +389,17 @@ impl RytmHttpClient {
                         bytes: shared_bytes.clone(),
                     },
                 );
-                let mut res = Response::new(shared_bytes.into());
-                *res.headers_mut() = hit_headers;
-                return Ok(res);
+                return Ok((
+                    StatusCode::OK,
+                    http::Version::HTTP_11,
+                    hit_headers,
+                    shared_bytes,
+                ));
             }
         }
 
-        let mut request = reqwest::Request::new(parts.method, url.clone());
-        *request.headers_mut() = parts.headers;
+        let mut request = reqwest::Request::new(method, url.clone());
+        *request.headers_mut() = req_headers;
         *request.timeout_mut() = Some(timeout);
         if request_body {
             let mut bytes = Vec::new();
@@ -327,18 +471,14 @@ impl RytmHttpClient {
                 });
             }
             self.cache.lock().insert(
-                url,
+                url.clone(),
                 CachedImage {
                     headers: headers.clone(),
                     bytes: bytes.clone(),
                 },
             );
         }
-        let mut out = Response::new(bytes.into());
-        *out.status_mut() = status;
-        *out.headers_mut() = headers;
-        *out.version_mut() = version;
-        Ok(out)
+        Ok((status, version, headers, bytes))
     }
 }
 
@@ -718,8 +858,16 @@ fn sanitize_svg_to_png(bytes: &[u8]) -> Result<Vec<u8>> {
     }
     let rgba = image::RgbaImage::from_raw(px_w, px_h, rgba_bytes)
         .ok_or_else(|| anyhow::anyhow!("invalid rasterized SVG pixel buffer"))?;
+    encode_rgba_fast_png(&rgba)
+}
+
+fn encode_rgba_fast_png(rgba: &image::RgbaImage) -> Result<Vec<u8>> {
     let mut sanitized = Vec::new();
-    rgba.write_to(&mut Cursor::new(&mut sanitized), ImageFormat::Png)?;
+    rgba.write_with_encoder(image::codecs::png::PngEncoder::new_with_quality(
+        &mut sanitized,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    ))?;
     Ok(sanitized)
 }
 
@@ -760,20 +908,25 @@ fn is_potentially_animated_raster(bytes: &[u8]) -> bool {
 pub fn validate_and_sanitize_image_bytes(bytes: Bytes, headers: &mut HeaderMap) -> Result<Bytes> {
     ensure!(!bytes.is_empty(), "empty external image response");
     if image::guess_format(&bytes).is_ok() {
-        let rgba = crate::image_hq::decode_bounded_rgba(
+        if is_potentially_animated_raster(&bytes) {
+            let rgba = crate::image_hq::decode_bounded_rgba(
+                &bytes,
+                crate::image_hq::DEFAULT_MAX_IMAGE_DIM,
+                crate::image_hq::DEFAULT_MAX_IMAGE_DIM,
+                crate::image_hq::DEFAULT_MAX_DECODED_BYTES,
+            )
+            .map_err(anyhow::Error::msg)?;
+            let sanitized = encode_rgba_fast_png(&rgba)?;
+            return Ok(finish_sanitized_png(headers, sanitized));
+        }
+
+        crate::image_hq::validate_bounded_raster_header(
             &bytes,
             crate::image_hq::DEFAULT_MAX_IMAGE_DIM,
             crate::image_hq::DEFAULT_MAX_IMAGE_DIM,
             crate::image_hq::DEFAULT_MAX_DECODED_BYTES,
         )
         .map_err(anyhow::Error::msg)?;
-
-        if is_potentially_animated_raster(&bytes) {
-            let mut sanitized = Vec::new();
-            rgba.write_to(&mut Cursor::new(&mut sanitized), ImageFormat::Png)?;
-            return Ok(finish_sanitized_png(headers, sanitized));
-        }
-
         return Ok(bytes);
     }
 
@@ -1024,6 +1177,10 @@ pub(crate) fn video_thumb_url(raw: &str, _scale_factor: f32) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
+    use image::ImageFormat;
+
     use super::*;
 
     #[test]
@@ -1757,5 +1914,166 @@ mod tests {
             assert_eq!(body2, expected_png);
             assert_eq!(hits.load(Ordering::SeqCst), 1);
         });
+    }
+
+    #[test]
+    fn singleflight_coalesces_eight_concurrent_cacheable_gets_to_one_upstream_hit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([42, 128, 200, 255]))
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let expected_png = png.clone();
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_server = Arc::clone(&hits);
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    hits_server.fetch_add(1, Ordering::SeqCst);
+                    let png_body = png.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png_body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&png_body).await;
+                    });
+                }
+            });
+
+            let url = format!("http://{addr}/coalesced-cover.png");
+            let client = RytmHttpClient::new_for_external_test(Handle::current()).unwrap();
+            let mut handles = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let c = client.clone();
+                let u = url.clone();
+                handles.push(tokio::spawn(async move {
+                    let resp = c.get(&u, AsyncBody::empty(), true).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let ct = resp
+                        .headers()
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let mut body = Vec::new();
+                    resp.into_body().read_to_end(&mut body).await.unwrap();
+                    (ct, body)
+                }));
+            }
+
+            for handle in handles {
+                let (ct, body) = handle.await.unwrap();
+                assert_eq!(ct.as_deref(), Some("image/png"));
+                assert_eq!(body, expected_png);
+            }
+
+            server.abort();
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert!(client.in_flight.lock().is_empty());
+        });
+    }
+
+    #[test]
+    fn singleflight_guard_drop_cleans_in_flight_and_notifies_followers_on_cancel() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let in_flight: Arc<Mutex<SingleflightMap>> = Arc::new(Mutex::new(HashMap::new()));
+            let url = Url::parse("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg").unwrap();
+            let (tx, _) = watch::channel(None);
+            in_flight.lock().insert(url.clone(), tx.clone());
+            let mut rx1 = tx.subscribe();
+            let mut rx2 = tx.subscribe();
+            let guard = SingleflightGuard {
+                in_flight: Arc::clone(&in_flight),
+                url,
+                tx: Some(tx),
+            };
+            drop(guard);
+            assert!(in_flight.lock().is_empty());
+
+            for rx in [&mut rx1, &mut rx2] {
+                let res = rx
+                    .wait_for(|v| v.is_some())
+                    .await
+                    .expect("watch result")
+                    .as_ref()
+                    .cloned();
+                assert!(
+                    matches!(res, Some(Err(ref msg)) if msg == "singleflight leader cancelled")
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn static_raster_returns_zero_copy_while_animated_raster_collapses_to_fast_png() {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([12, 34, 56, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+        assert!(png_bytes.ends_with(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"));
+
+        let static_input = Bytes::from(png_bytes.clone());
+        let expected_ptr = static_input.as_ptr();
+        let mut static_headers = HeaderMap::new();
+        static_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+        let validated_static =
+            validate_and_sanitize_image_bytes(static_input, &mut static_headers).unwrap();
+        assert_eq!(validated_static.as_ptr(), expected_ptr);
+
+        let iend_pos = png_bytes.len() - 12;
+        let chunk_payload = b"Comment\0acTL";
+        let mut crc = 0xffff_ffff_u32;
+        for &byte in b"tEXt".iter().chain(chunk_payload.iter()) {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        let crc = !crc;
+        let mut apng_tagged = Vec::with_capacity(png_bytes.len() + 12 + chunk_payload.len());
+        apng_tagged.extend_from_slice(&png_bytes[..iend_pos]);
+        apng_tagged.extend_from_slice(&(chunk_payload.len() as u32).to_be_bytes());
+        apng_tagged.extend_from_slice(b"tEXt");
+        apng_tagged.extend_from_slice(chunk_payload);
+        apng_tagged.extend_from_slice(&crc.to_be_bytes());
+        apng_tagged.extend_from_slice(&png_bytes[iend_pos..]);
+        assert!(is_potentially_animated_raster(&apng_tagged));
+
+        let mut anim_headers = HeaderMap::new();
+        let collapsed =
+            validate_and_sanitize_image_bytes(Bytes::from(apng_tagged), &mut anim_headers).unwrap();
+        assert!(!is_potentially_animated_raster(&collapsed));
+        assert_eq!(
+            anim_headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        let decoded = image::load_from_memory_with_format(&collapsed, ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.get_pixel(1, 1).0, [12, 34, 56, 255]);
     }
 }

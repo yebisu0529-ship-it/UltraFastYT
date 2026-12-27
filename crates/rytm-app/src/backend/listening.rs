@@ -3,6 +3,7 @@
 //! A listen gets its history row after five seconds of music and keeps updating it, so a crash
 //! loses seconds, not the listen. Skipped songs leave no row.
 
+use std::collections::VecDeque;
 use std::time::Instant;
 
 use rytm_core::listening::{HISTORY_ROW_MS, ListenMeter};
@@ -13,14 +14,25 @@ use super::LiveBackend;
 const SAVE_EVERY_MS: u64 = 5_000;
 
 struct Listen {
+    id: u64,
     track: Track,
     meter: ListenMeter,
-    row: Option<i64>,
     saved_ms: u64,
 }
 
+struct PendingListenWrite {
+    listen_id: u64,
+    track: Track,
+    heard_ms: u64,
+}
+
 #[derive(Default)]
-pub(super) struct Listening(Option<Listen>);
+pub(super) struct Listening {
+    current: Option<Listen>,
+    next_id: u64,
+    pending: VecDeque<PendingListenWrite>,
+    worker_running: bool,
+}
 
 impl LiveBackend {
     /// A song starts at `start_ms`. Going on with the song that stopped is the same listen.
@@ -28,11 +40,13 @@ impl LiveBackend {
         self.save_listen();
         let mut listening = self.inner.listening.lock();
         let goes_on = |listen: &Listen| start_ms > 0 && listen.track.id == track.id;
-        if !listening.0.as_ref().is_some_and(goes_on) {
-            listening.0 = Some(Listen {
+        if !listening.current.as_ref().is_some_and(goes_on) {
+            listening.next_id = listening.next_id.wrapping_add(1);
+            let id = listening.next_id;
+            listening.current = Some(Listen {
+                id,
                 track: track.clone(),
                 meter: ListenMeter::default(),
-                row: None,
                 saved_ms: 0,
             });
         }
@@ -41,7 +55,7 @@ impl LiveBackend {
     /// The position is about to jump, which must not count as music heard.
     pub(super) fn listen_jumps(&self) {
         let rate = self.inner.player.read().snapshot.playback_rate;
-        if let Some(listen) = &mut self.inner.listening.lock().0 {
+        if let Some(listen) = &mut self.inner.listening.lock().current {
             listen.meter.interrupt(rate);
         }
     }
@@ -59,7 +73,7 @@ impl LiveBackend {
                 return;
             };
             let mut listening = self.inner.listening.lock();
-            match &mut listening.0 {
+            match &mut listening.current {
                 Some(listen) if listen.track.id == track.id => {
                     listen.track.duration_ms = track.duration_ms;
                     let meter = &mut listen.meter;
@@ -85,27 +99,96 @@ impl LiveBackend {
         self.write_listen();
     }
 
+    fn has_pending_listens(&self) -> bool {
+        let listening = self.inner.listening.lock();
+        !listening.pending.is_empty() || listening.worker_running
+    }
+
+    pub(super) fn flush_listens_sync(&self) {
+        if self.has_pending_listens() {
+            self.drain_listen_writes();
+        }
+    }
+
+    pub(super) async fn flush_listens(&self) {
+        if !self.has_pending_listens() {
+            return;
+        }
+        let bg = self.clone();
+        let _ = tokio::task::spawn_blocking(move || bg.drain_listen_writes()).await;
+    }
+
     fn write_listen(&self) {
-        let mut listening = self.inner.listening.lock();
-        let Some(listen) = &mut listening.0 else {
-            return;
+        let rt = tokio::runtime::Handle::try_current().ok();
+        let spawn_worker = {
+            let mut listening = self.inner.listening.lock();
+            let pending = {
+                let Some(listen) = &mut listening.current else {
+                    return;
+                };
+                let heard_ms = listen.meter.heard_ms();
+                if heard_ms < HISTORY_ROW_MS || heard_ms == listen.saved_ms {
+                    return;
+                }
+                // Also after an error, so a full disk is not asked twenty times a second.
+                listen.saved_ms = heard_ms;
+                PendingListenWrite {
+                    listen_id: listen.id,
+                    track: listen.track.clone(),
+                    heard_ms,
+                }
+            };
+            listening.pending.push_back(pending);
+            if listening.worker_running {
+                false
+            } else {
+                listening.worker_running = true;
+                true
+            }
         };
-        let heard_ms = listen.meter.heard_ms();
-        if heard_ms < HISTORY_ROW_MS || heard_ms == listen.saved_ms {
-            return;
+        match rt {
+            Some(handle) if spawn_worker => {
+                let bg = self.clone();
+                handle.spawn_blocking(move || bg.drain_listen_writes());
+            }
+            Some(_) => {}
+            None => self.drain_listen_writes(),
         }
-        let db = &self.inner.db;
-        let written = match listen.row {
-            Some(row) => db.update_listen(row, heard_ms, listen.track.duration_ms),
-            None => db
-                .record_listen(&listen.track, heard_ms)
-                .map(|row| listen.row = Some(row)),
-        };
-        if let Err(error) = written {
-            tracing::warn!(%error, track_id = %listen.track.id, "failed to write play history");
+    }
+
+    fn drain_listen_writes(&self) {
+        let mut active_row = self.inner.listen_writer.lock();
+        loop {
+            let next = {
+                let mut listening = self.inner.listening.lock();
+                match listening.pending.pop_front() {
+                    Some(job) => job,
+                    None => {
+                        listening.worker_running = false;
+                        return;
+                    }
+                }
+            };
+            let db = &self.inner.db;
+            let written = match *active_row {
+                Some((id, row)) if id == next.listen_id => {
+                    db.update_listen(row, next.heard_ms, next.track.duration_ms)
+                }
+                _ => match db.record_listen(&next.track, next.heard_ms) {
+                    Ok(row) => {
+                        *active_row = Some((next.listen_id, row));
+                        Ok(())
+                    }
+                    Err(error) => {
+                        *active_row = None;
+                        Err(error)
+                    }
+                },
+            };
+            if let Err(error) = written {
+                tracing::warn!(%error, track_id = %next.track.id, "failed to write play history");
+            }
         }
-        // Also after an error, so a full disk is not asked twenty times a second.
-        listen.saved_ms = heard_ms;
     }
 }
 
@@ -131,7 +214,7 @@ mod tests {
     /// Lets the listener hear `ms` of the current song without waiting for it.
     fn hear(bench: &Bench, ms: u64) {
         let mut listening = bench.backend.inner.listening.lock();
-        let listen = listening.0.as_mut().unwrap();
+        let listen = listening.current.as_mut().unwrap();
         let start = Instant::now();
         listen.meter.interrupt(1.0);
         listen.meter.observe(start, 0, 1.0);
@@ -141,6 +224,7 @@ mod tests {
     }
 
     fn history(bench: &Bench) -> Vec<String> {
+        bench.backend.flush_listens_sync();
         let tracks = bench.backend.inner.db.list_history(100).unwrap();
         tracks.into_iter().map(|track| track.id).collect()
     }
@@ -206,7 +290,12 @@ mod tests {
         let bench = Bench::new(20);
         for n in 0..130 {
             let heard = song(&format!("s{n}"), &format!("Song {n}"), "Someone", 200);
-            bench.backend.inner.db.record_listen(&heard, 60_000).unwrap();
+            bench
+                .backend
+                .inner
+                .db
+                .record_listen(&heard, 60_000)
+                .unwrap();
         }
         let listed = bench.backend.history().await.unwrap();
         assert_eq!(listed.len(), 130);
@@ -243,5 +332,127 @@ mod tests {
         }
         bench.backend.stop_playback();
         assert!(history(&bench).is_empty());
+    }
+
+    #[test]
+    fn sync_fallback_commits_listen_immediately_without_tokio_runtime() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-listen-sync-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let backend = LiveBackend::new(
+            rytm_core::config::ConfigManager::from_dir(&dir),
+            dir.clone(),
+            rytm_core::AppAxis::Music,
+            true,
+        )
+        .unwrap();
+
+        let track = song("sync-1", "Sync Song", "Someone", 20);
+        {
+            let mut player = backend.inner.player.write();
+            player.play_track(track.clone());
+            player.set_status(PlaybackStatus::Playing);
+        }
+        backend.begin_listen(&track, 0);
+        {
+            let mut listening = backend.inner.listening.lock();
+            let listen = listening.current.as_mut().unwrap();
+            let start = Instant::now();
+            listen.meter.observe(start, 0, 1.0);
+            listen
+                .meter
+                .observe(start + std::time::Duration::from_millis(6_000), 6_000, 1.0);
+            listen.meter.interrupt(1.0);
+        }
+        backend
+            .inner
+            .player
+            .write()
+            .set_status(PlaybackStatus::Paused);
+        backend.measure_listen();
+        assert_eq!(
+            backend
+                .inner
+                .db
+                .list_history(10)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec!["sync-1"]
+        );
+        assert_eq!(backend.inner.db.listening_stats().unwrap().total_plays, 0);
+
+        {
+            let mut listening = backend.inner.listening.lock();
+            let listen = listening.current.as_mut().unwrap();
+            let start = Instant::now();
+            listen.meter.observe(start, 6_000, 1.0);
+            listen
+                .meter
+                .observe(start + std::time::Duration::from_millis(6_000), 12_000, 1.0);
+            listen.meter.interrupt(1.0);
+        }
+        backend.save_listen();
+        let stats = backend.inner.db.listening_stats().unwrap();
+        assert_eq!(stats.total_plays, 1);
+        assert_eq!(stats.total_listen_ms, 12_000);
+
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_blocking_offload_preserves_listen_order_and_updates() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-listen-async-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let backend = LiveBackend::new(
+            rytm_core::config::ConfigManager::from_dir(&dir),
+            dir.clone(),
+            rytm_core::AppAxis::Music,
+            true,
+        )
+        .unwrap();
+
+        for id in ["first", "second", "third"] {
+            let track = song(id, id, "Artist", 20);
+            {
+                let mut player = backend.inner.player.write();
+                player.play_track(track.clone());
+                player.set_status(PlaybackStatus::Playing);
+            }
+            backend.begin_listen(&track, 0);
+            for step in 0..2 {
+                let mut listening = backend.inner.listening.lock();
+                let listen = listening.current.as_mut().unwrap();
+                let start = Instant::now();
+                let base = step * 6_000;
+                listen.meter.interrupt(1.0);
+                listen.meter.observe(start, base, 1.0);
+                listen.meter.observe(
+                    start + std::time::Duration::from_millis(6_000),
+                    base + 6_000,
+                    1.0,
+                );
+                listen.meter.interrupt(1.0);
+                drop(listening);
+                backend.measure_listen();
+            }
+            backend.save_listen();
+        }
+
+        let hist = backend.history().await.unwrap();
+        let ids: Vec<_> = hist.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["third", "second", "first"]);
+        let stats = backend.stats().await.unwrap();
+        assert_eq!(stats.total_plays, 3);
+        assert_eq!(stats.total_listen_ms, 3 * 12_000);
+
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

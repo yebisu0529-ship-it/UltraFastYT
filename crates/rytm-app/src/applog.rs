@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
@@ -19,6 +19,7 @@ use tracing_subscriber::{EnvFilter, Layer as _};
 pub const LOG_DIR_NAME: &str = "logs";
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FILES: usize = 5;
+const LOG_BUFFER_BYTES: usize = 8 * 1024;
 const REDACTED: &str = "[redacted]";
 
 static LOG_FILE: OnceLock<LogFile> = OnceLock::new();
@@ -145,7 +146,7 @@ struct LogFile {
     name: &'static str,
     max_bytes: u64,
     /// The open file and its size. `None` after a failed write, until the next one.
-    current: Mutex<Option<(File, u64)>>,
+    current: Mutex<Option<(BufWriter<File>, u64)>>,
 }
 
 impl LogFile {
@@ -169,34 +170,51 @@ impl LogFile {
         })
     }
 
-    fn open_current(&self) -> io::Result<(File, u64)> {
+    fn open_current(&self) -> io::Result<(BufWriter<File>, u64)> {
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.path(0))?;
         let size = file.metadata()?.len();
-        Ok((file, size))
+        Ok((BufWriter::with_capacity(LOG_BUFFER_BYTES, file), size))
     }
 
-    fn append(&self, text: &str) {
-        let text = scrub(text);
+    fn append(&self, raw: &str) {
+        let text = scrub(raw);
+        let flush_line = raw.as_bytes().contains(&b'\n') || text.as_bytes().contains(&b'\n');
         // A panic while this thread was writing would otherwise wait for itself.
         let Some(mut current) = self.current.try_lock_for(Duration::from_millis(200)) else {
             return;
         };
         let full = |size: u64| size > 0 && size + text.len() as u64 > self.max_bytes;
         if current.as_ref().is_some_and(|(_, size)| full(*size)) {
-            *current = None;
+            if let Some((mut writer, _)) = current.take() {
+                let _ = writer.flush();
+            }
             self.rotate();
         }
         if current.is_none() {
             *current = self.open_current().ok();
         }
-        if let Some((file, size)) = &mut *current {
-            match file.write_all(text.as_bytes()) {
+        if let Some((writer, size)) = &mut *current {
+            let written = writer
+                .write_all(text.as_bytes())
+                .and_then(|()| if flush_line { writer.flush() } else { Ok(()) });
+            match written {
                 Ok(()) => *size += text.len() as u64,
                 Err(_) => *current = None,
             }
+        }
+    }
+
+    fn flush(&self) {
+        let Some(mut current) = self.current.try_lock_for(Duration::from_millis(200)) else {
+            return;
+        };
+        if let Some((writer, _)) = &mut *current
+            && writer.flush().is_err()
+        {
+            *current = None;
         }
     }
 
@@ -220,6 +238,9 @@ impl Write for ToLogFile {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if let Some(file) = LOG_FILE.get() {
+            file.flush();
+        }
         Ok(())
     }
 }
@@ -262,6 +283,9 @@ fn scrub(event: &str) -> Cow<'_, str> {
 /// after it, others a token. The text ends at an address with a login. `None` when there was
 /// nothing to remove.
 fn shorten_addresses(text: &str) -> Option<String> {
+    if !text.contains("://") {
+        return None;
+    }
     let mut out = String::new();
     let mut rest = text;
     while let Some(at) = rest.find("://") {
@@ -309,11 +333,24 @@ fn plain_beginning(address: &str) -> Option<&str> {
 /// Writes `C:\Users\~\Music` for `C:\Users\Taro Yamada\Music`: Windows names the folder after
 /// the person. `own` is the name of the listener's folder. `None` when there was nothing to
 /// hide.
+fn contains_profile_root_ascii(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.windows(4).enumerate().any(|(i, window)| {
+        window.eq_ignore_ascii_case(b"home")
+            || bytes
+                .get(i..i + 5)
+                .is_some_and(|slice| slice.eq_ignore_ascii_case(b"users"))
+    })
+}
+
 fn hide_profile_names(text: &str, own: Option<&str>) -> Option<String> {
     const FOLDERS: [&str; 4] = ["\\\\users\\\\", "\\users\\", "/users/", "/home/"];
     let mut out = String::new();
     let mut rest = text;
     loop {
+        if !contains_profile_root_ascii(rest) {
+            break;
+        }
         let lower = rest.to_ascii_lowercase();
         let found = FOLDERS
             .iter()
@@ -580,11 +617,26 @@ mod tests {
     #[test]
     fn the_name_of_the_listener_is_hidden_wherever_it_ends() {
         for (line, clean) in [
-            (r"no folder C:\Users\Taro Yamada: denied", r"no folder C:\Users\~: denied"),
-            (r"data folder c:\users\TARO YAMADA", r"data folder c:\users\~"),
-            (r"C:\Users\Taro Yamadas\a and /home/hanako", r"C:\Users\~\a and /home/~"),
-            (r#"can't read "C:\Users\Ito Ken" now"#, r#"can't read "C:\Users\~" now"#),
-            (r"couldn't open 'C:\Users\Ito Ken' now", r"couldn't open 'C:\Users\~' now"),
+            (
+                r"no folder C:\Users\Taro Yamada: denied",
+                r"no folder C:\Users\~: denied",
+            ),
+            (
+                r"data folder c:\users\TARO YAMADA",
+                r"data folder c:\users\~",
+            ),
+            (
+                r"C:\Users\Taro Yamadas\a and /home/hanako",
+                r"C:\Users\~\a and /home/~",
+            ),
+            (
+                r#"can't read "C:\Users\Ito Ken" now"#,
+                r#"can't read "C:\Users\~" now"#,
+            ),
+            (
+                r"couldn't open 'C:\Users\Ito Ken' now",
+                r"couldn't open 'C:\Users\~' now",
+            ),
         ] {
             let hidden = hide_profile_names(line, Some("Taro Yamada"));
             assert_eq!(hidden.as_deref(), Some(clean), "{line}");
@@ -635,6 +687,54 @@ mod tests {
             .collect();
         assert_eq!(numbers.last(), Some(&400));
         assert!(numbers.windows(2).all(|pair| pair[1] == pair[0] + 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn buffered_writes_coalesce_partial_chunks_and_flush_on_newline_or_explicit_flush() {
+        let dir = temp_dir();
+        let log = LogFile::open(dir.clone(), "ultrafastyt", MAX_FILE_BYTES).unwrap();
+
+        log.append("INFO first ");
+        log.append("part ");
+        assert_eq!(
+            std::fs::read_to_string(log.path(0)).unwrap(),
+            "",
+            "partial line stays buffered until newline or flush"
+        );
+
+        log.append("complete\n");
+        assert_eq!(
+            std::fs::read_to_string(log.path(0)).unwrap(),
+            "INFO first part complete\n"
+        );
+
+        log.append("INFO trailing without newline");
+        assert_eq!(
+            std::fs::read_to_string(log.path(0)).unwrap(),
+            "INFO first part complete\n"
+        );
+        log.flush();
+        assert_eq!(
+            std::fs::read_to_string(log.path(0)).unwrap(),
+            "INFO first part complete\nINFO trailing without newline"
+        );
+
+        assert_eq!(shorten_addresses("plain status=200 ratio 4:3"), None);
+        assert_eq!(
+            hide_profile_names("no folder roots here", Some("Taro")),
+            None
+        );
+        assert_eq!(hide_profile_names("abc", Some("Taro")), None);
+        assert_eq!(
+            hide_profile_names(
+                r"path C:\UsErS\Taro\song.opus and /HoMe/taro/x",
+                Some("Taro")
+            ),
+            Some(r"path C:\UsErS\~\song.opus and /HoMe/~/x".to_string())
+        );
+
+        drop(log);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

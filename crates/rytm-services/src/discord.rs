@@ -259,6 +259,7 @@ fn ensure_worker_started(shared: &Arc<WorkerShared>, guard: &mut WorkerState) {
 fn worker_loop(shared: Arc<WorkerShared>) {
     let mut conn: Option<imp::IpcStream> = None;
     let mut backoff = ReconnectBackoff::new();
+    let mut last_sent: Option<Activity> = None;
 
     loop {
         let (cmd, do_disconnect) = {
@@ -277,6 +278,7 @@ fn worker_loop(shared: Arc<WorkerShared>) {
 
         if do_disconnect {
             conn = None;
+            last_sent = None;
             backoff.reset();
         }
 
@@ -285,6 +287,7 @@ fn worker_loop(shared: Arc<WorkerShared>) {
                 &shared.client_id,
                 &mut conn,
                 &mut backoff,
+                &mut last_sent,
                 &activity,
                 &shared.shutdown_flag,
             );
@@ -296,21 +299,51 @@ fn process_update(
     client_id: &str,
     conn: &mut Option<imp::IpcStream>,
     backoff: &mut ReconnectBackoff,
+    last_sent: &mut Option<Activity>,
     activity: &Activity,
     shutdown: &AtomicBool,
 ) {
+    process_update_with(
+        conn,
+        backoff,
+        last_sent,
+        activity,
+        shutdown,
+        || imp::try_connect(client_id, shutdown),
+        |sock, act| imp::send_activity(sock, act, shutdown),
+    );
+}
+
+fn process_update_with<S, Connect, SendFn>(
+    conn: &mut Option<S>,
+    backoff: &mut ReconnectBackoff,
+    last_sent: &mut Option<Activity>,
+    activity: &Activity,
+    shutdown: &AtomicBool,
+    connect: Connect,
+    send: SendFn,
+) where
+    Connect: FnOnce() -> std::io::Result<S>,
+    SendFn: FnOnce(&mut S, &Activity) -> crate::error::Result<()>,
+{
     if shutdown.load(Ordering::Acquire) {
+        return;
+    }
+    if conn.is_some() && last_sent.as_ref() == Some(activity) {
+        tracing::trace!("discord rpc: skipping duplicate activity update");
         return;
     }
     let now = Instant::now();
     if conn.is_none() {
+        *last_sent = None;
         if !backoff.can_attempt(now) {
             tracing::trace!("discord rpc: skipping connect during backoff window");
             return;
         }
-        match imp::try_connect(client_id, shutdown) {
+        match connect() {
             Ok(sock) => {
                 *conn = Some(sock);
+                *last_sent = None;
                 backoff.reset();
             }
             Err(err) => {
@@ -323,11 +356,17 @@ fn process_update(
     }
 
     if let Some(sock) = conn.as_mut() {
-        if let Err(err) = imp::send_activity(sock, activity, shutdown) {
-            // Pipe/socket broke: drop it so the next update reconnects.
-            tracing::debug!(error = %err, "discord rpc: dropping connection after failure");
-            *conn = None;
-            backoff.reset();
+        match send(sock, activity) {
+            Ok(()) => {
+                *last_sent = Some(activity.clone());
+            }
+            Err(err) => {
+                // Pipe/socket broke: drop it so the next update reconnects.
+                tracing::debug!(error = %err, "discord rpc: dropping connection after failure");
+                *conn = None;
+                *last_sent = None;
+                backoff.reset();
+            }
         }
     }
 }
@@ -555,6 +594,35 @@ mod imp {
         Ok(())
     }
 
+    fn build_current_thread_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    }
+
+    fn try_open_pipe_on_rt(
+        rt: &tokio::runtime::Runtime,
+        pipe_name: &str,
+        client_id: &str,
+        timeout: Duration,
+        shutdown: &AtomicBool,
+    ) -> std::io::Result<NamedPipeClient> {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "discord ipc cancelled by shutdown",
+            ));
+        }
+        let mut pipe = rt.block_on(async { ClientOptions::new().open(pipe_name) })?;
+        rt.block_on(run_bounded(
+            timeout,
+            shutdown,
+            async_handshake(&mut pipe, client_id),
+        ))?;
+        Ok(pipe)
+    }
+
+    #[cfg(test)]
     pub(super) fn try_connect_pipe(
         pipe_name: &str,
         client_id: &str,
@@ -567,16 +635,50 @@ mod imp {
                 "discord ipc cancelled by shutdown",
             ));
         }
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let mut pipe = rt.block_on(async { ClientOptions::new().open(pipe_name) })?;
-        rt.block_on(run_bounded(
-            timeout,
-            shutdown,
-            async_handshake(&mut pipe, client_id),
-        ))?;
+        let rt = build_current_thread_runtime()?;
+        let pipe = try_open_pipe_on_rt(&rt, pipe_name, client_id, timeout, shutdown)?;
         Ok(IpcStream { rt, pipe })
+    }
+
+    pub(super) fn try_connect_candidates<I, S>(
+        candidates: I,
+        client_id: &str,
+        timeout: Duration,
+        shutdown: &AtomicBool,
+    ) -> std::io::Result<IpcStream>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "discord ipc cancelled by shutdown",
+            ));
+        }
+        let rt = build_current_thread_runtime()?;
+        let mut last_error = None;
+        for candidate in candidates {
+            if shutdown.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "discord ipc cancelled by shutdown",
+                ));
+            }
+            let pipe_name = candidate.as_ref();
+            match try_open_pipe_on_rt(&rt, pipe_name, client_id, timeout, shutdown) {
+                Ok(pipe) => return Ok(IpcStream { rt, pipe }),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => return Err(err),
+                Err(err) => {
+                    // Missing, busy, or unresponsive pipe: fall through to the next slot.
+                    tracing::trace!(pipe = %pipe_name, error = %err, "discord rpc pipe unavailable");
+                    last_error = Some(err);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "no discord ipc pipe found")
+        }))
     }
 
     /// Connect to a running Discord instance and complete the handshake within
@@ -585,28 +687,12 @@ mod imp {
         client_id: &str,
         shutdown: &AtomicBool,
     ) -> std::io::Result<IpcStream> {
-        let mut last_error = None;
-        for slot in 0..wire::PIPE_SLOTS {
-            if shutdown.load(Ordering::Acquire) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "discord ipc cancelled by shutdown",
-                ));
-            }
-            let pipe = format!(r"\\.\pipe\discord-ipc-{slot}");
-            match try_connect_pipe(&pipe, client_id, PIPE_HANDSHAKE_TIMEOUT, shutdown) {
-                Ok(stream) => return Ok(stream),
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => return Err(err),
-                Err(err) => {
-                    // Missing, busy, or unresponsive pipe: fall through to the next slot.
-                    tracing::trace!(pipe = %pipe, error = %err, "discord rpc pipe unavailable");
-                    last_error = Some(err);
-                }
-            }
-        }
-        Err(last_error.unwrap_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "no discord ipc pipe found")
-        }))
+        try_connect_candidates(
+            (0..wire::PIPE_SLOTS).map(|slot| format!(r"\\.\pipe\discord-ipc-{slot}")),
+            client_id,
+            PIPE_HANDSHAKE_TIMEOUT,
+            shutdown,
+        )
     }
 
     pub(super) fn send_activity_with_timeout(
@@ -1189,6 +1275,247 @@ mod tests {
         ok_handle.join().unwrap();
         rt.block_on(async {
             tokio::time::timeout(Duration::from_secs(3), ok_server)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn suppresses_duplicate_activities_and_resets_on_disconnect_or_error() {
+        use crate::error::ServiceError;
+
+        let mut conn: Option<u32> = None;
+        let mut backoff = ReconnectBackoff::new();
+        let mut last_sent: Option<Activity> = None;
+        let shutdown = AtomicBool::new(false);
+        let mut connects = 0usize;
+        let mut sends = 0usize;
+
+        let act_a = Activity {
+            details: Some("Track A".to_string()),
+            state: Some("Artist A".to_string()),
+            ..Activity::default()
+        };
+        let act_b = Activity {
+            details: Some("Track B".to_string()),
+            state: Some("Artist B".to_string()),
+            ..Activity::default()
+        };
+
+        process_update_with(
+            &mut conn,
+            &mut backoff,
+            &mut last_sent,
+            &act_a,
+            &shutdown,
+            || {
+                connects += 1;
+                Ok(1u32)
+            },
+            |_, _| {
+                sends += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(connects, 1);
+        assert_eq!(sends, 1);
+        assert_eq!(last_sent.as_ref(), Some(&act_a));
+
+        process_update_with(
+            &mut conn,
+            &mut backoff,
+            &mut last_sent,
+            &act_a,
+            &shutdown,
+            || {
+                connects += 1;
+                Ok(99u32)
+            },
+            |_, _| {
+                sends += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(connects, 1);
+        assert_eq!(sends, 1);
+
+        process_update_with(
+            &mut conn,
+            &mut backoff,
+            &mut last_sent,
+            &act_b,
+            &shutdown,
+            || {
+                connects += 1;
+                Ok(99u32)
+            },
+            |_, _| {
+                sends += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(connects, 1);
+        assert_eq!(sends, 2);
+        assert_eq!(last_sent.as_ref(), Some(&act_b));
+
+        conn = None;
+        last_sent = None;
+        backoff.reset();
+        process_update_with(
+            &mut conn,
+            &mut backoff,
+            &mut last_sent,
+            &act_b,
+            &shutdown,
+            || {
+                connects += 1;
+                Ok(2u32)
+            },
+            |_, _| {
+                sends += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(connects, 2);
+        assert_eq!(sends, 3);
+
+        process_update_with(
+            &mut conn,
+            &mut backoff,
+            &mut last_sent,
+            &act_a,
+            &shutdown,
+            || {
+                connects += 1;
+                Ok(99u32)
+            },
+            |_, _| {
+                sends += 1;
+                Err(ServiceError::Ipc("broken pipe".to_string()))
+            },
+        );
+        assert!(conn.is_none());
+        assert!(last_sent.is_none());
+        assert_eq!(connects, 2);
+        assert_eq!(sends, 4);
+
+        process_update_with(
+            &mut conn,
+            &mut backoff,
+            &mut last_sent,
+            &act_a,
+            &shutdown,
+            || {
+                connects += 1;
+                Ok(3u32)
+            },
+            |_, _| {
+                sends += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(connects, 3);
+        assert_eq!(sends, 5);
+        assert_eq!(last_sent.as_ref(), Some(&act_a));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_try_connect_candidates_reuses_single_runtime_across_failed_slots() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pid = std::process::id();
+        let missing_pipe = format!(r"\\.\pipe\rytm-discord-missing-{pid}");
+        let closed_pipe = format!(r"\\.\pipe\rytm-discord-closed-{pid}");
+        let valid_pipe = format!(r"\\.\pipe\rytm-discord-valid-{pid}");
+
+        let closed_name = closed_pipe.clone();
+        let (closed_ready_tx, closed_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let closed_server = rt.spawn(async move {
+            let mut server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&closed_name)
+                .unwrap();
+            let _ = closed_ready_tx.send(());
+            server.connect().await.unwrap();
+            let mut hdr = [0u8; 8];
+            server.read_exact(&mut hdr).await.unwrap();
+            let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len];
+            server.read_exact(&mut body).await.unwrap();
+            server
+                .write_all(&encode_frame(opcode::CLOSE, ""))
+                .await
+                .unwrap();
+            server.flush().await.unwrap();
+        });
+        rt.block_on(closed_ready_rx).unwrap();
+
+        let valid_name = valid_pipe.clone();
+        let (valid_ready_tx, valid_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let valid_server = rt.spawn(async move {
+            let mut server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&valid_name)
+                .unwrap();
+            let _ = valid_ready_tx.send(());
+            server.connect().await.unwrap();
+
+            let mut hdr = [0u8; 8];
+            server.read_exact(&mut hdr).await.unwrap();
+            let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len];
+            server.read_exact(&mut body).await.unwrap();
+            server
+                .write_all(&encode_frame(opcode::FRAME, r#"{"evt":"READY"}"#))
+                .await
+                .unwrap();
+            server.flush().await.unwrap();
+
+            server.read_exact(&mut hdr).await.unwrap();
+            let act_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+            let mut act_body = vec![0u8; act_len];
+            server.read_exact(&mut act_body).await.unwrap();
+            server
+                .write_all(&encode_frame(opcode::FRAME, r#"{"cmd":"SET_ACTIVITY"}"#))
+                .await
+                .unwrap();
+            server.flush().await.unwrap();
+        });
+        rt.block_on(valid_ready_rx).unwrap();
+
+        let client_handle = std::thread::spawn(move || {
+            let shutdown = AtomicBool::new(false);
+            let candidates = [missing_pipe, closed_pipe, valid_pipe];
+            let mut stream = imp::try_connect_candidates(
+                &candidates,
+                "win-multi-slot",
+                Duration::from_secs(2),
+                &shutdown,
+            )
+            .unwrap();
+            imp::send_activity_with_timeout(
+                &mut stream,
+                &Activity {
+                    details: Some("Reused Runtime".to_string()),
+                    ..Activity::default()
+                },
+                Duration::from_secs(2),
+                &shutdown,
+            )
+            .unwrap();
+        });
+        client_handle.join().unwrap();
+
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), closed_server)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), valid_server)
                 .await
                 .unwrap()
                 .unwrap();

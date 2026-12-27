@@ -123,6 +123,7 @@
       }
       if (node.dataset) {
         for (const [k, v] of Object.entries(node.dataset)) {
+          if (k === "aiRef") continue;
           if (matchesSensitivePattern(k) || matchesSensitivePattern(v)) return true;
         }
       }
@@ -174,23 +175,61 @@
     return `${clean.slice(0, maxLen - 1)}…`;
   }
 
-  function isElementVisible(el) {
-    if (!el || !el.isConnected || el.nodeType !== 1) return false;
+  const HIDDEN_ANCESTOR_SELECTOR = ".hidden, [hidden], .queue-drawer:not(.open), .rytm-ai-drawer:not(.open)";
+
+  function hasHiddenAncestorWalk(el) {
     let cur = el;
     while (cur && cur.nodeType === 1) {
-      if (cur.classList.contains("hidden") || cur.hasAttribute("hidden")) return false;
-      // Slide-over drawers hide via transform without display:none; skip closed drawers to avoid offscreen phantom refs.
-      if (cur.classList.contains("queue-drawer") && !cur.classList.contains("open")) return false;
-      if (cur.classList.contains("rytm-ai-drawer") && !cur.classList.contains("open")) return false;
-      const cs = window.getComputedStyle(cur);
-      if (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse") {
-        return false;
+      const cls = cur.classList;
+      if ((cls && cls.contains("hidden")) || (typeof cur.hasAttribute === "function" && cur.hasAttribute("hidden"))) {
+        return true;
       }
+      // Slide-over drawers hide via transform without display:none; skip closed drawers to avoid offscreen phantom refs.
+      if (cls && cls.contains("queue-drawer") && !cls.contains("open")) return true;
+      if (cls && cls.contains("rytm-ai-drawer") && !cls.contains("open")) return true;
+      if (cur === document.body || cur === document.documentElement) break;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function hasHiddenOrClosedAncestor(el) {
+    if (typeof el.closest === "function") {
+      try {
+        return Boolean(el.closest(HIDDEN_ANCESTOR_SELECTOR));
+      } catch (_) {}
+    }
+    return hasHiddenAncestorWalk(el);
+  }
+
+  function isCssNodeVisible(node, styleCache) {
+    if (styleCache && styleCache.has(node)) return styleCache.get(node);
+    const cs = window.getComputedStyle(node);
+    const visible = cs.display !== "none" && cs.visibility !== "hidden" && cs.visibility !== "collapse";
+    if (styleCache) styleCache.set(node, visible);
+    return visible;
+  }
+
+  function isElementVisibleInternal(el, styleCache) {
+    if (!el || !el.isConnected || el.nodeType !== 1) return false;
+    if (hasHiddenOrClosedAncestor(el)) return false;
+    if (typeof el.checkVisibility === "function") {
+      try {
+        if (!el.checkVisibility({ checkVisibilityCSS: true })) return false;
+      } catch (_) {}
+    }
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (!isCssNodeVisible(cur, styleCache)) return false;
       if (cur === document.body || cur === document.documentElement) break;
       cur = cur.parentElement;
     }
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
+  }
+
+  function isElementVisible(el) {
+    return isElementVisibleInternal(el, null);
   }
 
   function getAssociatedLabel(el) {
@@ -331,10 +370,8 @@
 
   function snapshot({ maxElements = 120 } = {}) {
     const limit = Math.max(1, Math.min(500, Number(maxElements) || 120));
-    document.querySelectorAll("[data-ai-ref]").forEach((el) => {
-      el.removeAttribute("data-ai-ref");
-    });
 
+    // Read pass: collect visible candidates, rects, labels, values, and text before mutating attributes.
     const wrapped = "[data-track-id], [data-row-track], [data-pl-open], [data-home-pl-open], [data-cloud-pl-open], [data-vid-id]";
     const snapshotPriority = (el) => {
       if (el.matches(".lyric-item")) return 2;
@@ -347,18 +384,18 @@
       .filter((el) => !(el.matches(".media-card-trigger, .track-row-trigger") && el.closest(wrapped)))
       .sort((a, b) => snapshotPriority(a) - snapshotPriority(b));
     const seen = new Set();
+    const styleCache = new Map();
     const elements = [];
+    const refTargets = [];
 
     for (const el of candidates) {
       if (elements.length >= limit) break;
       if (seen.has(el)) continue;
       seen.add(el);
-      if (!isElementVisible(el)) continue;
+      if (!isElementVisibleInternal(el, styleCache)) continue;
       if (isRestrictedSensitiveElement(el)) continue;
 
       const refNum = elements.length + 1;
-      el.setAttribute("data-ai-ref", String(refNum));
-
       const entry = {
         ref: refNum,
         tag: el.tagName.toLowerCase(),
@@ -375,15 +412,29 @@
       const checked = getElementChecked(el);
       if (checked !== undefined) entry.checked = checked;
 
+      refTargets.push(el);
       elements.push(entry);
     }
 
     const axis = readActiveAxis();
+    const view = readActiveView(axis);
+    const title = document.title || "UltraFastYT";
+    const nowPlaying = readNowPlaying();
+
+    // Write pass: clear stale refs and stamp new data-ai-ref attributes without interleaved layout reads.
+    const previousRefs = document.querySelectorAll("[data-ai-ref]");
+    for (let i = 0; i < previousRefs.length; i++) {
+      previousRefs[i].removeAttribute("data-ai-ref");
+    }
+    for (let i = 0; i < refTargets.length; i++) {
+      refTargets[i].setAttribute("data-ai-ref", String(i + 1));
+    }
+
     return {
       axis,
-      view: readActiveView(axis),
-      title: document.title || "UltraFastYT",
-      nowPlaying: readNowPlaying(),
+      view,
+      title,
+      nowPlaying,
       elements
     };
   }

@@ -264,8 +264,8 @@ impl BiquadCoeffs {
     }
 }
 
-/// A single biquad section (RBJ Audio EQ Cookbook, direct form I) with per-channel
-/// state, kept in `f64` for numerical stability of low-frequency sections.
+/// A single biquad section (RBJ Audio EQ Cookbook, transposed direct form II)
+/// with per-channel state, kept in `f64` for numerical stability of low-frequency sections.
 #[derive(Debug, Clone)]
 pub struct BiquadFilter {
     coeffs: BiquadCoeffs,
@@ -273,10 +273,8 @@ pub struct BiquadFilter {
     delta_coeffs: BiquadCoeffs,
     ramp_remaining: usize,
     has_processed: bool,
-    x1: f64,
-    x2: f64,
-    y1: f64,
-    y2: f64,
+    z1: f64,
+    z2: f64,
 }
 
 impl Default for BiquadFilter {
@@ -300,10 +298,8 @@ impl BiquadFilter {
             },
             ramp_remaining: 0,
             has_processed: false,
-            x1: 0.0,
-            x2: 0.0,
-            y1: 0.0,
-            y2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
         }
     }
 
@@ -372,12 +368,19 @@ impl BiquadFilter {
 
     /// Clear filter state (on seek / restart).
     pub fn reset(&mut self) {
-        self.x1 = 0.0;
-        self.x2 = 0.0;
-        self.y1 = 0.0;
-        self.y2 = 0.0;
+        self.z1 = 0.0;
+        self.z2 = 0.0;
         self.has_processed = false;
         self.snap_coeffs(self.target_coeffs);
+    }
+
+    #[inline]
+    fn is_settled_silent(&self) -> bool {
+        self.ramp_remaining == 0
+            && self.coeffs == BiquadCoeffs::IDENTITY
+            && self.target_coeffs == BiquadCoeffs::IDENTITY
+            && self.z1.abs() <= 1e-12
+            && self.z2.abs() <= 1e-12
     }
 
     /// Process one `f64` sample in place without intermediate `f32` quantization.
@@ -398,18 +401,21 @@ impl BiquadFilter {
         }
         self.has_processed = true;
         let b = &self.coeffs;
-        let y = b.b0 * x + b.b1 * self.x1 + b.b2 * self.x2 - b.a1 * self.y1 - b.a2 * self.y2;
+        let y = b.b0 * x + self.z1;
         if !y.is_finite() {
-            self.x1 = 0.0;
-            self.x2 = 0.0;
-            self.y1 = 0.0;
-            self.y2 = 0.0;
+            self.z1 = 0.0;
+            self.z2 = 0.0;
             return 0.0;
         }
-        self.x2 = self.x1;
-        self.x1 = x;
-        self.y2 = self.y1;
-        self.y1 = y;
+        let next_z1 = b.b1 * x - b.a1 * y + self.z2;
+        let next_z2 = b.b2 * x - b.a2 * y;
+        if next_z1.is_finite() && next_z2.is_finite() {
+            self.z1 = next_z1;
+            self.z2 = next_z2;
+        } else {
+            self.z1 = 0.0;
+            self.z2 = 0.0;
+        }
         y
     }
 
@@ -942,6 +948,8 @@ pub struct EqProcessor {
     pure_direct: bool,
     bands_db: [f32; 10],
     bass_boost: f32,
+    band_gain_active: u16,
+    shelf_gain_active: bool,
     loudness_norm: bool,
     auto_headroom: bool,
     auto_headroom_gain: f64,
@@ -988,6 +996,8 @@ impl EqProcessor {
             pure_direct: false,
             bands_db: [0.0; 10],
             bass_boost: 0.0,
+            band_gain_active: 0,
+            shelf_gain_active: false,
             loudness_norm: false,
             auto_headroom: true,
             auto_headroom_gain: 1.0,
@@ -1200,6 +1210,7 @@ impl EqProcessor {
             self.auto_headroom_gain =
                 compute_auto_headroom_gain(&self.bands[0], &self.shelf[0], self.sample_rate);
         }
+        self.refresh_gain_activity_masks();
 
         let target_headroom = if self.auto_headroom {
             self.auto_headroom_gain
@@ -1254,6 +1265,40 @@ impl EqProcessor {
         self.headroom_ramp.snap(target_headroom);
         self.loudness_mix
             .snap(if self.loudness_norm { 1.0 } else { 0.0 });
+        self.refresh_gain_activity_masks();
+    }
+
+    fn refresh_gain_activity_masks(&mut self) {
+        let mut mask = 0_u16;
+        for (i, &gain_db) in self.bands_db.iter().enumerate() {
+            if gain_db.is_finite() && gain_db.abs() > 1e-4 {
+                mask |= 1_u16 << i;
+            }
+        }
+        self.band_gain_active = mask;
+        self.shelf_gain_active = self.bass_boost.is_finite() && self.bass_boost.abs() > 1e-4;
+    }
+
+    #[inline]
+    fn active_bands_mask(&self) -> u16 {
+        let mut active_bands_mask: u16 = 0;
+        for i in 0..EQ_FREQUENCIES_HZ.len() {
+            let bit = 1_u16 << i;
+            if (self.band_gain_active & bit) != 0
+                || !self.bands[0][i].is_settled_silent()
+                || !self.bands[1][i].is_settled_silent()
+            {
+                active_bands_mask |= bit;
+            }
+        }
+        active_bands_mask
+    }
+
+    #[inline]
+    fn is_shelf_active(&self) -> bool {
+        self.shelf_gain_active
+            || !self.shelf[0].is_settled_silent()
+            || !self.shelf[1].is_settled_silent()
     }
 
     /// Process an interleaved stereo buffer in place.
@@ -1266,7 +1311,15 @@ impl EqProcessor {
             return;
         }
 
-        self.has_processed_audio = true;
+        if !self.has_processed_audio {
+            self.has_processed_audio = true;
+            for ch in 0..2 {
+                for filter in self.bands[ch].iter_mut() {
+                    filter.has_processed = true;
+                }
+                self.shelf[ch].has_processed = true;
+            }
+        }
         for chunk in interleaved[..even_samples].chunks_mut(MAX_DSP_BLOCK_FRAMES * 2) {
             self.process_block(chunk.as_chunks_mut::<2>().0);
         }
@@ -1274,6 +1327,8 @@ impl EqProcessor {
 
     fn process_block(&mut self, interleaved: &mut [[f32; 2]]) {
         let has_static = self.track_loudness_lkfs.is_some();
+        let active_bands_mask = self.active_bands_mask();
+        let shelf_active = self.is_shelf_active();
         let work = &mut self.work_f64[..interleaved.len()];
 
         for (&[in_l, in_r], filtered) in interleaved.iter().zip(work.iter_mut()) {
@@ -1313,14 +1368,19 @@ impl EqProcessor {
             let headroom = self.headroom_ramp.next();
             l *= headroom;
             r *= headroom;
-            for filter in self.bands[0].iter_mut() {
-                l = filter.process_f64(l);
+            if active_bands_mask != 0 {
+                let mut mask = active_bands_mask;
+                while mask != 0 {
+                    let idx = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    l = self.bands[0][idx].process_f64(l);
+                    r = self.bands[1][idx].process_f64(r);
+                }
             }
-            for filter in self.bands[1].iter_mut() {
-                r = filter.process_f64(r);
+            if shelf_active {
+                l = self.shelf[0].process_f64(l);
+                r = self.shelf[1].process_f64(r);
             }
-            l = self.shelf[0].process_f64(l);
-            r = self.shelf[1].process_f64(r);
 
             // 3. Bauer headphone crossfeed.
             let (cl, cr) = self.crossfeed.process_stereo(l, r);
@@ -2441,5 +2501,188 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn process_block_unconditional_10band_f64(
+        proc: &mut EqProcessor,
+        interleaved: &[[f32; 2]],
+    ) -> Vec<[f64; 2]> {
+        if !proc.has_processed_audio {
+            proc.has_processed_audio = true;
+            for ch in 0..2 {
+                for filter in proc.bands[ch].iter_mut() {
+                    filter.has_processed = true;
+                }
+                proc.shelf[ch].has_processed = true;
+            }
+        }
+        let has_static = proc.track_loudness_lkfs.is_some();
+        let mut out = Vec::with_capacity(interleaved.len());
+        for &[in_l, in_r] in interleaved {
+            let mut l = proc.dc_blocker[0].process(if in_l.is_finite() {
+                f64::from(in_l)
+            } else {
+                0.0
+            });
+            let mut r = proc.dc_blocker[1].process(if in_r.is_finite() {
+                f64::from(in_r)
+            } else {
+                0.0
+            });
+            if proc.loudness_norm || proc.loudness_mix.is_active() {
+                let raw_gain = if has_static {
+                    proc.static_gain.next()
+                } else {
+                    let kl = proc.k_weight[0].process(l);
+                    let kr = proc.k_weight[1].process(r);
+                    let p = 0.5 * (kl * kl + kr * kr);
+                    proc.rms_env += proc.rms_window * (p - proc.rms_env);
+                    let target_gain =
+                        (TARGET_RMS / proc.rms_env.max(RMS_FLOOR).sqrt()).clamp(GAIN_MIN, GAIN_MAX);
+                    let gcoef = if target_gain > proc.gain_env {
+                        proc.gain_attack
+                    } else {
+                        proc.gain_release
+                    };
+                    proc.gain_env += gcoef * (target_gain - proc.gain_env);
+                    proc.static_gain.snap(proc.gain_env);
+                    proc.gain_env
+                };
+                let mix = proc.loudness_mix.next();
+                let g = 1.0 + mix * (raw_gain - 1.0);
+                l *= g;
+                r *= g;
+            }
+            let headroom = proc.headroom_ramp.next();
+            l *= headroom;
+            r *= headroom;
+            for filter in proc.bands[0].iter_mut() {
+                l = filter.process_f64(l);
+            }
+            for filter in proc.bands[1].iter_mut() {
+                r = filter.process_f64(r);
+            }
+            l = proc.shelf[0].process_f64(l);
+            r = proc.shelf[1].process_f64(r);
+            let (cl, cr) = proc.crossfeed.process_stereo(l, r);
+            out.push([cl, cr]);
+        }
+        out
+    }
+
+    #[test]
+    fn flat_band_and_shelf_bypass_matches_full_evaluation_and_settles_after_ringout() {
+        let block_frames = 64_usize;
+        let total_blocks = 56_usize;
+        let total_frames = block_frames * total_blocks;
+        let signal: Vec<f32> = (0..total_frames)
+            .flat_map(|i| {
+                let t = i as f64 / f64::from(SR);
+                let l = 0.18 * (std::f64::consts::TAU * 55.0 * t).sin()
+                    + 0.15 * (std::f64::consts::TAU * 440.0 * t).cos()
+                    + 0.10 * (std::f64::consts::TAU * 3_200.0 * t).sin();
+                let r = 0.16 * (std::f64::consts::TAU * 62.0 * t).cos()
+                    - 0.14 * (std::f64::consts::TAU * 880.0 * t).sin()
+                    + 0.09 * (std::f64::consts::TAU * 4_500.0 * t).cos();
+                [l as f32, r as f32]
+            })
+            .collect();
+
+        let mut eq = settings([0.0; 10], 0.0, false);
+        eq.auto_headroom = true;
+        eq.true_peak_limiter = false;
+        eq.crossfeed = "default".into();
+
+        let mut opt = EqProcessor::new(SR);
+        let mut full = EqProcessor::new(SR);
+        opt.apply_settings(&eq);
+        full.apply_settings(&eq);
+
+        assert_eq!(opt.band_gain_active, 0);
+        assert!(!opt.shelf_gain_active);
+        assert_eq!(opt.active_bands_mask(), 0);
+        assert!(!opt.is_shelf_active());
+
+        let mut prev_out = None::<[f64; 2]>;
+        let mut saw_ringout_active = false;
+        let mut settled_block = None::<usize>;
+
+        for b in 0..total_blocks {
+            if b == 8 {
+                eq.bands_db[1] = 7.5;
+                eq.bands_db[6] = -6.5;
+                eq.bass_boost = 5.0;
+                opt.apply_settings(&eq);
+                full.apply_settings(&eq);
+                let expected_mask = (1_u16 << 1) | (1_u16 << 6);
+                assert_eq!(opt.band_gain_active, expected_mask);
+                assert!(opt.shelf_gain_active);
+                assert_eq!(opt.active_bands_mask(), expected_mask);
+                assert!(opt.is_shelf_active());
+            } else if b == 24 {
+                eq.bands_db = [0.0; 10];
+                eq.bass_boost = 0.0;
+                opt.apply_settings(&eq);
+                full.apply_settings(&eq);
+                assert_eq!(opt.band_gain_active, 0);
+                assert!(!opt.shelf_gain_active);
+                assert_eq!(opt.active_bands_mask(), (1_u16 << 1) | (1_u16 << 6));
+                assert!(opt.is_shelf_active());
+            } else if b == 44 {
+                assert!(
+                    settled_block.is_some(),
+                    "active->flat transition never settled into bypass during live playback"
+                );
+                assert_eq!(opt.active_bands_mask(), 0);
+                assert!(!opt.is_shelf_active());
+                eq.bands_db[3] = 6.0;
+                opt.apply_settings(&eq);
+                full.apply_settings(&eq);
+                assert_eq!(opt.active_bands_mask(), 1_u16 << 3);
+            }
+
+            if (24..44).contains(&b) {
+                if opt.active_bands_mask() != 0 || opt.is_shelf_active() {
+                    saw_ringout_active = true;
+                } else if settled_block.is_none() {
+                    settled_block = Some(b);
+                    for ch in 0..2 {
+                        for filter in &opt.bands[ch] {
+                            assert!(filter.is_settled_silent());
+                        }
+                        assert!(opt.shelf[ch].is_settled_silent());
+                    }
+                }
+            }
+
+            let start = b * block_frames * 2;
+            let end = start + block_frames * 2;
+            let mut opt_chunk = signal[start..end].to_vec();
+            let ref_frames =
+                process_block_unconditional_10band_f64(&mut full, opt_chunk.as_chunks::<2>().0);
+            opt.process(&mut opt_chunk);
+            let opt_f64 = &opt.work_f64[..block_frames];
+
+            for (f, (got, want)) in opt_f64.iter().zip(ref_frames.iter()).enumerate() {
+                let diff_l = (got[0] - want[0]).abs();
+                let diff_r = (got[1] - want[1]).abs();
+                assert!(
+                    diff_l < 1e-12 && diff_r < 1e-12,
+                    "block={b} frame={f}: opt={got:?} vs full={want:?} (diff_l={diff_l:e}, diff_r={diff_r:e})"
+                );
+                if let Some(prev) = prev_out {
+                    let step_l = (got[0] - prev[0]).abs();
+                    let step_r = (got[1] - prev[1]).abs();
+                    assert!(
+                        step_l < 0.15 && step_r < 0.15,
+                        "click discontinuity at block={b} frame={f}: step_l={step_l}, step_r={step_r}"
+                    );
+                }
+                prev_out = Some(*got);
+            }
+        }
+
+        assert!(saw_ringout_active);
+        assert!(settled_block.is_some());
     }
 }

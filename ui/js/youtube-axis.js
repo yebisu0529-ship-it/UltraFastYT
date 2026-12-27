@@ -999,6 +999,7 @@
       this.hasPlayed = false;
       this.timeRemaining = false;
       this.volumeWheelRemainder = 0;
+      this.resetHudCache();
 
       this.feedback = new PlayerFeedback(() => this.root);
       const hold = { startHold: () => this.startHold(), endHold: (state) => this.endHold(state) };
@@ -1018,9 +1019,32 @@
       return Boolean(this.root && !this.root.classList.contains("hidden"));
     }
 
+    resetHudCache() {
+      this._hudCache = {
+        scrubberEl: null,
+        bufEl: null,
+        captionEl: null,
+        progressPct: null,
+        ariaNow: null,
+        ariaText: null,
+        timeText: null,
+        stampText: null,
+        bufWidth: null,
+        chapterTitle: null,
+        chapterAria: null,
+        chapterHidden: null,
+        railIdx: null,
+        railCount: -1,
+        popoverIdx: null,
+        captionText: null,
+        captionHidden: null
+      };
+    }
+
     mount(root, hooks = {}) {
       this.root = root;
       this.hooks = hooks || {};
+      this.resetHudCache();
       this.bindApiEventsOnce();
       this.renderShell();
     }
@@ -3521,19 +3545,25 @@
         this.syncTalkTranslate(posMs);
       }
       if (!overlay) return;
-      if (!this.captions.enabled || !this.captions.cues.length) {
-        overlay.classList.add("hidden");
-        overlay.textContent = "";
-        return;
+      const cache = this._hudCache;
+      if (cache.captionEl !== overlay) {
+        cache.captionEl = overlay;
+        cache.captionText = null;
+        cache.captionHidden = null;
       }
-      const cue = this.captions.cues.find((c) => posMs >= c.startMs && posMs <= c.endMs);
-      if (!cue) {
-        overlay.classList.add("hidden");
-        overlay.textContent = "";
-        return;
+      const cue = (this.captions.enabled && this.captions.cues.length)
+        ? this.captions.cues.find((c) => posMs >= c.startMs && posMs <= c.endMs)
+        : null;
+      const nextText = cue ? cue.text : "";
+      const nextHidden = !cue;
+      if (cache.captionText !== nextText) {
+        cache.captionText = nextText;
+        overlay.textContent = nextText;
       }
-      overlay.textContent = cue.text;
-      overlay.classList.remove("hidden");
+      if (cache.captionHidden !== nextHidden) {
+        cache.captionHidden = nextHidden;
+        overlay.classList.toggle("hidden", nextHidden);
+      }
     }
 
     checkSponsorBlock(posMs) {
@@ -4269,6 +4299,7 @@
       }
 
       const searchLabel = tr("yt_search_placeholder", "Search YouTube videos or paste URL...");
+      this.resetHudCache();
       this.root.innerHTML = `
         <div class="yt-axis">
           <div class="yt-topbar">
@@ -4330,6 +4361,7 @@
     }
 
     refreshShellI18n() {
+      this.resetHudCache();
       const searchInput = this.root.querySelector("#ytSearchInput");
       const searchLabel = this.root.querySelector('label[for="ytSearchInput"]');
       if (searchInput && searchLabel) {
@@ -4379,6 +4411,7 @@
         if (this.currentVideo) {
           this.ensureCinemaDom();
         } else {
+          this.resetHudCache();
           cinemaWrap.innerHTML = `<div class="section-sub" style="padding:30px">${escapeHtml(tr("yt_empty_cinema", "Choose any video from Home or Search to launch Cinema."))}</div>`;
         }
         return;
@@ -4558,6 +4591,7 @@
         </div>
       `;
 
+      this.resetHudCache();
       this.videoElRef = container.querySelector("#ytVideoEl");
       this.bindCinemaEvents();
       this.syncControlLabels();
@@ -4678,6 +4712,11 @@
 
       const rail = this.root.querySelector("#ytChapterRail");
       const chapters = Array.isArray(v.chapters) ? v.chapters : [];
+      this._hudCache.railIdx = null;
+      this._hudCache.railCount = -1;
+      this._hudCache.chapterTitle = null;
+      this._hudCache.chapterAria = null;
+      this._hudCache.chapterHidden = null;
       if (rail) {
         if (!chapters.length) {
           rail.classList.add("hidden");
@@ -4973,9 +5012,17 @@
             const fill = this.root.querySelector("#ytScrubFill");
             const thumb = this.root.querySelector("#ytScrubThumb");
             const timeEl = this.root.querySelector("#ytTimeDisplay");
-            if (fill) fill.style.width = `${ratio * 100}%`;
-            if (thumb) thumb.style.left = `${ratio * 100}%`;
-            if (timeEl) timeEl.textContent = `${fmtTime(targetMs)} / ${fmtTime(dur)}`;
+            const scrubPct = `${ratio * 100}%`;
+            const scrubTime = `${fmtTime(targetMs)} / ${fmtTime(dur)}`;
+            if (this._hudCache.progressPct !== scrubPct) {
+              this._hudCache.progressPct = scrubPct;
+              if (fill) fill.style.width = scrubPct;
+              if (thumb) thumb.style.left = scrubPct;
+            }
+            if (timeEl && this._hudCache.timeText !== scrubTime) {
+              this._hudCache.timeText = scrubTime;
+              timeEl.textContent = scrubTime;
+            }
           }
         };
 
@@ -4992,8 +5039,13 @@
           this.scrubbing = false;
           scrubber.classList.remove("dragging");
           try { scrubber.releasePointerCapture(e.pointerId); } catch (_) {}
+          this._hudCache.progressPct = null;
+          this._hudCache.timeText = null;
+          this._hudCache.ariaNow = null;
+          this._hudCache.ariaText = null;
           const dur = this.getDurationMs();
           if (dur > 0) this.seekToMs(computeRatio(e.clientX) * dur);
+          else this.updateTimelineHud();
           this.wakePlayerControls();
         };
         scrubber.addEventListener("pointerup", commitScrub);
@@ -5713,8 +5765,16 @@
       const bufEl = this.root?.querySelector("#ytScrubBuf");
       const videoEl = this.getVideoEl();
       if (!bufEl) return;
+      if (this._hudCache.bufEl !== bufEl) {
+        this._hudCache.bufEl = bufEl;
+        this._hudCache.bufWidth = null;
+      }
       if (RYTM.api.previewMode || !videoEl || !videoEl.buffered || !videoEl.buffered.length) {
-        bufEl.style.width = RYTM.api.previewMode ? "100%" : "0%";
+        const nextWidth = RYTM.api.previewMode ? "100%" : "0%";
+        if (this._hudCache.bufWidth !== nextWidth) {
+          this._hudCache.bufWidth = nextWidth;
+          bufEl.style.width = nextWidth;
+        }
         return;
       }
       const durSec = Number.isFinite(videoEl.duration) && videoEl.duration > 0
@@ -5732,52 +5792,112 @@
         }
         if (e > bufEnd) bufEnd = e;
       }
-      bufEl.style.width = `${Math.max(0, Math.min(100, (bufEnd / durSec) * 100))}%`;
+      const nextWidth = `${Math.max(0, Math.min(100, (bufEnd / durSec) * 100))}%`;
+      if (this._hudCache.bufWidth !== nextWidth) {
+        this._hudCache.bufWidth = nextWidth;
+        bufEl.style.width = nextWidth;
+      }
     }
 
     updateTimelineHud() {
       const v = this.currentVideo;
       if (!v) return;
+      const scrubber = this.root?.querySelector("#ytScrubber") || null;
+      if (scrubber !== this._hudCache.scrubberEl) {
+        this.resetHudCache();
+        this._hudCache.scrubberEl = scrubber;
+      }
+      const cache = this._hudCache;
       const posMs = this.getCurrentPositionMs();
       const dur = this.getDurationMs() || 1;
       const pct = Math.max(0, Math.min(100, (posMs / dur) * 100));
+      const curTimeStr = fmtTime(posMs);
+      const durTimeStr = fmtTime(dur);
 
       if (!this.scrubbing) {
-        const fill = this.root?.querySelector("#ytScrubFill");
-        const thumb = this.root?.querySelector("#ytScrubThumb");
-        const scrubber = this.root?.querySelector("#ytScrubber");
-        const timeEl = this.root?.querySelector("#ytTimeDisplay");
-        if (fill) fill.style.width = `${pct}%`;
-        if (thumb) thumb.style.left = `${pct}%`;
+        const pctStr = `${pct}%`;
+        if (cache.progressPct !== pctStr) {
+          const fill = this.root?.querySelector("#ytScrubFill");
+          const thumb = this.root?.querySelector("#ytScrubThumb");
+          if (fill) fill.style.width = pctStr;
+          if (thumb) thumb.style.left = pctStr;
+          if (fill || thumb) cache.progressPct = pctStr;
+        }
         if (scrubber) {
-          scrubber.setAttribute("aria-valuenow", String(Math.round(pct)));
-          scrubber.setAttribute("aria-valuetext", `${fmtTime(posMs)} / ${fmtTime(dur)}`);
+          const ariaNow = String(Math.round(pct));
+          const ariaText = `${curTimeStr} / ${durTimeStr}`;
+          if (cache.ariaNow !== ariaNow) {
+            cache.ariaNow = ariaNow;
+            scrubber.setAttribute("aria-valuenow", ariaNow);
+          }
+          if (cache.ariaText !== ariaText) {
+            cache.ariaText = ariaText;
+            scrubber.setAttribute("aria-valuetext", ariaText);
+          }
         }
         // Clicking the time toggles elapsed and remaining ("-49:43 / 1:00:06"), as on YouTube.
-        const shown = this.timeRemaining && !this.isLive() ? `-${fmtTime(Math.max(0, dur - posMs))}` : fmtTime(posMs);
-        if (timeEl) timeEl.textContent = `${shown} / ${fmtTime(dur)}`;
+        const shown = this.timeRemaining && !this.isLive() ? `-${fmtTime(Math.max(0, dur - posMs))}` : curTimeStr;
+        const timeText = `${shown} / ${durTimeStr}`;
+        if (cache.timeText !== timeText) {
+          const timeEl = this.root?.querySelector("#ytTimeDisplay");
+          if (timeEl) {
+            timeEl.textContent = timeText;
+            cache.timeText = timeText;
+          }
+        }
       }
 
-      const stampEl = this.root?.querySelector("#ytHandoffStamp");
-      if (stampEl) stampEl.textContent = fmtTime(posMs);
+      if (cache.stampText !== curTimeStr) {
+        const stampEl = this.root?.querySelector("#ytHandoffStamp");
+        if (stampEl) {
+          stampEl.textContent = curTimeStr;
+          cache.stampText = curTimeStr;
+        }
+      }
 
       const chapters = v.chapters || [];
-      const activeIdx = this.activeChapterIndex(posMs);
+      const activeIdx = chapters.length ? this.activeChapterIndex(posMs) : -1;
       const chBadge = this.root?.querySelector("#ytCurrentChapter");
       if (chBadge) {
         const label = tr("yt_chapters", "Chapters");
         const title = chapters[activeIdx]?.title || label;
-        if (chBadge.textContent !== title) chBadge.textContent = title;
-        chBadge.setAttribute("aria-label", `${label} · ${title}`);
-        chBadge.title = title;
-        chBadge.classList.toggle("hidden", !chapters.length);
+        const ariaLabel = `${label} · ${title}`;
+        const isHidden = !chapters.length;
+        if (cache.chapterTitle !== title) {
+          cache.chapterTitle = title;
+          if (chBadge.textContent !== title) chBadge.textContent = title;
+          chBadge.title = title;
+        }
+        if (cache.chapterAria !== ariaLabel) {
+          cache.chapterAria = ariaLabel;
+          chBadge.setAttribute("aria-label", ariaLabel);
+        }
+        if (cache.chapterHidden !== isHidden) {
+          cache.chapterHidden = isHidden;
+          chBadge.classList.toggle("hidden", isHidden);
+        }
       }
-      this.root?.querySelectorAll("#ytChapterRail .chapter-pill").forEach((pill, i) => {
-        pill.classList.toggle("active", i === activeIdx);
-      });
-      if (this.chaptersOpen) this.root?.querySelectorAll("#ytChaptersPopover [data-yt-chapter]").forEach((button, index) => {
-        button.setAttribute("aria-current", String(index === activeIdx));
-      });
+      if (cache.railIdx !== activeIdx || cache.railCount !== chapters.length) {
+        const pills = this.root?.querySelectorAll("#ytChapterRail .chapter-pill");
+        if (pills) {
+          pills.forEach((pill, i) => {
+            pill.classList.toggle("active", i === activeIdx);
+          });
+          cache.railIdx = activeIdx;
+          cache.railCount = chapters.length;
+        }
+      }
+      if (this.chaptersOpen && cache.popoverIdx !== activeIdx) {
+        const popBtns = this.root?.querySelectorAll("#ytChaptersPopover [data-yt-chapter]");
+        if (popBtns) {
+          popBtns.forEach((button, index) => {
+            button.setAttribute("aria-current", String(index === activeIdx));
+          });
+          cache.popoverIdx = activeIdx;
+        }
+      } else if (!this.chaptersOpen) {
+        cache.popoverIdx = null;
+      }
 
       this.renderCaptionCue(posMs);
       this.saveCurrentProgress(false);

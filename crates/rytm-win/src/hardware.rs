@@ -139,6 +139,66 @@ fn parse_nvidia_smi_csv(output: &str, has_compute_cap: bool) -> Vec<DetectedGpu>
 }
 
 #[cfg(any(test, windows))]
+fn classify_gpu_vendor(name: &str) -> GpuVendor {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("nvidia") {
+        GpuVendor::Nvidia
+    } else if lower.contains("amd") || lower.contains("radeon") {
+        GpuVendor::Amd
+    } else if lower.contains("intel") {
+        GpuVendor::Intel
+    } else {
+        GpuVendor::Other
+    }
+}
+
+#[cfg(any(test, windows))]
+fn is_ignored_windows_display_adapter(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("microsoft basic display")
+        || lower.contains("microsoft basic render")
+        || lower.contains("microsoft remote display")
+        || lower.contains("microsoft hyper-v video")
+        || lower.contains("microsoft indirect display")
+}
+
+#[cfg(any(test, windows))]
+fn build_registry_gpus<I>(entries: I) -> Vec<DetectedGpu>
+where
+    I: IntoIterator<Item = (String, Option<u64>)>,
+{
+    let mut gpus: Vec<DetectedGpu> = Vec::new();
+    for (raw_name, vram_bytes) in entries {
+        let trimmed = raw_name.trim();
+        if is_ignored_windows_display_adapter(trimmed) {
+            continue;
+        }
+        let name = trimmed.to_owned();
+        let vram_mb = vram_bytes
+            .filter(|&bytes| bytes >= MIB)
+            .map(|bytes| bytes / MIB);
+        if gpus
+            .iter()
+            .any(|gpu| gpu.name == name && gpu.vram_mb == vram_mb)
+        {
+            continue;
+        }
+        let vendor = classify_gpu_vendor(&name);
+        gpus.push(DetectedGpu {
+            name,
+            vendor,
+            vram_mb,
+            compute_capability: None,
+        });
+    }
+    gpus
+}
+
+#[cfg(any(test, windows))]
 fn parse_win_video_controller_json(output: &str) -> Vec<DetectedGpu> {
     use serde::Deserialize;
 
@@ -166,16 +226,7 @@ fn parse_win_video_controller_json(output: &str) -> Vec<DetectedGpu> {
         .into_iter()
         .filter_map(|controller| {
             let name = controller.name.filter(|name| !name.trim().is_empty())?;
-            let lower = name.to_ascii_lowercase();
-            let vendor = if lower.contains("nvidia") {
-                GpuVendor::Nvidia
-            } else if lower.contains("amd") || lower.contains("radeon") {
-                GpuVendor::Amd
-            } else if lower.contains("intel") {
-                GpuVendor::Intel
-            } else {
-                GpuVendor::Other
-            };
+            let vendor = classify_gpu_vendor(&name);
             Some(DetectedGpu {
                 name,
                 vendor,
@@ -229,7 +280,17 @@ fn parse_cpuinfo_brand(output: &str) -> Option<String> {
 #[cfg(windows)]
 mod platform {
     use super::*;
+    use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
+
+    // Predefined HKEY constants sign-extend from 32-bit LONG to pointer width in Win32 ABI.
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_RT_REG_BINARY: u32 = 0x0000_0008;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    const RRF_RT_REG_QWORD: u32 = 0x0000_0040;
+    const RRF_SUBKEY_WOW6464KEY: u32 = 0x0001_0000;
+    const ERROR_MORE_DATA: i32 = 234;
 
     #[repr(C)]
     #[derive(Default)]
@@ -254,6 +315,132 @@ mod platform {
             total: *mut u64,
             free: *mut u64,
         ) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    fn encode_wide_nul(text: &str) -> Option<Vec<u16>> {
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.contains(&0) {
+            return None;
+        }
+        wide.push(0);
+        Some(wide)
+    }
+
+    fn decode_reg_utf16(buf: &[u16], byte_len: u32) -> Option<String> {
+        let units = ((byte_len as usize) / std::mem::size_of::<u16>()).min(buf.len());
+        let slice = &buf[..units];
+        let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let text = String::from_utf16_lossy(&slice[..nul_pos]);
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    pub(super) fn reg_read_sz(subkey: &str, value: &str) -> Option<String> {
+        let wide_subkey = encode_wide_nul(subkey)?;
+        let wide_value = encode_wide_nul(value)?;
+        let flags = RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY;
+
+        let mut stack_buf = [0u16; 256];
+        let mut byte_len = (stack_buf.len() * std::mem::size_of::<u16>()) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                wide_subkey.as_ptr(),
+                wide_value.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                stack_buf.as_mut_ptr().cast::<c_void>(),
+                &mut byte_len,
+            )
+        };
+        if status == 0 {
+            return decode_reg_utf16(&stack_buf, byte_len);
+        }
+        if status != ERROR_MORE_DATA || byte_len == 0 || byte_len > 64 * 1024 {
+            return None;
+        }
+        let u16_cap = (byte_len as usize).div_ceil(std::mem::size_of::<u16>()) + 1;
+        let mut heap_buf = vec![0u16; u16_cap];
+        let mut retry_bytes = (heap_buf.len() * std::mem::size_of::<u16>()) as u32;
+        let retry = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                wide_subkey.as_ptr(),
+                wide_value.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                heap_buf.as_mut_ptr().cast::<c_void>(),
+                &mut retry_bytes,
+            )
+        };
+        (retry == 0)
+            .then(|| decode_reg_utf16(&heap_buf, retry_bytes))
+            .flatten()
+    }
+
+    pub(super) fn reg_read_u64(subkey: &str, value: &str) -> Option<u64> {
+        let wide_subkey = encode_wide_nul(subkey)?;
+        let wide_value = encode_wide_nul(value)?;
+
+        // Display drivers store qwMemorySize/MemorySize as either REG_QWORD/REG_DWORD or REG_BINARY.
+        let mut qword = 0u64;
+        let mut qword_bytes = std::mem::size_of::<u64>() as u32;
+        let qword_status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                wide_subkey.as_ptr(),
+                wide_value.as_ptr(),
+                RRF_RT_REG_QWORD | RRF_RT_REG_BINARY | RRF_SUBKEY_WOW6464KEY,
+                std::ptr::null_mut(),
+                (&raw mut qword).cast::<c_void>(),
+                &mut qword_bytes,
+            )
+        };
+        if qword_status == 0 && qword_bytes == std::mem::size_of::<u64>() as u32 {
+            return Some(qword);
+        }
+
+        let mut dword = 0u32;
+        let mut dword_bytes = std::mem::size_of::<u32>() as u32;
+        let dword_status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                wide_subkey.as_ptr(),
+                wide_value.as_ptr(),
+                RRF_RT_REG_DWORD | RRF_RT_REG_BINARY | RRF_SUBKEY_WOW6464KEY,
+                std::ptr::null_mut(),
+                (&raw mut dword).cast::<c_void>(),
+                &mut dword_bytes,
+            )
+        };
+        (dword_status == 0 && dword_bytes == std::mem::size_of::<u32>() as u32)
+            .then_some(u64::from(dword))
+    }
+
+    fn registry_gpus() -> Vec<DetectedGpu> {
+        let entries = (0..=15).filter_map(|index| {
+            let subkey = format!(
+                r"SYSTEM\CurrentControlSet\Control\Class\{{4d36e968-e325-11ce-bfc1-08002be10318}}\{index:04}"
+            );
+            let desc = reg_read_sz(&subkey, "DriverDesc")?;
+            let vram_bytes = reg_read_u64(&subkey, "HardwareInformation.qwMemorySize")
+                .or_else(|| reg_read_u64(&subkey, "HardwareInformation.MemorySize"));
+            Some((desc, vram_bytes))
+        });
+        build_registry_gpus(entries)
     }
 
     pub(super) fn total_ram_mb() -> Option<u64> {
@@ -283,25 +470,31 @@ mod platform {
     }
 
     pub(super) fn cpu_brand() -> Option<String> {
-        command_output(
-            "reg.exe",
-            &[
-                "query",
-                r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
-                "/v",
-                "ProcessorNameString",
-            ],
-            1_000,
+        reg_read_sz(
+            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            "ProcessorNameString",
         )
-        .and_then(|output| {
-            output.lines().find_map(|line| {
-                let value = line
-                    .trim()
-                    .strip_prefix("ProcessorNameString")?
-                    .trim_start()
-                    .strip_prefix("REG_SZ")?
-                    .trim();
-                (!value.is_empty()).then(|| value.to_owned())
+        .or_else(|| {
+            command_output(
+                "reg.exe",
+                &[
+                    "query",
+                    r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+                    "/v",
+                    "ProcessorNameString",
+                ],
+                1_000,
+            )
+            .and_then(|output| {
+                output.lines().find_map(|line| {
+                    let value = line
+                        .trim()
+                        .strip_prefix("ProcessorNameString")?
+                        .trim_start()
+                        .strip_prefix("REG_SZ")?
+                        .trim();
+                    (!value.is_empty()).then(|| value.to_owned())
+                })
             })
         })
         .or_else(|| {
@@ -313,6 +506,10 @@ mod platform {
 
     pub(super) fn gpus() -> Vec<DetectedGpu> {
         let gpus = nvidia_gpus();
+        if !gpus.is_empty() {
+            return gpus;
+        }
+        let gpus = registry_gpus();
         if !gpus.is_empty() {
             return gpus;
         }
@@ -520,5 +717,55 @@ mod tests {
         }
         let second = probe_host_hardware(&std::env::temp_dir());
         assert_eq!(second.gpus, host.gpus);
+    }
+
+    #[test]
+    fn registry_gpu_builder_filters_virtual_adapters_converts_vram_and_deduplicates() {
+        let gpus = build_registry_gpus([
+            ("   ".into(), Some(8 * 1024 * MIB)),
+            ("Microsoft Basic Display Adapter".into(), Some(0)),
+            ("Microsoft Basic Render Driver".into(), None),
+            ("Microsoft Remote Display Adapter".into(), Some(256 * MIB)),
+            ("Microsoft Hyper-V Video".into(), None),
+            ("  AMD Radeon RX 7900 XTX  ".into(), Some(24 * 1024 * MIB)),
+            ("AMD Radeon RX 7900 XTX".into(), Some(24 * 1024 * MIB)),
+            (
+                "Intel(R) Arc(TM) A770 Graphics".into(),
+                Some(16 * 1024 * MIB),
+            ),
+            ("Qualcomm Adreno X1-85".into(), Some(512)),
+        ]);
+
+        assert_eq!(gpus.len(), 3);
+        assert_eq!(gpus[0].name, "AMD Radeon RX 7900 XTX");
+        assert_eq!(gpus[0].vendor, GpuVendor::Amd);
+        assert_eq!(gpus[0].vram_mb, Some(24 * 1024));
+        assert_eq!(gpus[1].name, "Intel(R) Arc(TM) A770 Graphics");
+        assert_eq!(gpus[1].vendor, GpuVendor::Intel);
+        assert_eq!(gpus[1].vram_mb, Some(16 * 1024));
+        assert_eq!(gpus[2].name, "Qualcomm Adreno X1-85");
+        assert_eq!(gpus[2].vendor, GpuVendor::Other);
+        assert_eq!(gpus[2].vram_mb, None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_registry_reads_cpu_brand_and_mhz_directly() {
+        let brand = platform::reg_read_sz(
+            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            "ProcessorNameString",
+        );
+        assert!(
+            brand.as_deref().is_some_and(|s| !s.is_empty()),
+            "direct RegGetValueW ProcessorNameString must succeed: {brand:?}"
+        );
+        assert_eq!(platform::cpu_brand(), brand);
+
+        let mhz = platform::reg_read_u64(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "~MHz");
+        assert!(
+            mhz.is_some_and(|hz| hz > 0),
+            "expected ~MHz DWORD > 0, got {mhz:?}"
+        );
+        assert!(platform::reg_read_sz("HARDWARE\\NonExistentSubKey_UFYT", "Missing").is_none());
     }
 }

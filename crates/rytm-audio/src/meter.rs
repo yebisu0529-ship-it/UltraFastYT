@@ -19,6 +19,8 @@ pub const METER_TAP_LABEL: &str = "post-DSP / pre-volume";
 const MOMENTARY_BLOCKS: usize = 40;
 /// Number of 10 ms sub-blocks in the 3.0 s Short-Term LUFS window.
 const SHORT_TERM_BLOCKS: usize = 300;
+/// Hop interval between exact ring-buffer sum re-anchors to bound floating-point drift.
+const REANCHOR_HOPS: u32 = 1_024;
 /// Floor reading in LUFS / dBTP when the signal is silent.
 const SILENCE_DB: f32 = -120.0;
 /// True-peak hold duration before smooth release (seconds).
@@ -278,10 +280,7 @@ impl MeterTelemetry {
     }
 
     pub fn set_track_lkfs(&self, lkfs: Option<f32>) {
-        let bits = lkfs
-            .filter(|v| v.is_finite())
-            .unwrap_or(f32::NAN)
-            .to_bits();
+        let bits = lkfs.filter(|v| v.is_finite()).unwrap_or(f32::NAN).to_bits();
         self.track_lkfs_bits.store(bits, Ordering::Relaxed);
     }
 
@@ -298,10 +297,26 @@ impl MeterTelemetry {
     }
 
     pub fn store(&self, momentary: f32, short_term: f32, true_peak: f32, headroom: f32) {
-        let momentary = if momentary.is_finite() { momentary } else { SILENCE_DB };
-        let short_term = if short_term.is_finite() { short_term } else { SILENCE_DB };
-        let true_peak = if true_peak.is_finite() { true_peak } else { SILENCE_DB };
-        let headroom = if headroom.is_finite() { headroom } else { -SILENCE_DB };
+        let momentary = if momentary.is_finite() {
+            momentary
+        } else {
+            SILENCE_DB
+        };
+        let short_term = if short_term.is_finite() {
+            short_term
+        } else {
+            SILENCE_DB
+        };
+        let true_peak = if true_peak.is_finite() {
+            true_peak
+        } else {
+            SILENCE_DB
+        };
+        let headroom = if headroom.is_finite() {
+            headroom
+        } else {
+            -SILENCE_DB
+        };
         self.momentary_bits
             .store(momentary.to_bits(), Ordering::Relaxed);
         self.short_term_bits
@@ -337,6 +352,11 @@ pub struct LoudnessMeter {
     blocks_r: [f64; SHORT_TERM_BLOCKS],
     write_idx: usize,
     filled_blocks: usize,
+    momentary_sum: f64,
+    short_term_sum: f64,
+    momentary_peak_since_reanchor: f64,
+    short_term_peak_since_reanchor: f64,
+    hops_since_reanchor: u32,
     // Running partial 10 ms sub-block accumulator.
     cur_sum_l: f64,
     cur_sum_r: f64,
@@ -368,6 +388,11 @@ impl LoudnessMeter {
             blocks_r: [0.0; SHORT_TERM_BLOCKS],
             write_idx: 0,
             filled_blocks: 0,
+            momentary_sum: 0.0,
+            short_term_sum: 0.0,
+            momentary_peak_since_reanchor: 0.0,
+            short_term_peak_since_reanchor: 0.0,
+            hops_since_reanchor: 0,
             cur_sum_l: 0.0,
             cur_sum_r: 0.0,
             cur_frames: 0,
@@ -400,6 +425,11 @@ impl LoudnessMeter {
         self.blocks_r = [0.0; SHORT_TERM_BLOCKS];
         self.write_idx = 0;
         self.filled_blocks = 0;
+        self.momentary_sum = 0.0;
+        self.short_term_sum = 0.0;
+        self.momentary_peak_since_reanchor = 0.0;
+        self.short_term_peak_since_reanchor = 0.0;
+        self.hops_since_reanchor = 0;
         self.cur_sum_l = 0.0;
         self.cur_sum_r = 0.0;
         self.cur_frames = 0;
@@ -420,11 +450,21 @@ impl LoudnessMeter {
             return;
         }
 
+        let mut hop_committed = false;
+
         for f in 0..frames {
             let raw_l = interleaved[f * 2];
             let raw_r = interleaved[f * 2 + 1];
-            let l = if raw_l.is_finite() { f64::from(raw_l) } else { 0.0 };
-            let r = if raw_r.is_finite() { f64::from(raw_r) } else { 0.0 };
+            let l = if raw_l.is_finite() {
+                f64::from(raw_l)
+            } else {
+                0.0
+            };
+            let r = if raw_r.is_finite() {
+                f64::from(raw_r)
+            } else {
+                0.0
+            };
 
             // 48-tap 4x polyphase FIR True-Peak per channel.
             let tp_l = self.tp_fir[0].process(l);
@@ -447,23 +487,59 @@ impl LoudnessMeter {
             self.cur_frames += 1;
 
             if self.cur_frames >= self.hop_frames {
+                if self.filled_blocks == SHORT_TERM_BLOCKS {
+                    let old_slot = self.blocks_l[self.write_idx] + self.blocks_r[self.write_idx];
+                    self.short_term_sum = (self.short_term_sum - old_slot).max(0.0);
+                }
+                if self.filled_blocks >= MOMENTARY_BLOCKS {
+                    let evicted_m_idx =
+                        (self.write_idx + SHORT_TERM_BLOCKS - MOMENTARY_BLOCKS) % SHORT_TERM_BLOCKS;
+                    let evicted_m = self.blocks_l[evicted_m_idx] + self.blocks_r[evicted_m_idx];
+                    self.momentary_sum = (self.momentary_sum - evicted_m).max(0.0);
+                }
+
                 let inv = 1.0 / self.cur_frames as f64;
-                self.blocks_l[self.write_idx] = self.cur_sum_l * inv;
-                self.blocks_r[self.write_idx] = self.cur_sum_r * inv;
+                let bl = self.cur_sum_l * inv;
+                let br = self.cur_sum_r * inv;
+                self.blocks_l[self.write_idx] = bl;
+                self.blocks_r[self.write_idx] = br;
+                let block_power = bl + br;
+                self.momentary_sum = (self.momentary_sum + block_power).max(0.0);
+                self.short_term_sum = (self.short_term_sum + block_power).max(0.0);
+                self.momentary_peak_since_reanchor =
+                    self.momentary_peak_since_reanchor.max(self.momentary_sum);
+                self.short_term_peak_since_reanchor =
+                    self.short_term_peak_since_reanchor.max(self.short_term_sum);
+
                 self.write_idx = (self.write_idx + 1) % SHORT_TERM_BLOCKS;
                 self.filled_blocks = (self.filled_blocks + 1).min(SHORT_TERM_BLOCKS);
+                self.hops_since_reanchor += 1;
+                if self.hops_since_reanchor >= REANCHOR_HOPS {
+                    self.reanchor_window_sums();
+                    self.hops_since_reanchor = 0;
+                } else {
+                    if self.momentary_peak_since_reanchor > self.momentary_sum * 1e3 {
+                        self.reanchor_momentary_sum();
+                    }
+                    if self.short_term_peak_since_reanchor > self.short_term_sum * 1e3 {
+                        self.reanchor_short_term_sum();
+                    }
+                }
                 self.cur_sum_l = 0.0;
                 self.cur_sum_r = 0.0;
                 self.cur_frames = 0;
+                hop_committed = true;
             }
         }
 
-        self.recompute_windows();
+        if hop_committed || self.filled_blocks == 0 {
+            self.refresh_window_lufs();
+        }
         self.true_peak_dbtp = linear_to_dbtp(self.tp_peak_linear);
         self.headroom_db = -self.true_peak_dbtp;
     }
 
-    fn recompute_windows(&mut self) {
+    fn refresh_window_lufs(&mut self) {
         if self.filled_blocks == 0 {
             if self.cur_frames > 0 {
                 let p = (self.cur_sum_l + self.cur_sum_r) / self.cur_frames as f64;
@@ -478,29 +554,55 @@ impl LoudnessMeter {
         }
 
         let m_count = self.filled_blocks.min(MOMENTARY_BLOCKS);
-        let mut m_sum = 0.0_f64;
-        for i in 0..m_count {
-            let idx = (self.write_idx + SHORT_TERM_BLOCKS - 1 - i) % SHORT_TERM_BLOCKS;
-            m_sum += self.blocks_l[idx] + self.blocks_r[idx];
-        }
-        self.momentary_lufs = power_to_lufs(m_sum / m_count as f64);
+        self.momentary_lufs = power_to_lufs(self.momentary_sum / m_count as f64);
 
         let s_count = self.filled_blocks.min(SHORT_TERM_BLOCKS);
-        let mut s_sum = 0.0_f64;
+        self.short_term_lufs = power_to_lufs(self.short_term_sum / s_count as f64);
+    }
+
+    fn reanchor_momentary_sum(&mut self) {
+        let m_count = self.filled_blocks.min(MOMENTARY_BLOCKS);
+        let mut sum = 0.0_f64;
+        for i in 0..m_count {
+            let idx = (self.write_idx + SHORT_TERM_BLOCKS - 1 - i) % SHORT_TERM_BLOCKS;
+            sum += self.blocks_l[idx] + self.blocks_r[idx];
+        }
+        self.momentary_sum = sum.max(0.0);
+        self.momentary_peak_since_reanchor = self.momentary_sum;
+    }
+
+    fn reanchor_short_term_sum(&mut self) {
+        let s_count = self.filled_blocks.min(SHORT_TERM_BLOCKS);
+        let mut sum = 0.0_f64;
         for i in 0..s_count {
             let idx = (self.write_idx + SHORT_TERM_BLOCKS - 1 - i) % SHORT_TERM_BLOCKS;
-            s_sum += self.blocks_l[idx] + self.blocks_r[idx];
+            sum += self.blocks_l[idx] + self.blocks_r[idx];
         }
-        self.short_term_lufs = power_to_lufs(s_sum / s_count as f64);
+        self.short_term_sum = sum.max(0.0);
+        self.short_term_peak_since_reanchor = self.short_term_sum;
+    }
+
+    fn reanchor_window_sums(&mut self) {
+        let m_count = self.filled_blocks.min(MOMENTARY_BLOCKS);
+        let s_count = self.filled_blocks.min(SHORT_TERM_BLOCKS);
+        let mut sum = 0.0_f64;
+        for i in 0..m_count {
+            let idx = (self.write_idx + SHORT_TERM_BLOCKS - 1 - i) % SHORT_TERM_BLOCKS;
+            sum += self.blocks_l[idx] + self.blocks_r[idx];
+        }
+        self.momentary_sum = sum.max(0.0);
+        self.momentary_peak_since_reanchor = self.momentary_sum;
+        for i in m_count..s_count {
+            let idx = (self.write_idx + SHORT_TERM_BLOCKS - 1 - i) % SHORT_TERM_BLOCKS;
+            sum += self.blocks_l[idx] + self.blocks_r[idx];
+        }
+        self.short_term_sum = sum.max(0.0);
+        self.short_term_peak_since_reanchor = self.short_term_sum;
     }
 
     /// Analyze interleaved stereo samples on the audio thread and publish to
     /// lock-free [`MeterTelemetry`], honoring pending reset requests.
-    pub fn process_stereo_and_publish(
-        &mut self,
-        interleaved: &[f32],
-        telemetry: &MeterTelemetry,
-    ) {
+    pub fn process_stereo_and_publish(&mut self, interleaved: &[f32], telemetry: &MeterTelemetry) {
         if telemetry.reset_requested.swap(false, Ordering::AcqRel) {
             self.reset();
         }
@@ -761,5 +863,113 @@ mod tests {
             "recovered true peak dBTP = {}, expected ~ -3.01",
             recovered.true_peak_dbtp
         );
+    }
+
+    fn naive_exact_lufs(meter: &LoudnessMeter) -> (f64, f64, f32, f32) {
+        if meter.filled_blocks == 0 {
+            if meter.cur_frames > 0 {
+                let p = (meter.cur_sum_l + meter.cur_sum_r) / meter.cur_frames as f64;
+                let lufs = power_to_lufs(p);
+                return (0.0, 0.0, lufs, lufs);
+            }
+            return (0.0, 0.0, SILENCE_DB, SILENCE_DB);
+        }
+        let m_count = meter.filled_blocks.min(MOMENTARY_BLOCKS);
+        let mut m_sum = 0.0_f64;
+        for i in 0..m_count {
+            let idx = (meter.write_idx + SHORT_TERM_BLOCKS - 1 - i) % SHORT_TERM_BLOCKS;
+            m_sum += meter.blocks_l[idx] + meter.blocks_r[idx];
+        }
+        let s_count = meter.filled_blocks.min(SHORT_TERM_BLOCKS);
+        let mut s_sum = 0.0_f64;
+        for i in 0..s_count {
+            let idx = (meter.write_idx + SHORT_TERM_BLOCKS - 1 - i) % SHORT_TERM_BLOCKS;
+            s_sum += meter.blocks_l[idx] + meter.blocks_r[idx];
+        }
+        (
+            m_sum,
+            s_sum,
+            power_to_lufs(m_sum / m_count as f64),
+            power_to_lufs(s_sum / s_count as f64),
+        )
+    }
+
+    #[test]
+    fn incremental_running_window_sums_match_naive_exact_across_2500_hops() {
+        let mut meter = LoudnessMeter::new(SR);
+        let total_hops = 2_500_usize;
+        let total_frames = total_hops * meter.hop_frames + 120;
+        let chunk_sizes = [64_usize, 137, 480, 512, 1_024, 97, 333];
+
+        let mut cursor = 0_usize;
+        let mut chunk_idx = 0_usize;
+        let mut scratch = Vec::with_capacity(1_024 * 2);
+        let mut saw_reanchor_wrap = false;
+        let mut prev_hops_since_reanchor = 0_u32;
+
+        while cursor < total_frames {
+            let frames = chunk_sizes[chunk_idx % chunk_sizes.len()].min(total_frames - cursor);
+            chunk_idx += 1;
+            scratch.clear();
+            for i in 0..frames {
+                let frame_idx = cursor + i;
+                let hop_idx = frame_idx / meter.hop_frames;
+                let t = frame_idx as f64 / f64::from(SR);
+                let amp = match hop_idx {
+                    0..=350 => 0.92,
+                    351..=720 => 0.0,
+                    721..=980 => 1.5e-4,
+                    981..=1_420 => 0.85,
+                    1_421..=1_820 => 0.0,
+                    1_821..=2_150 => 0.45,
+                    _ => 0.0,
+                };
+                let l = (amp * (std::f64::consts::TAU * 997.0 * t).sin()) as f32;
+                let r = (amp * 0.75 * (std::f64::consts::TAU * 440.0 * t).cos()) as f32;
+                scratch.push(l);
+                scratch.push(r);
+            }
+            cursor += frames;
+
+            meter.process_stereo(&scratch);
+            if meter.hops_since_reanchor < prev_hops_since_reanchor {
+                saw_reanchor_wrap = true;
+            }
+            prev_hops_since_reanchor = meter.hops_since_reanchor;
+
+            let (exact_m_sum, exact_s_sum, exact_m_lufs, exact_s_lufs) = naive_exact_lufs(&meter);
+            let snap = meter.snapshot(None);
+
+            assert!(
+                (meter.momentary_sum - exact_m_sum).abs() <= 1e-11,
+                "cursor={cursor}: momentary_sum={} vs exact={exact_m_sum}",
+                meter.momentary_sum
+            );
+            assert!(
+                (meter.short_term_sum - exact_s_sum).abs() <= 1e-11,
+                "cursor={cursor}: short_term_sum={} vs exact={exact_s_sum}",
+                meter.short_term_sum
+            );
+            assert!(
+                (snap.momentary_lufs - exact_m_lufs).abs() <= 1e-4,
+                "cursor={cursor}: momentary_lufs={} vs exact={exact_m_lufs}",
+                snap.momentary_lufs
+            );
+            assert!(
+                (snap.short_term_lufs - exact_s_lufs).abs() <= 1e-4,
+                "cursor={cursor}: short_term_lufs={} vs exact={exact_s_lufs}",
+                snap.short_term_lufs
+            );
+        }
+
+        assert!(saw_reanchor_wrap, "1024-hop reanchor did not trigger");
+        let final_snap = meter.snapshot(None);
+        assert_eq!(final_snap.momentary_lufs, SILENCE_DB);
+        assert_eq!(final_snap.short_term_lufs, SILENCE_DB);
+
+        meter.reset();
+        assert_eq!(meter.momentary_sum, 0.0);
+        assert_eq!(meter.short_term_sum, 0.0);
+        assert_eq!(meter.hops_since_reanchor, 0);
     }
 }

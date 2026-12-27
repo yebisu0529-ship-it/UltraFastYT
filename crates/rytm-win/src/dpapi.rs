@@ -371,7 +371,10 @@ pub fn sweep_stale_pid_files(dir: &Path, prefix: &str, suffix: &str) -> usize {
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        let Some(rest) = name.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) else {
+        let Some(rest) = name
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(suffix))
+        else {
             continue;
         };
         let Some(pid_token) = rest.split('-').next() else {
@@ -416,19 +419,10 @@ pub fn sweep_stale_files(dir: &Path, suffix: &str) -> usize {
 }
 
 #[cfg(windows)]
-fn apply_windows_private_dir_dacl(path: &Path) -> WinResult<()> {
+fn current_process_token_user_buf() -> WinResult<Vec<u8>> {
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt as _;
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL};
-    use windows::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
-    };
-    use windows::Win32::Security::{
-        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
-    };
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenUser};
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     struct HandleGuard(HANDLE);
@@ -437,17 +431,6 @@ fn apply_windows_private_dir_dacl(path: &Path) -> WinResult<()> {
             if !self.0.is_invalid() {
                 unsafe {
                     let _ = CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    struct LocalAllocGuard(HLOCAL);
-    impl Drop for LocalAllocGuard {
-        fn drop(&mut self) {
-            if !self.0 .0.is_null() {
-                unsafe {
-                    let _ = LocalFree(Some(self.0));
                 }
             }
         }
@@ -476,11 +459,208 @@ fn apply_windows_private_dir_dacl(path: &Path) -> WinResult<()> {
         )
     }
     .map_err(|e| WinError::Io(std::io::Error::other(format!("GetTokenInformation: {e}"))))?;
+    Ok(token_buf)
+}
 
+#[cfg(windows)]
+fn has_expected_private_dir_dacl_for_sid(
+    wide_path: &[u16],
+    user_sid: windows::Win32::Security::PSID,
+) -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CONTAINER_INHERIT_ACE,
+        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
+        GetSecurityDescriptorControl, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
+        SE_DACL_PROTECTED,
+    };
+    use windows::core::PCWSTR;
+
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const FILE_ALL_ACCESS_MASK: u32 = 0x001F_01FF;
+    const GENERIC_ALL_MASK: u32 = 0x1000_0000;
+
+    struct LocalAllocGuard(HLOCAL);
+    impl Drop for LocalAllocGuard {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(Some(self.0));
+                }
+            }
+        }
+    }
+
+    let mut existing_dacl: *mut ACL = std::ptr::null_mut();
+    let mut existing_sd = PSECURITY_DESCRIPTOR::default();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(wide_path.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut existing_dacl),
+            None,
+            &mut existing_sd,
+        )
+    };
+    if status != ERROR_SUCCESS || existing_sd.0.is_null() {
+        return false;
+    }
+    let _sd_guard = LocalAllocGuard(HLOCAL(existing_sd.0));
+    if existing_dacl.is_null() {
+        return false;
+    }
+
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(existing_sd, &mut control, &mut revision) }.is_err() {
+        return false;
+    }
+    if (control & SE_DACL_PROTECTED.0) == 0 {
+        return false;
+    }
+
+    let mut acl_size = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    if unsafe {
+        GetAclInformation(
+            existing_dacl.cast_const(),
+            (&raw mut acl_size).cast::<c_void>(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    }
+    .is_err()
+        || acl_size.AceCount == 0
+    {
+        return false;
+    }
+
+    let wide_system_sid: [u16; 9] = [
+        b'S' as u16,
+        b'-' as u16,
+        b'1' as u16,
+        b'-' as u16,
+        b'5' as u16,
+        b'-' as u16,
+        b'1' as u16,
+        b'8' as u16,
+        0,
+    ];
+    let mut system_sid = PSID::default();
+    if unsafe { ConvertStringSidToSidW(PCWSTR(wide_system_sid.as_ptr()), &mut system_sid) }.is_err()
+        || system_sid.0.is_null()
+    {
+        return false;
+    }
+    let _system_sid_guard = LocalAllocGuard(HLOCAL(system_sid.0));
+
+    let expected_flags = CONTAINER_INHERIT_ACE.0 | OBJECT_INHERIT_ACE.0;
+    let mut saw_system = false;
+    let mut saw_user = false;
+
+    for idx in 0..acl_size.AceCount {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        if unsafe { GetAce(existing_dacl.cast_const(), idx, &mut ace_ptr) }.is_err()
+            || ace_ptr.is_null()
+        {
+            return false;
+        }
+        let ace = ace_ptr.cast::<ACCESS_ALLOWED_ACE>();
+        let header = unsafe { (*ace).Header };
+        if header.AceType != ACCESS_ALLOWED_ACE_TYPE
+            || usize::from(header.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+            || u32::from(header.AceFlags) != expected_flags
+        {
+            return false;
+        }
+        let mask = unsafe { (*ace).Mask };
+        if mask != FILE_ALL_ACCESS_MASK && mask != GENERIC_ALL_MASK {
+            return false;
+        }
+        let ace_sid = PSID(unsafe { (&raw mut (*ace).SidStart).cast::<c_void>() });
+        let is_system = unsafe { EqualSid(ace_sid, system_sid) }.is_ok();
+        let is_user = unsafe { EqualSid(ace_sid, user_sid) }.is_ok();
+        if !is_system && !is_user {
+            return false;
+        }
+        saw_system |= is_system;
+        saw_user |= is_user;
+    }
+
+    saw_system && saw_user
+}
+
+#[cfg(all(test, windows))]
+fn has_expected_private_dir_dacl(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Security::TOKEN_USER;
+
+    let Ok(token_buf) = current_process_token_user_buf() else {
+        return false;
+    };
     let token_user = unsafe { &*(token_buf.as_ptr().cast::<TOKEN_USER>()) };
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    has_expected_private_dir_dacl_for_sid(&wide_path, token_user.User.Sid)
+}
+
+#[cfg(windows)]
+fn apply_windows_private_dir_dacl(path: &Path) -> WinResult<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_USER,
+    };
+    use windows::core::PCWSTR;
+
+    struct LocalAllocGuard(HLOCAL);
+    impl Drop for LocalAllocGuard {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(Some(self.0));
+                }
+            }
+        }
+    }
+
+    let token_buf = current_process_token_user_buf()?;
+    let token_user = unsafe { &*(token_buf.as_ptr().cast::<TOKEN_USER>()) };
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    if has_expected_private_dir_dacl_for_sid(&wide_path, token_user.User.Sid) {
+        return Ok(());
+    }
+
     let mut sid_pwstr = windows::core::PWSTR::null();
-    unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr) }
-        .map_err(|e| WinError::Io(std::io::Error::other(format!("ConvertSidToStringSidW: {e}"))))?;
+    unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr) }.map_err(|e| {
+        WinError::Io(std::io::Error::other(format!(
+            "ConvertSidToStringSidW: {e}"
+        )))
+    })?;
     let _sid_guard = LocalAllocGuard(HLOCAL(sid_pwstr.0.cast::<c_void>()));
     let sid_str = unsafe { sid_pwstr.to_string() }.map_err(|e| {
         WinError::Io(std::io::Error::other(format!(
@@ -521,11 +701,6 @@ fn apply_windows_private_dir_dacl(path: &Path) -> WinResult<()> {
         )));
     }
 
-    let wide_path: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
     let status = unsafe {
         SetNamedSecurityInfoW(
             PCWSTR(wide_path.as_ptr()),
@@ -593,8 +768,7 @@ where
     let Some(_lock) = lock_session_file(data_dir, false)? else {
         return Ok(false);
     };
-    let Some(plaintext) = load_encrypted_blob(data_dir, SESSION_FILE_NAME, SESSION_ENTROPY)?
-    else {
+    let Some(plaintext) = load_encrypted_blob(data_dir, SESSION_FILE_NAME, SESSION_ENTROPY)? else {
         return Ok(false);
     };
     if should_delete(&plaintext) {
@@ -841,8 +1015,11 @@ mod master_key {
                 return false;
             };
             let written = child.stdin.take().is_some_and(|mut input| {
-                writeln!(input, "add-generic-password -U -s {SERVICE} -a {ACCOUNT} -w {hex}")
-                    .is_ok()
+                writeln!(
+                    input,
+                    "add-generic-password -U -s {SERVICE} -a {ACCOUNT} -w {hex}"
+                )
+                .is_ok()
             });
             return child.wait().is_ok_and(|status| status.success()) && written;
         }
@@ -851,7 +1028,14 @@ mod master_key {
         {
             use std::io::Write as _;
             let Ok(mut child) = Command::new("secret-tool")
-                .args(["store", "--label=UltraFastYT", "service", SERVICE, "account", ACCOUNT])
+                .args([
+                    "store",
+                    "--label=UltraFastYT",
+                    "service",
+                    SERVICE,
+                    "account",
+                    ACCOUNT,
+                ])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -982,7 +1166,12 @@ mod sealed_fallback {
 
     #[cfg(test)]
     pub(super) fn seal(plain: &[u8], entropy: &[u8]) -> WinResult<Vec<u8>> {
-        Ok(seal_envelope(MAGIC, plain, derive_keys(entropy), random_nonce()))
+        Ok(seal_envelope(
+            MAGIC,
+            plain,
+            derive_keys(entropy),
+            random_nonce(),
+        ))
     }
 
     #[cfg(not(windows))]
@@ -1272,7 +1461,10 @@ mod tests {
     fn session_file_path_is_namespaced() {
         let dir = PathBuf::from("base").join("sub");
         let path = session_file_path(&dir);
-        assert_eq!(path, PathBuf::from("base").join("sub").join("session.dpapi"));
+        assert_eq!(
+            path,
+            PathBuf::from("base").join("sub").join("session.dpapi")
+        );
         assert_eq!(path.file_name(), Some("session.dpapi".as_ref()));
     }
 
@@ -1283,7 +1475,10 @@ mod tests {
 
         let cipher = protect_bytes(&plain).expect("CryptProtectData must succeed");
         assert!(!cipher.is_empty());
-        assert_ne!(cipher, plain, "stored bytes must be ciphertext, not plaintext");
+        assert_ne!(
+            cipher, plain,
+            "stored bytes must be ciphertext, not plaintext"
+        );
 
         // DPAPI randomizes each blob, so two calls never agree byte-wise.
         let again = protect_bytes(&plain).expect("second protect");
@@ -1337,17 +1532,27 @@ mod tests {
         let path = session_file_path(&dir);
         let on_disk = std::fs::read(&path).expect("session file exists");
         assert_ne!(on_disk, first, "file must hold ciphertext, not plaintext");
-        assert!(!on_disk.starts_with(&first), "no plaintext may leak at the front");
-        assert!(!part_path(&path).exists(), ".part file must be renamed away");
+        assert!(
+            !on_disk.starts_with(&first),
+            "no plaintext may leak at the front"
+        );
+        assert!(
+            !part_path(&path).exists(),
+            ".part file must be renamed away"
+        );
 
-        let back = load_encrypted_session(&dir).expect("load").expect("session present");
+        let back = load_encrypted_session(&dir)
+            .expect("load")
+            .expect("session present");
         assert_eq!(back, first);
 
         // A second save replaces the blob in place (rename over existing).
         let second = b"{\"access_token\":\"tok-2\",\"refresh\":\"r\"}".to_vec();
         save_encrypted_session(&dir, &second).expect("save again");
         assert_eq!(
-            load_encrypted_session(&dir).expect("load").expect("present"),
+            load_encrypted_session(&dir)
+                .expect("load")
+                .expect("present"),
             second
         );
 
@@ -1403,18 +1608,31 @@ mod tests {
         let path = session_file_path(&dir);
         let on_disk = std::fs::read(&path).expect("session file exists");
         assert_ne!(on_disk, first);
-        assert!(!on_disk.windows(b"tok-unix-1".len()).any(|w| w == b"tok-unix-1"));
+        assert!(
+            !on_disk
+                .windows(b"tok-unix-1".len())
+                .any(|w| w == b"tok-unix-1")
+        );
         assert!(!part_path(&path).exists());
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "secret session file must be owner read/write only");
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "secret session file must be owner read/write only"
+            );
         }
 
         assert_eq!(
-            load_encrypted_session(&dir).expect("load").expect("present"),
+            load_encrypted_session(&dir)
+                .expect("load")
+                .expect("present"),
             first
         );
 
@@ -1434,7 +1652,11 @@ mod tests {
 
         delete_encrypted_blob(&dir, custom_file).expect("delete custom");
         delete_encrypted_session(&dir).expect("delete session");
-        assert!(load_encrypted_session(&dir).expect("load after delete").is_none());
+        assert!(
+            load_encrypted_session(&dir)
+                .expect("load after delete")
+                .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1445,8 +1667,14 @@ mod tests {
         let c1 = sealed_fallback::seal(plain, b"ent-1").expect("seal");
         let c2 = sealed_fallback::seal(plain, b"ent-1").expect("seal again");
         assert_ne!(c1, c2);
-        assert!(!c1.windows(b"sk-fallback-secret".len()).any(|w| w == b"sk-fallback-secret"));
-        assert_eq!(sealed_fallback::unseal(&c1, b"ent-1").expect("unseal"), plain);
+        assert!(
+            !c1.windows(b"sk-fallback-secret".len())
+                .any(|w| w == b"sk-fallback-secret")
+        );
+        assert_eq!(
+            sealed_fallback::unseal(&c1, b"ent-1").expect("unseal"),
+            plain
+        );
         #[cfg(not(windows))]
         assert_eq!(
             unprotect_bytes_with_entropy(&c1, b"ent-1").expect("read legacy blob"),
@@ -1614,8 +1842,9 @@ mod tests {
         let expired_bg = expired.clone();
 
         let deleter = std::thread::spawn(move || {
-            let deleted = delete_encrypted_session_if(&dir_bg, |bytes| bytes == expired_bg.as_slice())
-                .expect("conditional delete under lock");
+            let deleted =
+                delete_encrypted_session_if(&dir_bg, |bytes| bytes == expired_bg.as_slice())
+                    .expect("conditional delete under lock");
             finished_bg.store(true, Ordering::Release);
             deleted
         });
@@ -1765,6 +1994,92 @@ mod tests {
                 true
             ));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn private_dir_dacl_fast_path_accepts_hardened_and_rejects_unhardened_or_permissive() {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+            SetNamedSecurityInfoW,
+        };
+        use windows::Win32::Security::{
+            ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        };
+        use windows::core::PCWSTR;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-win-dacl-fastpath-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create plain unhardened dir");
+
+        assert!(
+            !has_expected_private_dir_dacl(&dir),
+            "unhardened directory inheriting from temp must not pass hardened DACL check"
+        );
+
+        ensure_private_dir(&dir).expect("apply private dir DACL");
+        assert!(has_expected_private_dir_dacl(&dir));
+
+        ensure_private_dir(&dir).expect("second ensure_private_dir succeeds via fast-path");
+        assert!(has_expected_private_dir_dacl(&dir));
+
+        let permissive_sddl: Vec<u16> = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;WD)"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(permissive_sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        }
+        .expect("parse permissive SDDL");
+        let mut present = windows::core::BOOL(0);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut defaulted = windows::core::BOOL(0);
+        unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) }
+            .expect("extract permissive DACL");
+        assert!(present.as_bool() && !dacl.is_null());
+        let wide_path: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                PCWSTR(wide_path.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(dacl.cast_const()),
+                None,
+            )
+        };
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        assert_eq!(status, ERROR_SUCCESS);
+
+        assert!(
+            !has_expected_private_dir_dacl(&dir),
+            "permissive Everyone ACE must be rejected"
+        );
+
+        ensure_private_dir(&dir).expect("re-harden permissive dir");
+        assert!(has_expected_private_dir_dacl(&dir));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

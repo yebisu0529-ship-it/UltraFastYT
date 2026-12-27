@@ -263,7 +263,9 @@ impl LiveBackend {
             track.artist.clone(),
             track.duration_ms,
         );
+        self.clear_next_track_prefetch_if(&track.id);
         self.schedule_next_analysis();
+        self.maybe_prefetch_next_track_stream();
     }
 
     fn start_song_waveform(&self, track: &Track, capture: WaveformCaptureMode) {

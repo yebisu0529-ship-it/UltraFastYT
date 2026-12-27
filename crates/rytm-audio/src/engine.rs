@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use cpal::Sample;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use rytm_core::{
     AudioDeviceInfo, EqSettings, LoudnessMeterSnapshot, OutputFormat, PlaybackStatus, SignalPath,
     SignalStage, TrackWaveformMap, VideoSyncFrame,
@@ -562,6 +562,9 @@ struct Inner {
     headless: AtomicBool,
     clock_enabled: AtomicBool,
     headless_thread_started: AtomicBool,
+    clock_mu: Mutex<()>,
+    clock_cv: Condvar,
+    silent_frames_fed: AtomicU32,
     handles: AtomicUsize,
     shutdown: AtomicBool,
     underruns: AtomicU64,
@@ -687,13 +690,24 @@ impl Inner {
         }
     }
 
+    fn notify_clock(&self) {
+        let _guard = self.clock_mu.lock();
+        self.clock_cv.notify_all();
+    }
+
     fn leave_loading(&self) {
-        let _ = self.status.compare_exchange(
-            STATUS_LOADING,
-            STATUS_PLAYING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        if self
+            .status
+            .compare_exchange(
+                STATUS_LOADING,
+                STATUS_PLAYING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.notify_clock();
+        }
     }
 
     fn current_position_ms(&self) -> u64 {
@@ -926,7 +940,29 @@ fn render_stereo(inner: &Inner, stereo: &mut [f32]) -> usize {
     }
 
     let played = pull_res.frames_written;
+    let resume_total = inner.resume_fade_total.load(Ordering::Acquire);
+    let resume_pos = inner.resume_fade_pos.load(Ordering::Acquire);
+    let resume_fade_active =
+        status == STATUS_PLAYING && resume_total > 0 && resume_pos < resume_total;
+
+    let mut pause_fade = None;
+    if played == 0 && status == STATUS_PAUSED {
+        let total = inner.pause_fade_total.load(Ordering::Acquire);
+        let pos = inner.pause_fade_pos.load(Ordering::Acquire);
+        if total > 0 && pos < total {
+            let last_l = bits_f32(inner.last_sample_bits[0].load(Ordering::Relaxed));
+            let last_r = bits_f32(inner.last_sample_bits[1].load(Ordering::Relaxed));
+            if (last_l != 0.0 || last_r != 0.0) && last_l.is_finite() && last_r.is_finite() {
+                let fade_frames = frames.min((total - pos) as usize);
+                pause_fade = Some((total, pos, last_l, last_r, fade_frames));
+            } else {
+                inner.pause_fade_pos.store(total, Ordering::Release);
+            }
+        }
+    }
+
     if played > 0 {
+        inner.silent_frames_fed.store(0, Ordering::Relaxed);
         if let Some(mut eq_proc) = inner.eq_proc.try_lock() {
             if inner.eq_dirty.load(Ordering::Acquire)
                 && let Some(guard) = inner.eq.try_read()
@@ -977,10 +1013,24 @@ fn render_stereo(inner: &Inner, stereo: &mut [f32]) -> usize {
         }
         let _ = inner.viz_ring.try_push(&stereo[..played * STEREO]);
     } else {
-        if let Some(mut meter) = inner.meter.try_lock() {
-            meter.process_stereo_and_publish(&stereo[..frames * STEREO], &inner.telemetry);
+        let cur_status = inner.status.load(Ordering::Acquire);
+        let output_rate = inner.output_rate.load(Ordering::Relaxed).max(1);
+        let feed_silence = if pause_fade.is_some() || resume_fade_active {
+            inner.silent_frames_fed.store(0, Ordering::Relaxed);
+            true
+        } else {
+            let fed = inner.silent_frames_fed.load(Ordering::Relaxed);
+            inner
+                .silent_frames_fed
+                .store(fed.saturating_add(frames as u32), Ordering::Relaxed);
+            cur_status == STATUS_PLAYING || fed < output_rate
+        };
+        if feed_silence {
+            if let Some(mut meter) = inner.meter.try_lock() {
+                meter.process_stereo_and_publish(&stereo[..frames * STEREO], &inner.telemetry);
+            }
+            let _ = inner.viz_ring.try_push(&stereo[..frames * STEREO]);
         }
-        let _ = inner.viz_ring.try_push(&stereo[..frames * STEREO]);
     }
 
     if status == STATUS_PLAYING && played > 0 {
@@ -990,32 +1040,22 @@ fn render_stereo(inner: &Inner, stereo: &mut [f32]) -> usize {
         return played;
     }
 
-    if status == STATUS_PAUSED {
-        let total = inner.pause_fade_total.load(Ordering::Acquire);
-        let pos = inner.pause_fade_pos.load(Ordering::Acquire);
-        if total > 0 && pos < total {
-            let last_l = bits_f32(inner.last_sample_bits[0].load(Ordering::Relaxed));
-            let last_r = bits_f32(inner.last_sample_bits[1].load(Ordering::Relaxed));
-            if (last_l != 0.0 || last_r != 0.0) && last_l.is_finite() && last_r.is_finite() {
-                let fade_frames = frames.min((total - pos) as usize);
-                for f in 0..fade_frames {
-                    let t = (total.saturating_sub(pos + f as u32 + 1)) as f32 / total as f32;
-                    stereo[f * STEREO] = last_l * t;
-                    stereo[f * STEREO + 1] = last_r * t;
-                }
-                if fade_frames < frames {
-                    stereo[fade_frames * STEREO..].fill(0.0);
-                }
-                let next_pos = pos.saturating_add(fade_frames as u32);
-                inner.pause_fade_pos.store(next_pos, Ordering::Release);
-                if next_pos >= total {
-                    inner.last_sample_bits[0].store(f32_bits(0.0), Ordering::Relaxed);
-                    inner.last_sample_bits[1].store(f32_bits(0.0), Ordering::Relaxed);
-                }
-                return fade_frames;
-            }
-            inner.pause_fade_pos.store(total, Ordering::Release);
+    if let Some((total, pos, last_l, last_r, fade_frames)) = pause_fade {
+        for f in 0..fade_frames {
+            let t = (total.saturating_sub(pos + f as u32 + 1)) as f32 / total as f32;
+            stereo[f * STEREO] = last_l * t;
+            stereo[f * STEREO + 1] = last_r * t;
         }
+        if fade_frames < frames {
+            stereo[fade_frames * STEREO..].fill(0.0);
+        }
+        let next_pos = pos.saturating_add(fade_frames as u32);
+        inner.pause_fade_pos.store(next_pos, Ordering::Release);
+        if next_pos >= total {
+            inner.last_sample_bits[0].store(f32_bits(0.0), Ordering::Relaxed);
+            inner.last_sample_bits[1].store(f32_bits(0.0), Ordering::Relaxed);
+        }
+        return fade_frames;
     }
 
     played
@@ -1206,19 +1246,36 @@ fn headless_clock(inner: Arc<Inner>) {
     let mut last = Instant::now();
     let mut buf: Vec<f32> = Vec::with_capacity(MAX_CB_FRAMES * STEREO);
     while !inner.shutdown.load(Ordering::Acquire) {
+        if !inner.clock_enabled.load(Ordering::Acquire)
+            || inner.status.load(Ordering::Acquire) != STATUS_PLAYING
+        {
+            let mut guard = inner.clock_mu.lock();
+            while !inner.shutdown.load(Ordering::Acquire)
+                && (!inner.clock_enabled.load(Ordering::Acquire)
+                    || inner.status.load(Ordering::Acquire) != STATUS_PLAYING)
+            {
+                let _ = inner
+                    .clock_cv
+                    .wait_for(&mut guard, Duration::from_millis(500));
+            }
+            drop(guard);
+            if inner.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            last = Instant::now();
+        }
         std::thread::sleep(Duration::from_millis(5));
         if inner.shutdown.load(Ordering::Acquire) {
             break;
         }
+        if !inner.clock_enabled.load(Ordering::Acquire)
+            || inner.status.load(Ordering::Acquire) != STATUS_PLAYING
+        {
+            continue;
+        }
         let now = Instant::now();
         let elapsed = now.duration_since(last);
         last = now;
-        if !inner.clock_enabled.load(Ordering::Acquire) {
-            continue;
-        }
-        if inner.status.load(Ordering::Acquire) != STATUS_PLAYING {
-            continue;
-        }
         let output_rate = inner.output_rate.load(Ordering::Relaxed).max(1) as f64;
         let frames =
             ((elapsed.as_secs_f64() * output_rate).ceil() as usize).clamp(1, MAX_CB_FRAMES);
@@ -1231,6 +1288,7 @@ fn headless_clock(inner: Arc<Inner>) {
 fn ensure_headless_clock_running(inner: &Arc<Inner>) {
     inner.headless.store(true, Ordering::Release);
     inner.clock_enabled.store(true, Ordering::Release);
+    inner.notify_clock();
     if !inner.headless_thread_started.swap(true, Ordering::AcqRel) {
         let clock_inner = Arc::clone(inner);
         let _ = std::thread::Builder::new()
@@ -1938,6 +1996,9 @@ impl AudioEngine {
             headless: AtomicBool::new(false),
             clock_enabled: AtomicBool::new(false),
             headless_thread_started: AtomicBool::new(false),
+            clock_mu: Mutex::new(()),
+            clock_cv: Condvar::new(),
+            silent_frames_fed: AtomicU32::new(0),
             handles: AtomicUsize::new(1),
             shutdown: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
@@ -2028,6 +2089,7 @@ impl AudioEngine {
             pipe.seek_fallback_ms = None;
         }
         self.inner.eq_proc.lock().reset_state();
+        self.inner.silent_frames_fed.store(0, Ordering::Relaxed);
         self.inner.telemetry.request_reset();
         self.inner.viz_ring.clear();
         self.inner.analyzer.lock().reset();
@@ -2080,9 +2142,8 @@ impl AudioEngine {
         } else {
             codec_info
         };
-        let mut pipe = self.inner.pipeline.lock();
         let sb_gen = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let tap = SourceTap::new_with_input(
+        let mut tap = SourceTap::new_with_input(
             ring_samples,
             duration_hint_ms,
             label,
@@ -2095,6 +2156,13 @@ impl AudioEngine {
             0,
         );
         tap.set_waveform_track_id(media_id);
+        let mut pipe = self.inner.pipeline.lock();
+        if self.inner.standby_generation.load(Ordering::Acquire) != sb_gen {
+            let refreshed = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel) + 1;
+            if let Some(inner_tap) = Arc::get_mut(&mut tap) {
+                inner_tap.generation = refreshed;
+            }
+        }
         self.start_standby(&mut pipe, tap, source, output_rate)
     }
 
@@ -2254,6 +2322,7 @@ impl AudioEngine {
             self.inner
                 .resume_fade_total
                 .store(fade_frames, Ordering::Release);
+            self.inner.notify_clock();
         }
         if let Some(act) = self.inner.pipeline.lock().gapless.active() {
             act.notify_pump();
@@ -2285,6 +2354,9 @@ impl AudioEngine {
         self.inner
             .pending_peak_bits
             .store(f32::NAN.to_bits(), Ordering::Relaxed);
+        self.inner.pause_fade_total.store(0, Ordering::Release);
+        self.inner.resume_fade_total.store(0, Ordering::Release);
+        self.inner.silent_frames_fed.store(0, Ordering::Relaxed);
         self.inner.telemetry.set_track_lkfs(None);
         self.inner.telemetry.request_reset();
         self.inner.viz_ring.clear();
@@ -2368,6 +2440,7 @@ impl AudioEngine {
                 .store(0.0_f64.to_bits(), Ordering::Relaxed);
         }
         self.inner.eq_proc.lock().reset_state();
+        self.inner.silent_frames_fed.store(0, Ordering::Relaxed);
         self.inner.telemetry.request_reset();
         self.inner.viz_ring.clear();
         self.inner.analyzer.lock().reset();
@@ -3166,6 +3239,7 @@ impl AudioEngine {
         inner.sync_epoch.fetch_add(1, Ordering::AcqRel);
         *inner.active_decoder_desc.write() = None;
         commit_output_rate_change(inner, new_rate);
+        inner.silent_frames_fed.store(0, Ordering::Relaxed);
         inner.telemetry.request_reset();
 
         let ring_samples =
@@ -3401,6 +3475,7 @@ impl Drop for AudioEngine {
             let _ = self.inner.generation.fetch_add(1, Ordering::AcqRel);
             let _ = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel);
             self.inner.clock_enabled.store(false, Ordering::Release);
+            self.inner.notify_clock();
             *self.inner.stream.lock() = None;
             *self.inner.exclusive_stream.lock() = None;
             {
@@ -6428,5 +6503,124 @@ mod tests {
             stop_started.elapsed()
         );
         assert!(tap.is_cancelled());
+    }
+
+    #[test]
+    fn headless_clock_wakes_promptly_on_status_change_without_elapsed_jump() {
+        let engine = AudioEngine::new_headless();
+        let wav = test_wav(&engine, "headless_wake_no_jump.wav", 2.5);
+        std::thread::sleep(Duration::from_millis(40));
+
+        let play_started = Instant::now();
+        engine
+            .play_source(AudioInput::File(wav.clone()), 2_500, "wav".into())
+            .expect("play headless");
+        assert!(wait_for_status(
+            &engine,
+            PlaybackStatus::Playing,
+            Duration::from_secs(2)
+        ));
+        let wake_deadline = Instant::now() + Duration::from_millis(200);
+        while engine.snapshot_metrics().raw_position_ms == 0 {
+            assert!(
+                Instant::now() < wake_deadline,
+                "headless_clock did not wake promptly after entering Playing (elapsed {:?})",
+                play_started.elapsed()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        engine.pause();
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Paused);
+        std::thread::sleep(Duration::from_millis(20));
+        let paused_pos = engine.snapshot_metrics().raw_position_ms;
+
+        // Stay paused for 200ms while headless_clock is parked on clock_cv.
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(engine.snapshot_metrics().raw_position_ms, paused_pos);
+
+        let resume_started = Instant::now();
+        engine.resume();
+        let mut resumed_pos = paused_pos;
+        while resumed_pos == paused_pos {
+            assert!(
+                resume_started.elapsed() < Duration::from_millis(200),
+                "headless_clock did not wake promptly on resume()"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+            resumed_pos = engine.snapshot_metrics().raw_position_ms;
+        }
+        let jump_ms = resumed_pos.saturating_sub(paused_pos);
+        assert!(
+            jump_ms < 100,
+            "headless_clock elapsed jumped across pause ({paused_pos}ms -> {resumed_pos}ms, delta {jump_ms}ms)"
+        );
+
+        engine.stop();
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn silent_frames_fed_gates_idle_meter_and_viz_after_one_second() {
+        let engine = manually_clocked_engine();
+        let rate = engine.output_sample_rate();
+        assert_eq!(engine.inner.silent_frames_fed.load(Ordering::Relaxed), 0);
+        engine.inner.viz_ring.clear();
+
+        let step_frames = 480usize;
+        let mut buf = vec![0.0_f32; step_frames * STEREO];
+        let mut total_fed = 0usize;
+        while total_fed + step_frames < rate as usize {
+            assert_eq!(render_stereo(&engine.inner, &mut buf), 0);
+            total_fed += step_frames;
+        }
+
+        // The final block reaching 1s (`fed < output_rate` on entry) still feeds silence.
+        engine.inner.viz_ring.clear();
+        assert_eq!(render_stereo(&engine.inner, &mut buf), 0);
+        total_fed += step_frames;
+        assert!(total_fed >= rate as usize);
+        assert_eq!(engine.inner.viz_ring.len(), step_frames * STEREO);
+        assert_eq!(
+            engine.inner.silent_frames_fed.load(Ordering::Relaxed),
+            total_fed as u32
+        );
+
+        // Once >= 1s of silence has been fed while not playing, meter & viz_ring are gated.
+        engine.inner.viz_ring.clear();
+        assert_eq!(render_stereo(&engine.inner, &mut buf), 0);
+        assert_eq!(
+            engine.inner.viz_ring.len(),
+            0,
+            "idle callback past 1s silence should not push zeros to viz_ring"
+        );
+
+        // Verify saturating_add prevents u32 wraparound during multi-day idle sessions.
+        engine
+            .inner
+            .silent_frames_fed
+            .store(u32::MAX - 10, Ordering::Relaxed);
+        assert_eq!(render_stereo(&engine.inner, &mut buf), 0);
+        assert_eq!(
+            engine.inner.silent_frames_fed.load(Ordering::Relaxed),
+            u32::MAX
+        );
+        assert_eq!(engine.inner.viz_ring.len(), 0);
+
+        // Active audio immediately resets silent_frames_fed to 0 and resumes viz/meter updates.
+        let tap = SourceTap::new(4_096, 100, "pcm".into(), None, None, 1, true);
+        tap.ring.push(&vec![0.25_f32; step_frames * STEREO]);
+        engine
+            .inner
+            .pipeline
+            .lock()
+            .gapless
+            .set_active(Some(Arc::clone(&tap)));
+        engine.inner.status.store(STATUS_PLAYING, Ordering::Release);
+        assert_eq!(render_stereo(&engine.inner, &mut buf), step_frames);
+        assert_eq!(engine.inner.silent_frames_fed.load(Ordering::Relaxed), 0);
+        assert_eq!(engine.inner.viz_ring.len(), step_frames * STEREO);
+
+        engine.stop();
     }
 }

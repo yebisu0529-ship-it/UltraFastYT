@@ -24,21 +24,21 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Deserialize;
 
-use crate::backend::{BackendError, RytmBackend, StreamResolution};
 use crate::ServerState;
+use crate::backend::{BackendError, RytmBackend, StreamResolution};
 
 /// Audio streams up to this size are written through to the local cache.
 pub const MAX_CACHED_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Chunk size used when streaming local files.
-const READ_CHUNK: u64 = 256 * 1024;
+const READ_CHUNK: usize = 64 * 1024;
 
 /// Optional query parameters for `/api/stream/video/:id`.
 #[derive(Debug, Default, Deserialize)]
@@ -97,7 +97,8 @@ impl Resolve for PublicUpstreamDnsResolver {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::AddrNotAvailable,
                     format!("no addresses resolved for `{host}`"),
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             if resolved
                 .iter()
@@ -106,7 +107,8 @@ impl Resolve for PublicUpstreamDnsResolver {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("blocked upstream host `{host}` resolving to private or local IP"),
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             let iter: Addrs = Box::new(resolved.into_iter());
             Ok(iter)
@@ -241,10 +243,9 @@ pub(crate) async fn send_upstream_request(
         if let Some(range) = range_header {
             request = request.header(header::RANGE, range);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| BackendError::Upstream(format!("upstream fetch for `{id}` failed: {e}")))?;
+        let response = request.send().await.map_err(|e| {
+            BackendError::Upstream(format!("upstream fetch for `{id}` failed: {e}"))
+        })?;
 
         if matches!(
             response.status(),
@@ -349,14 +350,8 @@ async fn stream_media(
     // 1. In-memory video primer hit: hovered/prefetched videos start from
     //    bytes already resident in localhost RAM.
     if is_video {
-        if let Some(response) = serve_from_video_primer(
-            state,
-            id,
-            itag,
-            max_height,
-            range_header.as_deref(),
-        )
-        .await
+        if let Some(response) =
+            serve_from_video_primer(state, id, itag, max_height, range_header.as_deref()).await
         {
             return Ok(response);
         }
@@ -367,7 +362,8 @@ async fn stream_media(
         if let Some(path) = state.backend.get_cached_audio_path(id.to_string()).await {
             if let Ok(metadata) = tokio::fs::metadata(&path).await {
                 let mime = mime_for_path(&path);
-                return serve_file_range(&path, metadata.len(), &mime, range_header.as_deref()).await;
+                return serve_file_range(&path, metadata.len(), &mime, range_header.as_deref())
+                    .await;
             }
         }
     }
@@ -515,10 +511,7 @@ async fn stream_media(
     let mut response = (status, body).into_response();
     let response_headers = response.headers_mut();
     response_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    response_headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response_headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&mime)
@@ -613,10 +606,7 @@ async fn serve_primer_closed(
     let mut response = (StatusCode::PARTIAL_CONTENT, Body::from(body)).into_response();
     let response_headers = response.headers_mut();
     response_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    response_headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response_headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&cached.mime_type)
@@ -678,8 +668,8 @@ async fn serve_primer_open(
         Some(&tail_range),
         resolution.user_agent.as_deref(),
     )
-        .await
-        .ok()?;
+    .await
+    .ok()?;
     if upstream.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return None;
     }
@@ -695,10 +685,7 @@ async fn serve_primer_open(
     let mut response = (StatusCode::PARTIAL_CONTENT, body).into_response();
     let response_headers = response.headers_mut();
     response_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    response_headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response_headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&cached.mime_type)
@@ -772,9 +759,8 @@ async fn serve_file_range(
     );
     response_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(take));
     if status == StatusCode::PARTIAL_CONTENT {
-        let content_range =
-            HeaderValue::from_str(&format!("bytes {start}-{end}/{len}"))
-                .map_err(|e| BackendError::Internal(format!("content-range build failed: {e}")))?;
+        let content_range = HeaderValue::from_str(&format!("bytes {start}-{end}/{len}"))
+            .map_err(|e| BackendError::Internal(format!("content-range build failed: {e}")))?;
         response_headers.insert(header::CONTENT_RANGE, content_range);
     }
     Ok(response)
@@ -860,22 +846,26 @@ fn file_stream(
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     use tokio::io::AsyncReadExt;
 
-    futures_util::stream::unfold((file, remaining), |(mut file, mut remaining)| async move {
-        if remaining == 0 {
-            return None;
-        }
-        let want = remaining.min(READ_CHUNK) as usize;
-        let mut buffer = vec![0u8; want];
-        match file.read(&mut buffer).await {
-            Ok(0) => None,
-            Ok(n) => {
-                remaining -= n as u64;
-                buffer.truncate(n);
-                Some((Ok(Bytes::from(buffer)), (file, remaining)))
+    let initial_cap = remaining.min(READ_CHUNK as u64) as usize;
+    futures_util::stream::unfold(
+        Some((file.take(remaining), BytesMut::with_capacity(initial_cap))),
+        |state| async move {
+            let (mut reader, mut buf) = state?;
+            if reader.limit() == 0 {
+                return None;
             }
-            Err(err) => Some((Err(err), (file, remaining))),
-        }
-    })
+            let want = reader.limit().min(READ_CHUNK as u64) as usize;
+            buf.reserve(want);
+            match reader.read_buf(&mut buf).await {
+                Ok(0) => None,
+                Ok(_) => {
+                    let chunk = buf.split().freeze();
+                    Some((Ok(chunk), Some((reader, buf))))
+                }
+                Err(err) => Some((Err(err), None)),
+            }
+        },
+    )
 }
 
 /// Forward upstream chunks to the client while buffering them for the write-through cache.
@@ -890,7 +880,14 @@ fn cache_tee_stream(
     caching: bool,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     futures_util::stream::unfold(
-        (Box::pin(upstream), backend, id, mime_type, Vec::new(), caching),
+        (
+            Box::pin(upstream),
+            backend,
+            id,
+            mime_type,
+            Vec::new(),
+            caching,
+        ),
         |mut state| async move {
             match state.0.next().await {
                 Some(Ok(chunk)) => {
@@ -908,10 +905,7 @@ fn cache_tee_stream(
                 None => {
                     if state.5 && !state.4.is_empty() {
                         let (_, backend, id, mime_type, buffer, _) = state;
-                        if let Err(err) = backend
-                            .store_cached_audio(id, mime_type, buffer)
-                            .await
-                        {
+                        if let Err(err) = backend.store_cached_audio(id, mime_type, buffer).await {
                             tracing::warn!(error = %err, "audio cache write-through failed");
                         }
                     }
@@ -954,15 +948,20 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::{
-        MockBackend, VideoPrimerCache, VideoPrimerEntry, VIDEO_PRIMER_CAPACITY,
-        VIDEO_PRIMER_MAX_ENTRY_BYTES, VIDEO_PRIMER_TTL,
+        MockBackend, VIDEO_PRIMER_CAPACITY, VIDEO_PRIMER_MAX_ENTRY_BYTES, VIDEO_PRIMER_TTL,
+        VideoPrimerCache, VideoPrimerEntry,
     };
 
     // -----------------------------------------------------------------------------------
     // VideoPrimerCache unit tests
     // -----------------------------------------------------------------------------------
 
-    fn primer_entry(id: &str, itag: Option<u32>, max_height: Option<u32>, byte_len: usize) -> VideoPrimerEntry {
+    fn primer_entry(
+        id: &str,
+        itag: Option<u32>,
+        max_height: Option<u32>,
+        byte_len: usize,
+    ) -> VideoPrimerEntry {
         VideoPrimerEntry {
             video_id: id.to_string(),
             itag,
@@ -980,7 +979,12 @@ mod tests {
         assert!(cache.is_empty());
 
         // Oversized prefixes are clamped to the per-entry byte limit.
-        cache.insert(primer_entry("big", None, None, VIDEO_PRIMER_MAX_ENTRY_BYTES + 1));
+        cache.insert(primer_entry(
+            "big",
+            None,
+            None,
+            VIDEO_PRIMER_MAX_ENTRY_BYTES + 1,
+        ));
         let cached = cache.get("big", None, None).expect("entry stored");
         assert_eq!(cached.bytes.len(), VIDEO_PRIMER_MAX_ENTRY_BYTES);
 
@@ -995,7 +999,11 @@ mod tests {
         cache.insert(primer_entry("vid", Some(137), Some(1080), 32));
         assert_eq!(cache.len(), 2);
         assert_eq!(
-            cache.get("vid", Some(137), Some(1080)).expect("re-primed").bytes.len(),
+            cache
+                .get("vid", Some(137), Some(1080))
+                .expect("re-primed")
+                .bytes
+                .len(),
             32
         );
 
@@ -1021,7 +1029,10 @@ mod tests {
         cache.insert(overflow);
 
         assert_eq!(cache.len(), VIDEO_PRIMER_CAPACITY);
-        assert!(cache.get("old", None, None).is_none(), "oldest entry evicted");
+        assert!(
+            cache.get("old", None, None).is_none(),
+            "oldest entry evicted"
+        );
         assert!(cache.get("overflow", None, None).is_some());
     }
 
@@ -1032,7 +1043,10 @@ mod tests {
         stale.created_at = Instant::now() - VIDEO_PRIMER_TTL - Duration::from_secs(1);
         cache.insert(stale);
 
-        assert!(cache.get("stale", None, None).is_none(), "expired entry not served");
+        assert!(
+            cache.get("stale", None, None).is_none(),
+            "expired entry not served"
+        );
         cache.insert(primer_entry("fresh", None, None, 8));
         assert_eq!(cache.len(), 1, "expired entry purged by the next insert");
         assert!(cache.get("fresh", None, None).is_some());
@@ -1040,14 +1054,35 @@ mod tests {
 
     #[test]
     fn primer_range_parses_only_start_at_zero_shapes() {
-        assert_eq!(PrimerRange::parse(Some("bytes=0-")), Some(PrimerRange::Open));
-        assert_eq!(PrimerRange::parse(Some("bytes=0-99")), Some(PrimerRange::Closed(99)));
+        assert_eq!(
+            PrimerRange::parse(Some("bytes=0-")),
+            Some(PrimerRange::Open)
+        );
+        assert_eq!(
+            PrimerRange::parse(Some("bytes=0-99")),
+            Some(PrimerRange::Closed(99))
+        );
         assert_eq!(PrimerRange::parse(None), None);
-        assert_eq!(PrimerRange::parse(Some("bytes=5-")), Some(PrimerRange::Other));
-        assert_eq!(PrimerRange::parse(Some("bytes=-4")), Some(PrimerRange::Other));
-        assert_eq!(PrimerRange::parse(Some("bytes=0-1,5-6")), Some(PrimerRange::Other));
-        assert_eq!(PrimerRange::parse(Some("chunks=0-9")), Some(PrimerRange::Other));
-        assert_eq!(PrimerRange::parse(Some("bytes=abc")), Some(PrimerRange::Other));
+        assert_eq!(
+            PrimerRange::parse(Some("bytes=5-")),
+            Some(PrimerRange::Other)
+        );
+        assert_eq!(
+            PrimerRange::parse(Some("bytes=-4")),
+            Some(PrimerRange::Other)
+        );
+        assert_eq!(
+            PrimerRange::parse(Some("bytes=0-1,5-6")),
+            Some(PrimerRange::Other)
+        );
+        assert_eq!(
+            PrimerRange::parse(Some("chunks=0-9")),
+            Some(PrimerRange::Other)
+        );
+        assert_eq!(
+            PrimerRange::parse(Some("bytes=abc")),
+            Some(PrimerRange::Other)
+        );
     }
 
     // -----------------------------------------------------------------------------------
@@ -1109,8 +1144,7 @@ mod tests {
                         HeaderValue::from_str(&format!("bytes {start}-{end}/{}", stub.total))
                             .unwrap(),
                     );
-                    response_headers
-                        .insert(header::CONTENT_LENGTH, HeaderValue::from(take as u64));
+                    response_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(take as u64));
                     response_headers
                         .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
                     response
@@ -1120,10 +1154,8 @@ mod tests {
                     let response_headers = response.headers_mut();
                     response_headers
                         .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                    response_headers.insert(
-                        header::CONTENT_LENGTH,
-                        HeaderValue::from(stub.total as u64),
-                    );
+                    response_headers
+                        .insert(header::CONTENT_LENGTH, HeaderValue::from(stub.total as u64));
                     response_headers
                         .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
                     response
@@ -1146,7 +1178,9 @@ mod tests {
             .expect("stub upstream binds");
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("stub upstream serves");
+            axum::serve(listener, app)
+                .await
+                .expect("stub upstream serves");
         });
         (port, stub)
     }
@@ -1196,16 +1230,26 @@ mod tests {
         assert_eq!(stub.requested_ranges(), vec!["bytes=0-524287"]);
 
         // bytes=0-N fully covered by the prefix: instant 206 straight from RAM.
-        let response = stream_media(&state, "vid", &range_headers("bytes=0-4095"), true, None, None)
-            .await
-            .expect("stream responds");
+        let response = stream_media(
+            &state,
+            "vid",
+            &range_headers("bytes=0-4095"),
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("stream responds");
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
         let expected_range = format!("bytes 0-4095/{total}");
         assert_eq!(
             response.headers().get(header::CONTENT_RANGE).unwrap(),
             expected_range.as_str()
         );
-        assert_eq!(response.headers().get(header::CONTENT_LENGTH).unwrap(), "4096");
+        assert_eq!(
+            response.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "4096"
+        );
         assert_eq!(
             response.headers().get(header::CONTENT_TYPE).unwrap(),
             "video/mp4; codecs=\"h264\""
@@ -1217,10 +1261,16 @@ mod tests {
         assert_eq!(stub.hit_count(), 1, "closed range served from RAM only");
 
         // A closed range beyond the prefix falls back to the upstream path.
-        let response =
-            stream_media(&state, "vid", &range_headers("bytes=0-999999"), true, None, None)
-                .await
-                .expect("stream responds");
+        let response = stream_media(
+            &state,
+            "vid",
+            &range_headers("bytes=0-999999"),
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("stream responds");
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
         let expected_range = format!("bytes 0-{}/{total}", total - 1);
         assert_eq!(
@@ -1243,10 +1293,16 @@ mod tests {
         assert_eq!(stub.requested_ranges(), vec!["bytes=0-524287"]);
 
         // Streaming that same itag is served from the RAM prefix...
-        let response =
-            stream_media(&state, "vid", &range_headers("bytes=0-2047"), true, Some(137), None)
-                .await
-                .expect("stream responds");
+        let response = stream_media(
+            &state,
+            "vid",
+            &range_headers("bytes=0-2047"),
+            true,
+            Some(137),
+            None,
+        )
+        .await
+        .expect("stream responds");
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
         let expected_range = format!("bytes 0-2047/{total}");
         assert_eq!(
@@ -1256,9 +1312,16 @@ mod tests {
         assert_eq!(stub.hit_count(), 1);
 
         // ...while a different variant falls back to the upstream path.
-        let response = stream_media(&state, "vid", &range_headers("bytes=0-2047"), true, None, None)
-            .await
-            .expect("stream responds");
+        let response = stream_media(
+            &state,
+            "vid",
+            &range_headers("bytes=0-2047"),
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("stream responds");
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(stub.hit_count(), 2);
 
@@ -1381,9 +1444,63 @@ mod tests {
                 "{bad} must be blocked"
             );
         }
-        let ok = reqwest::Url::parse("https://rr1---sn-a5mlrn7z.googlevideo.com/videoplayback").unwrap();
+        let ok =
+            reqwest::Url::parse("https://rr1---sn-a5mlrn7z.googlevideo.com/videoplayback").unwrap();
         assert!(validate_upstream_url(&ok, None, false).is_ok());
         let local_inv = reqwest::Url::parse("http://127.0.0.1:3000/videoplayback").unwrap();
         assert!(validate_upstream_url(&local_inv, Some("http://127.0.0.1:3000"), false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn serve_file_range_streams_multi_chunk_and_partial_windows_without_truncation() {
+        let dir = std::env::temp_dir()
+            .join("rytm-proxy-file-stream")
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let empty_path = dir.join("empty.opus");
+        std::fs::write(&empty_path, []).unwrap();
+        let empty_resp = serve_file_range(&empty_path, 0, "audio/ogg", None)
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::OK);
+        let empty_body = axum::body::to_bytes(empty_resp.into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(empty_body.is_empty());
+
+        let total = 200 * 1024 + 317;
+        let pattern = media_pattern(total);
+        let audio_path = dir.join("track.opus");
+        std::fs::write(&audio_path, &pattern).unwrap();
+
+        let full_resp = serve_file_range(&audio_path, total as u64, "audio/ogg", None)
+            .await
+            .unwrap();
+        assert_eq!(full_resp.status(), StatusCode::OK);
+        let full_bytes = axum::body::to_bytes(full_resp.into_body(), total + 1024)
+            .await
+            .unwrap();
+        assert_eq!(full_bytes.as_ref(), pattern.as_slice());
+
+        let partial_resp = serve_file_range(
+            &audio_path,
+            total as u64,
+            "audio/ogg",
+            Some("bytes=50000-150000"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial_resp.headers().get(header::CONTENT_RANGE).unwrap(),
+            format!("bytes 50000-150000/{total}").as_str()
+        );
+        let partial_bytes = axum::body::to_bytes(partial_resp.into_body(), total)
+            .await
+            .unwrap();
+        assert_eq!(partial_bytes.as_ref(), &pattern[50_000..=150_000]);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

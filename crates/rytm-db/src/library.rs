@@ -1007,6 +1007,22 @@ impl LibraryDb {
         })
     }
 
+    /// Returns `(entry_count, total_bytes)` across `audio_cache_index` without
+    /// loading every cached row into memory.
+    pub fn cache_summary_stats(&self) -> Result<(usize, u64)> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM audio_cache_index",
+            )?;
+            let (count, total_bytes) = stmt.query_row(params![], |row| {
+                let count = row.get::<_, i64>(0)?.max(0);
+                let total = row.get::<_, i64>(1)?.max(0) as u64;
+                Ok((usize::try_from(count).unwrap_or(usize::MAX), total))
+            })?;
+            Ok((count, total_bytes))
+        })
+    }
+
     fn cache_entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AudioCacheEntry> {
         Ok(AudioCacheEntry {
             id: row.get(0)?,
@@ -2582,9 +2598,11 @@ mod tests {
     #[test]
     fn audio_cache_lru_and_video_resume_details_use_cached_statements() -> Result<()> {
         let db = LibraryDb::open_in_memory()?;
+        assert_eq!(db.cache_summary_stats()?, (0, 0));
         db.cache_record("c1", "c1.opus", 100, "audio/opus")?;
         std::thread::sleep(Duration::from_millis(5));
         db.cache_record("c2", "c2.opus", 200, "audio/opus")?;
+        assert_eq!(db.cache_summary_stats()?, (2, 300));
         std::thread::sleep(Duration::from_millis(5));
         assert!(db.cache_touch("c1")?);
         assert!(!db.cache_touch("missing")?);
@@ -2593,6 +2611,7 @@ mod tests {
         assert_eq!(lru, vec!["c2", "c1"]);
         assert!(db.cache_remove("c2")?);
         assert!(db.cache_entry("c2")?.is_none());
+        assert_eq!(db.cache_summary_stats()?, (1, 100));
 
         let item = VideoItem {
             id: "vid-1".to_string(),

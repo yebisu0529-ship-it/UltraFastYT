@@ -1,11 +1,11 @@
 //! LRU-bounded on-disk audio cache backed by the `audio_cache_index` table.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use parking_lot::Mutex;
@@ -27,6 +27,14 @@ const BYTES_PER_MB: u64 = 1_048_576;
 /// writes from a crashed run cannot accumulate forever.
 const STALE_PART_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
+type VerifiedFileMap = HashMap<String, (u64, Option<SystemTime>)>;
+
+enum CachedFileStatus {
+    Verified,
+    MissingOrNotFile,
+    InvalidSegment,
+}
+
 /// Serves cached audio files from `<data_dir>/cache/audio` under an LRU byte
 /// budget. Cheap to clone; every clone shares the caller's [`LibraryDb`] and
 /// cache mutation lock.
@@ -36,6 +44,7 @@ pub struct AudioCacheManager {
     max_bytes: u64,
     db: LibraryDb,
     lock: Arc<Mutex<()>>,
+    verified_files: Arc<Mutex<VerifiedFileMap>>,
 }
 
 impl AudioCacheManager {
@@ -50,6 +59,7 @@ impl AudioCacheManager {
             max_bytes: max_mb.saturating_mul(BYTES_PER_MB),
             db,
             lock: Arc::new(Mutex::new(())),
+            verified_files: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -88,6 +98,7 @@ impl AudioCacheManager {
             &self.db,
             &self.cache_dir,
             self.max_bytes,
+            &self.verified_files,
             id,
             &file_name,
             ext,
@@ -116,6 +127,7 @@ impl AudioCacheManager {
         Ok(StreamingCachePart {
             db: self.db.clone(),
             lock: Arc::clone(&self.lock),
+            verified_files: Arc::clone(&self.verified_files),
             cache_dir: self.cache_dir.clone(),
             max_bytes: self.max_bytes,
             track_id: track_id.to_string(),
@@ -127,6 +139,29 @@ impl AudioCacheManager {
             written: 0,
             committed: false,
         })
+    }
+
+    fn check_cached_file(&self, file_name: &str, path: &Path) -> CachedFileStatus {
+        let meta = match fs::metadata(path) {
+            Ok(meta) if meta.is_file() => meta,
+            _ => {
+                self.verified_files.lock().remove(file_name);
+                return CachedFileStatus::MissingOrNotFile;
+            }
+        };
+        let stamp = (meta.len(), meta.modified().ok());
+        if self.verified_files.lock().get(file_name).copied() == Some(stamp) {
+            return CachedFileStatus::Verified;
+        }
+        if webm::check_segment_length(path).is_ok() {
+            self.verified_files
+                .lock()
+                .insert(file_name.to_string(), stamp);
+            CachedFileStatus::Verified
+        } else {
+            self.verified_files.lock().remove(file_name);
+            CachedFileStatus::InvalidSegment
+        }
     }
 
     /// Returns the cached file path and its MIME type, refreshing the LRU
@@ -144,16 +179,18 @@ impl AudioCacheManager {
         };
         if !is_safe_cache_filename(&entry.file_name) {
             tracing::warn!(id = %id, file_name = %entry.file_name, "rejected unsafe cached file name");
+            self.verified_files.lock().remove(&entry.file_name);
             let _ = self.db.cache_remove(id);
             return None;
         }
         let path = self.cache_dir.join(&entry.file_name);
-        if !path.is_file() {
-            let _ = self.db.cache_remove(id);
-            return None;
-        }
-        if webm::check_segment_length(&path).is_err() {
-            return None;
+        match self.check_cached_file(&entry.file_name, &path) {
+            CachedFileStatus::Verified => {}
+            CachedFileStatus::MissingOrNotFile => {
+                let _ = self.db.cache_remove(id);
+                return None;
+            }
+            CachedFileStatus::InvalidSegment => return None,
         }
         // Best-effort refresh: a failed touch must not hide the hit.
         let _ = self.db.cache_touch(id);
@@ -165,6 +202,7 @@ impl AudioCacheManager {
     pub fn evict(&self, id: &str) -> Result<()> {
         let _guard = self.lock.lock();
         if let Some(entry) = self.db.cache_entry(id)? {
+            self.verified_files.lock().remove(&entry.file_name);
             self.db.cache_remove(id)?;
             if is_safe_cache_filename(&entry.file_name) {
                 remove_cache_file(&self.cache_dir.join(&entry.file_name))?;
@@ -178,8 +216,11 @@ impl AudioCacheManager {
         let files = self.db.browse_track_flags(tracks)?;
         for (index, name) in files {
             tracks[index].is_cached = is_safe_cache_filename(&name) && {
-                let path = self.cache_dir.join(name);
-                path.is_file() && webm::check_segment_length(&path).is_ok()
+                let path = self.cache_dir.join(&name);
+                matches!(
+                    self.check_cached_file(&name, &path),
+                    CachedFileStatus::Verified
+                )
             };
         }
         Ok(())
@@ -187,10 +228,10 @@ impl AudioCacheManager {
 
     /// Reports the cache state for the settings and library screens.
     pub fn summary(&self) -> Result<CacheSummary> {
-        let entries = self.db.cache_entries_lru()?;
+        let (entry_count, total_bytes) = self.db.cache_summary_stats()?;
         Ok(CacheSummary {
-            entry_count: entries.len(),
-            total_bytes: entries.iter().map(|entry| entry.size_bytes).sum(),
+            entry_count,
+            total_bytes,
             max_bytes: self.max_bytes,
             cache_dir: self.cache_dir.to_string_lossy().into_owned(),
         })
@@ -200,6 +241,7 @@ impl AudioCacheManager {
     /// leftovers). Entries that could not be deleted keep their index rows.
     pub fn clear_all(&self) -> Result<()> {
         let _guard = self.lock.lock();
+        self.verified_files.lock().clear();
         fs::create_dir_all(&self.cache_dir)?;
         let entries = self.db.cache_entries_lru()?;
         let mut indexed_names = HashSet::new();
@@ -257,6 +299,7 @@ impl AudioCacheManager {
 pub struct StreamingCachePart {
     db: LibraryDb,
     lock: Arc<Mutex<()>>,
+    verified_files: Arc<Mutex<VerifiedFileMap>>,
     cache_dir: PathBuf,
     max_bytes: u64,
     track_id: String,
@@ -285,7 +328,9 @@ impl StreamingCachePart {
     /// `.part` file is removed and the index stays untouched.
     pub fn finish(mut self) -> Result<PathBuf> {
         let mut file = self.file.take().ok_or_else(|| {
-            DbError::Io(std::io::Error::other("streaming cache part already finished"))
+            DbError::Io(std::io::Error::other(
+                "streaming cache part already finished",
+            ))
         })?;
         file.flush()?;
         drop(file); // release the write handle before the rename
@@ -295,6 +340,7 @@ impl StreamingCachePart {
             &self.db,
             &self.cache_dir,
             self.max_bytes,
+            &self.verified_files,
             &self.track_id,
             &self.file_name,
             ext_from_mime(&self.mime_type),
@@ -368,6 +414,7 @@ fn commit_part_and_index(
     db: &LibraryDb,
     cache_dir: &Path,
     max_bytes: u64,
+    verified_files: &Mutex<VerifiedFileMap>,
     id: &str,
     file_name: &str,
     ext: &str,
@@ -443,16 +490,29 @@ fn commit_part_and_index(
     // committed and the stored filename is verified safe.
     if let Some(previous) = previous
         && previous.file_name != committed_name
-        && is_safe_cache_filename(&previous.file_name)
     {
-        let previous_path = cache_dir.join(&previous.file_name);
-        let _ = fs::remove_file(&previous_path);
+        verified_files.lock().remove(&previous.file_name);
+        if is_safe_cache_filename(&previous.file_name) {
+            let previous_path = cache_dir.join(&previous.file_name);
+            let _ = fs::remove_file(&previous_path);
+        }
+    }
+
+    if is_safe_cache_filename(&committed_name)
+        && let Ok(meta) = fs::metadata(&committed_path)
+        && meta.is_file()
+    {
+        verified_files
+            .lock()
+            .insert(committed_name, (meta.len(), meta.modified().ok()));
+    } else {
+        verified_files.lock().remove(&committed_name);
     }
 
     // The entry is already on disk and in the index: a transient LRU
     // failure (e.g. a cached file still held by a player) must not abort
     // an already-committed entry.
-    if let Err(err) = enforce_lru_db(db, cache_dir, max_bytes) {
+    if let Err(err) = enforce_lru_db(db, cache_dir, max_bytes, verified_files) {
         tracing::warn!(
             id = %id,
             error = %err,
@@ -465,7 +525,12 @@ fn commit_part_and_index(
 /// Evicts entries in least-recently-accessed order until the total fits
 /// `max_bytes`. A budget of 0 keeps everything. Callers must hold the shared
 /// cache lock.
-fn enforce_lru_db(db: &LibraryDb, cache_dir: &Path, max_bytes: u64) -> Result<()> {
+fn enforce_lru_db(
+    db: &LibraryDb,
+    cache_dir: &Path,
+    max_bytes: u64,
+    verified_files: &Mutex<VerifiedFileMap>,
+) -> Result<()> {
     if max_bytes == 0 {
         return Ok(());
     }
@@ -482,6 +547,7 @@ fn enforce_lru_db(db: &LibraryDb, cache_dir: &Path, max_bytes: u64) -> Result<()
                 file_name = %entry.file_name,
                 "skipping unsafe cache filename during eviction"
             );
+            verified_files.lock().remove(&entry.file_name);
             total = total.saturating_sub(entry.size_bytes);
             db.cache_remove(&entry.id)?;
             continue;
@@ -492,6 +558,7 @@ fn enforce_lru_db(db: &LibraryDb, cache_dir: &Path, max_bytes: u64) -> Result<()
             deletion_failure.get_or_insert(err);
             continue;
         }
+        verified_files.lock().remove(&entry.file_name);
         total = total.saturating_sub(entry.size_bytes);
         tracing::debug!(
             id = %entry.id,
@@ -773,7 +840,10 @@ mod tests {
         let cache = manager(dir.path(), 4);
 
         let path = cache.write_cached_bytes("t1", "m4a", "audio/mp4", b"ABCDEFGH")?;
-        assert_eq!(path.parent(), Some(dir.path().join("cache").join("audio").as_path()));
+        assert_eq!(
+            path.parent(),
+            Some(dir.path().join("cache").join("audio").as_path())
+        );
         assert_eq!(path.extension().and_then(|s| s.to_str()), Some("m4a"));
         assert!(
             path.file_name()
@@ -941,7 +1011,12 @@ mod tests {
         assert!(cache.db.cache_entry("b")?.is_none());
         assert_eq!(cache.summary()?.total_bytes, (800 * KIB) as u64);
 
-        let result = enforce_lru_db(&cache.db, cache.dir(), (300 * KIB) as u64);
+        let result = enforce_lru_db(
+            &cache.db,
+            cache.dir(),
+            (300 * KIB) as u64,
+            &cache.verified_files,
+        );
         assert!(matches!(result, Err(DbError::Io(_))));
         assert!(!newest.exists());
         assert!(cache.db.cache_entry("c")?.is_none());
@@ -949,7 +1024,12 @@ mod tests {
 
         drop(handle);
         let normal = fs::File::open(&oldest)?;
-        enforce_lru_db(&cache.db, cache.dir(), (300 * KIB) as u64)?;
+        enforce_lru_db(
+            &cache.db,
+            cache.dir(),
+            (300 * KIB) as u64,
+            &cache.verified_files,
+        )?;
         drop(normal);
         assert!(!oldest.exists());
         assert_eq!(cache.summary()?.entry_count, 0);
@@ -1056,7 +1136,10 @@ mod tests {
         let cache = manager(dir.path(), 1);
 
         assert!(!stale.exists(), "a stale .part must be swept on startup");
-        assert!(fresh.exists(), "a fresh .part must survive the startup sweep");
+        assert!(
+            fresh.exists(),
+            "a fresh .part must survive the startup sweep"
+        );
         assert_eq!(cache.summary()?.entry_count, 0);
         Ok(())
     }
@@ -1083,7 +1166,10 @@ mod tests {
         assert!(part_path.exists());
         let path = part.finish()?;
 
-        assert_eq!(path.parent(), Some(dir.path().join("cache").join("audio").as_path()));
+        assert_eq!(
+            path.parent(),
+            Some(dir.path().join("cache").join("audio").as_path())
+        );
         assert_eq!(path.extension().and_then(|s| s.to_str()), Some("m4a"));
         assert!(
             path.file_name()
@@ -1116,8 +1202,14 @@ mod tests {
             assert!(part_path.exists());
         } // dropped uncommitted
 
-        assert!(!part_path.exists(), "an uncommitted .part must be deleted on drop");
-        assert!(cache.get_cached_file("s2").is_none(), "no index row may exist");
+        assert!(
+            !part_path.exists(),
+            "an uncommitted .part must be deleted on drop"
+        );
+        assert!(
+            cache.get_cached_file("s2").is_none(),
+            "no index row may exist"
+        );
         assert_eq!(cache.summary()?.entry_count, 0);
         assert_eq!(fs::read_dir(cache.dir())?.count(), 0);
 
@@ -1351,6 +1443,7 @@ mod tests {
             &db,
             cache.dir(),
             cache.max_bytes(),
+            &cache.verified_files,
             "collision-track",
             existing_name,
             "m4a",
@@ -1394,6 +1487,182 @@ mod tests {
         assert_eq!(fs::read(&initial_path)?, b"pre-existing-untouched");
         assert_eq!(fs::read(&committed_path)?, b"copied-payload");
         assert!(!part_path.exists());
+        Ok(())
+    }
+
+    fn valid_webm_fixture() -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(64);
+        // EBML Header (4-byte ID + 1-byte VINT size 31 + 31-byte standard WebM header)
+        bytes.extend_from_slice(&[
+            0x1A, 0x45, 0xDF, 0xA3, 0x9F, // EBML (size 31)
+            0x42, 0x86, 0x81, 0x01, // EBMLVersion = 1
+            0x42, 0xF7, 0x81, 0x01, // EBMLReadVersion = 1
+            0x42, 0xF2, 0x81, 0x04, // EBMLMaxIDLength = 4
+            0x42, 0xF3, 0x81, 0x08, // EBMLMaxSizeLength = 8
+            0x42, 0x82, 0x84, b'w', b'e', b'b', b'm', // DocType = "webm"
+            0x42, 0x87, 0x81, 0x02, // DocTypeVersion = 2
+            0x42, 0x85, 0x81, 0x02, // DocTypeReadVersion = 2
+        ]);
+        // Segment (4-byte ID + 8-byte VINT size 16 + 16-byte Void payload)
+        bytes.extend_from_slice(&[
+            0x18, 0x53, 0x80, 0x67, // Segment
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, // Segment length = 16
+            0xEC, 0x8E, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        assert_eq!(bytes.len(), 64);
+        bytes
+    }
+
+    #[test]
+    fn summary_matches_exact_count_and_bytes_via_sql_stats() -> Result<()> {
+        let dir = tempdir()?;
+        let cache = manager(dir.path(), 8);
+
+        assert_eq!(cache.summary()?.entry_count, 0);
+        assert_eq!(cache.summary()?.total_bytes, 0);
+
+        cache.write_cached_bytes("s-a", "m4a", "audio/mp4", &[1u8; 123])?;
+        cache.write_cached_bytes("s-b", "m4a", "audio/mp4", &[2u8; 4567])?;
+        cache.write_cached_bytes("s-c", "webm", "audio/webm", &valid_webm_fixture())?;
+
+        let s1 = cache.summary()?;
+        assert_eq!(s1.entry_count, 3);
+        assert_eq!(s1.total_bytes, 123 + 4567 + 64);
+
+        cache.write_cached_bytes("s-b", "m4a", "audio/mp4", &[3u8; 1000])?;
+        let s2 = cache.summary()?;
+        assert_eq!(s2.entry_count, 3);
+        assert_eq!(s2.total_bytes, 123 + 1000 + 64);
+
+        cache.evict("s-a")?;
+        let s3 = cache.summary()?;
+        assert_eq!(s3.entry_count, 2);
+        assert_eq!(s3.total_bytes, 1000 + 64);
+
+        cache.clear_all()?;
+        let s4 = cache.summary()?;
+        assert_eq!(s4.entry_count, 0);
+        assert_eq!(s4.total_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_files_invalidates_immediately_on_truncate_modify_delete_and_eviction() -> Result<()>
+    {
+        let dir = tempdir()?;
+        let cache = manager(dir.path(), 1);
+        let valid_webm = valid_webm_fixture();
+
+        let mk_track = |id: &str| rytm_core::Track {
+            id: id.to_string(),
+            title: id.to_string(),
+            ..Default::default()
+        };
+
+        // 1. Truncating a verified WebM file invalidates verified_files and reports uncached.
+        let path_trunc = cache.write_cached_bytes("w-trunc", "webm", "audio/webm", &valid_webm)?;
+        let name_trunc = path_trunc
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("filename")
+            .to_string();
+        assert!(cache.get_cached_file("w-trunc").is_some());
+        assert!(cache.verified_files.lock().contains_key(&name_trunc));
+        let mut tracks = vec![mk_track("w-trunc")];
+        cache.annotate_tracks(&mut tracks)?;
+        assert!(tracks[0].is_cached);
+
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path_trunc)?
+            .set_len(56)?;
+        cache.annotate_tracks(&mut tracks)?;
+        assert!(!tracks[0].is_cached);
+        assert!(!cache.verified_files.lock().contains_key(&name_trunc));
+        assert!(cache.get_cached_file("w-trunc").is_none());
+
+        // 2. Modifying a verified WebM file in-place (same byte length, updated mtime, truncated
+        // segment header) invalidates verified_files and reports uncached.
+        let path_mod = cache.write_cached_bytes("w-mod", "webm", "audio/webm", &valid_webm)?;
+        let name_mod = path_mod
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("filename")
+            .to_string();
+        assert!(cache.get_cached_file("w-mod").is_some());
+        assert!(cache.verified_files.lock().contains_key(&name_mod));
+
+        let mut corrupted = valid_webm.clone();
+        corrupted[47] = 0x78; // declares 120-byte segment inside a 64-byte file
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&path_mod)?;
+            f.write_all(&corrupted)?;
+            f.set_modified(SystemTime::now() + Duration::from_secs(2))?;
+        }
+        let mut mod_tracks = vec![mk_track("w-mod")];
+        cache.annotate_tracks(&mut mod_tracks)?;
+        assert!(!mod_tracks[0].is_cached);
+        assert!(!cache.verified_files.lock().contains_key(&name_mod));
+        assert!(cache.get_cached_file("w-mod").is_none());
+
+        // 3. Deleting a verified file out-of-band invalidates verified_files and heals on get.
+        let path_del = cache.write_cached_bytes("w-del", "webm", "audio/webm", &valid_webm)?;
+        let name_del = path_del
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("filename")
+            .to_string();
+        assert!(cache.verified_files.lock().contains_key(&name_del));
+        fs::remove_file(&path_del)?;
+
+        let mut del_tracks = vec![mk_track("w-del")];
+        cache.annotate_tracks(&mut del_tracks)?;
+        assert!(!del_tracks[0].is_cached);
+        assert!(!cache.verified_files.lock().contains_key(&name_del));
+        assert!(cache.get_cached_file("w-del").is_none());
+        assert!(cache.db.cache_entry("w-del")?.is_none());
+
+        // 4. Superseded replacement, evict, LRU eviction, and clear_all purge verified_files.
+        let path_v1 = cache.write_cached_bytes("w-rep", "m4a", "audio/mp4", b"v1")?;
+        let name_v1 = path_v1
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap()
+            .to_string();
+        assert!(cache.verified_files.lock().contains_key(&name_v1));
+
+        let path_v2 = cache.write_cached_bytes("w-rep", "m4a", "audio/mp4", b"v2-new")?;
+        let name_v2 = path_v2
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap()
+            .to_string();
+        assert!(!cache.verified_files.lock().contains_key(&name_v1));
+        assert!(cache.verified_files.lock().contains_key(&name_v2));
+
+        cache.evict("w-rep")?;
+        assert!(!cache.verified_files.lock().contains_key(&name_v2));
+
+        let lru_old =
+            cache.write_cached_bytes("lru-1", "m4a", "audio/mp4", &vec![0u8; 700 * KIB])?;
+        let name_lru_old = lru_old
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap()
+            .to_string();
+        assert!(cache.verified_files.lock().contains_key(&name_lru_old));
+        let lru_new =
+            cache.write_cached_bytes("lru-2", "m4a", "audio/mp4", &vec![0u8; 700 * KIB])?;
+        let name_lru_new = lru_new
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap()
+            .to_string();
+        assert!(!cache.verified_files.lock().contains_key(&name_lru_old));
+        assert!(cache.verified_files.lock().contains_key(&name_lru_new));
+
+        cache.clear_all()?;
+        assert!(cache.verified_files.lock().is_empty());
         Ok(())
     }
 }

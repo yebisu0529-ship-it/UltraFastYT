@@ -1,3 +1,9 @@
+use std::{
+    cell::RefCell,
+    hash::{DefaultHasher, Hash, Hasher},
+    rc::Rc,
+};
+
 use gpui::{
     AnyElement, Background, Bounds, Corners, ElementId, Hsla, InteractiveElement, IntoElement,
     PaintQuad, ParentElement, Pixels, Rgba, Styled, Window, canvas, div, fill, point, px, rgb,
@@ -6,9 +12,392 @@ use gpui::{
 use rytm_core::{WaveformFxMode, WaveformSectionKind};
 
 use crate::{
-    state::WaveformFrameSample,
+    state::{IndexedWaveform, WaveformFrameSample},
     theme::{RytmThemePalette, mix_accent},
 };
+
+const WAVEFORM_BAR_MEMO_SLOTS: usize = 4;
+pub(crate) const MAX_MINI_WAVE_BARS: usize = 48;
+pub(crate) const MINI_GHOST_FALLBACK_LEVEL: f32 = 0.26;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WaveformResampleProfile {
+    DockScrub,
+    MiniStrip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ResampledWaveBar {
+    pub amp: f32,
+    pub low: f32,
+    pub mid: f32,
+    pub high: f32,
+    pub measured: bool,
+    pub is_climax: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MemoizedWaveBars {
+    pub heights: Rc<[f32]>,
+    pub bars: Rc<[ResampledWaveBar]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WaveformBarCacheKey {
+    profile: WaveformResampleProfile,
+    has_waveform: bool,
+    identity_hash: u64,
+    covered_ms: u64,
+    duration_ms: u64,
+    timeline_ms: u64,
+    bins_len: usize,
+    bar_count: usize,
+}
+
+#[derive(Default)]
+struct WaveformBarLru {
+    entries: [Option<(WaveformBarCacheKey, MemoizedWaveBars)>; WAVEFORM_BAR_MEMO_SLOTS],
+}
+
+impl WaveformBarLru {
+    fn get(&mut self, key: WaveformBarCacheKey) -> Option<MemoizedWaveBars> {
+        let idx = self
+            .entries
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|(k, _)| *k == key))?;
+        let hit = self.entries[idx].as_ref().map(|(_, v)| v.clone())?;
+        if idx > 0 {
+            self.entries[..=idx].rotate_right(1);
+        }
+        Some(hit)
+    }
+
+    fn insert(&mut self, key: WaveformBarCacheKey, value: MemoizedWaveBars) {
+        self.entries.rotate_right(1);
+        self.entries[0] = Some((key, value));
+    }
+}
+
+thread_local! {
+    static WAVEFORM_BAR_MEMO: RefCell<WaveformBarLru> = RefCell::new(WaveformBarLru::default());
+}
+
+#[inline]
+const fn is_climax_section(kind: WaveformSectionKind) -> bool {
+    matches!(
+        kind,
+        WaveformSectionKind::Chorus | WaveformSectionKind::Drop
+    )
+}
+
+fn waveform_identity_hash(wf: &IndexedWaveform) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    wf.track_id.hash(&mut hasher);
+    wf.map.revision.hash(&mut hasher);
+    wf.map.bin_width_ms.hash(&mut hasher);
+    wf.map.is_complete.hash(&mut hasher);
+    let peaks = &wf.map.peaks;
+    if !peaks.is_empty() {
+        peaks[0].hash(&mut hasher);
+        peaks[peaks.len() / 2].hash(&mut hasher);
+        peaks[peaks.len() - 1].hash(&mut hasher);
+    }
+    let low = &wf.map.low;
+    if !low.is_empty() {
+        low[0].hash(&mut hasher);
+        low[low.len() - 1].hash(&mut hasher);
+    }
+    wf.sections.len().hash(&mut hasher);
+    for sec in &wf.sections {
+        sec.start_ms.hash(&mut hasher);
+        sec.end_ms.hash(&mut hasher);
+        let kind_tag: u8 = match sec.kind {
+            WaveformSectionKind::Intro => 0,
+            WaveformSectionKind::Verse => 1,
+            WaveformSectionKind::Chorus => 2,
+            WaveformSectionKind::Drop => 3,
+            WaveformSectionKind::Bridge => 4,
+            WaveformSectionKind::Outro => 5,
+        };
+        kind_tag.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+pub(crate) fn ghost_waveform_amp(frac: f32) -> f32 {
+    let u = if frac.is_finite() {
+        frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let slow = 0.5 + 0.5 * (u * 13.5 + 0.6).sin();
+    let mid = 0.5 + 0.5 * (u * 31.0 + 1.4).cos();
+    let detail = 0.5 + 0.5 * (u * 67.0 + 2.3).sin();
+    (0.20 + slow * 0.24 + mid * 0.14 + detail * 0.08).clamp(0.18, 0.72)
+}
+
+fn mean_u8_slice(bins: &[u8], start: usize, end: usize) -> f32 {
+    let len = bins.len();
+    let s = start.min(len);
+    let e = end.min(len);
+    if s >= e {
+        return 0.0;
+    }
+    let sum: u32 = bins[s..e].iter().map(|&v| u32::from(v)).sum();
+    (sum as f32 / ((e - s) as f32 * 255.0)).clamp(0.0, 1.0)
+}
+
+fn max_u8_slice(bins: &[u8], start: usize, end: usize) -> f32 {
+    let len = bins.len();
+    let s = start.min(len);
+    let e = end.min(len);
+    if s >= e {
+        return 0.0;
+    }
+    let peak = bins[s..e].iter().copied().max().unwrap_or(0);
+    (f32::from(peak) / 255.0).clamp(0.0, 1.0)
+}
+
+pub(crate) fn effective_mini_timeline_ms(
+    waveform: Option<&IndexedWaveform>,
+    playback_dur_ms: u64,
+) -> u64 {
+    match waveform {
+        Some(wf) => {
+            let wf_span = wf.map.duration_ms.max(wf.map.covered_ms);
+            if playback_dur_ms > 0 {
+                playback_dur_ms.max(wf.map.covered_ms)
+            } else {
+                wf_span
+            }
+        }
+        None => playback_dur_ms,
+    }
+}
+
+pub(crate) fn memoized_dock_bars(
+    wf: Option<&IndexedWaveform>,
+    dur_ms: u64,
+    bar_count: usize,
+) -> MemoizedWaveBars {
+    if bar_count == 0 {
+        return MemoizedWaveBars {
+            heights: Rc::from(Vec::<f32>::new()),
+            bars: Rc::from(Vec::<ResampledWaveBar>::new()),
+        };
+    }
+    let effective_dur = if dur_ms > 0 {
+        dur_ms
+    } else {
+        wf.map_or(0, |w| w.map.duration_ms.max(w.map.covered_ms))
+    };
+    let key = match wf {
+        Some(w) => WaveformBarCacheKey {
+            profile: WaveformResampleProfile::DockScrub,
+            has_waveform: true,
+            identity_hash: waveform_identity_hash(w),
+            covered_ms: w.map.covered_ms,
+            duration_ms: w.map.duration_ms,
+            timeline_ms: effective_dur,
+            bins_len: w.map.peaks.len(),
+            bar_count,
+        },
+        None => WaveformBarCacheKey {
+            profile: WaveformResampleProfile::DockScrub,
+            has_waveform: false,
+            identity_hash: 0,
+            covered_ms: 0,
+            duration_ms: 0,
+            timeline_ms: effective_dur,
+            bins_len: 0,
+            bar_count,
+        },
+    };
+    if let Some(hit) = WAVEFORM_BAR_MEMO.with(|memo| memo.borrow_mut().get(key)) {
+        return hit;
+    }
+
+    let mut heights = Vec::with_capacity(bar_count);
+    let mut bars = Vec::with_capacity(bar_count);
+    for bar_idx in 0..bar_count {
+        let frac = ((bar_idx as f32 + 0.5) / bar_count as f32).clamp(0.0, 1.0);
+        let bar = if let Some(w) = wf
+            && let Some((amp, low, mid, high)) =
+                w.sample_bar_channels(bar_idx, bar_count, effective_dur)
+        {
+            let bar_ms = ((frac as f64) * (effective_dur as f64)).round() as u64;
+            let is_climax = w
+                .section_at(bar_ms)
+                .is_some_and(|s| is_climax_section(s.kind));
+            ResampledWaveBar {
+                amp,
+                low,
+                mid,
+                high,
+                measured: true,
+                is_climax,
+            }
+        } else {
+            ResampledWaveBar {
+                amp: ghost_waveform_amp(frac),
+                low: 0.0,
+                mid: 0.0,
+                high: 0.0,
+                measured: false,
+                is_climax: false,
+            }
+        };
+        heights.push(bar.amp);
+        bars.push(bar);
+    }
+
+    let result = MemoizedWaveBars {
+        heights: Rc::from(heights),
+        bars: Rc::from(bars),
+    };
+    WAVEFORM_BAR_MEMO.with(|memo| memo.borrow_mut().insert(key, result.clone()));
+    result
+}
+
+pub(crate) fn memoized_mini_bars(
+    waveform: Option<&IndexedWaveform>,
+    playback_dur_ms: u64,
+    requested_bars: usize,
+) -> MemoizedWaveBars {
+    let count = requested_bars.min(MAX_MINI_WAVE_BARS);
+    if count == 0 {
+        return MemoizedWaveBars {
+            heights: Rc::from(Vec::<f32>::new()),
+            bars: Rc::from(Vec::<ResampledWaveBar>::new()),
+        };
+    }
+    let timeline_ms = effective_mini_timeline_ms(waveform, playback_dur_ms);
+    let key = match waveform {
+        Some(w) => WaveformBarCacheKey {
+            profile: WaveformResampleProfile::MiniStrip,
+            has_waveform: true,
+            identity_hash: waveform_identity_hash(w),
+            covered_ms: w.map.covered_ms,
+            duration_ms: w.map.duration_ms,
+            timeline_ms,
+            bins_len: w.map.peaks.len(),
+            bar_count: count,
+        },
+        None => WaveformBarCacheKey {
+            profile: WaveformResampleProfile::MiniStrip,
+            has_waveform: false,
+            identity_hash: 0,
+            covered_ms: 0,
+            duration_ms: 0,
+            timeline_ms,
+            bins_len: 0,
+            bar_count: count,
+        },
+    };
+    if let Some(hit) = WAVEFORM_BAR_MEMO.with(|memo| memo.borrow_mut().get(key)) {
+        return hit;
+    }
+
+    let ghost = ResampledWaveBar {
+        amp: MINI_GHOST_FALLBACK_LEVEL,
+        low: 0.0,
+        mid: 0.0,
+        high: 0.0,
+        measured: false,
+        is_climax: false,
+    };
+    let mut heights = vec![MINI_GHOST_FALLBACK_LEVEL; count];
+    let mut bars = vec![ghost; count];
+
+    if let Some(wf) = waveform {
+        let n = wf.map.peaks.len();
+        if n > 0 && wf.map.covered_ms > 0 && timeline_ms > 0 {
+            let covered_ms = wf.map.covered_ms;
+            let complete_span_ms = wf.map.duration_ms.max(covered_ms).max(1);
+            for i in 0..count {
+                let r0 = i as f64 / count as f64;
+                let r1 = (i + 1) as f64 / count as f64;
+                let rmid = (i as f64 + 0.5) / count as f64;
+
+                let (t0_ms, t1_ms, sample_mid_ms, sec_ms) = if wf.map.is_complete {
+                    let s0 = ((r0 * complete_span_ms as f64).round() as u64).min(covered_ms);
+                    let s1 = ((r1 * complete_span_ms as f64).round() as u64)
+                        .min(covered_ms)
+                        .max(s0);
+                    let smid = ((rmid * complete_span_ms as f64).round() as u64).min(covered_ms);
+                    let section_t = (rmid * timeline_ms as f64).round() as u64;
+                    (s0, s1, smid, section_t)
+                } else {
+                    let mid_timeline = (rmid * timeline_ms as f64).round() as u64;
+                    if mid_timeline > covered_ms {
+                        continue;
+                    }
+                    let s0 = ((r0 * timeline_ms as f64).round() as u64).min(covered_ms);
+                    let s1 = ((r1 * timeline_ms as f64).round() as u64)
+                        .min(covered_ms)
+                        .max(s0);
+                    (s0, s1, mid_timeline.min(covered_ms), mid_timeline)
+                };
+
+                let (b0, b1) = if wf.map.bin_width_ms > 0 {
+                    let bw = wf.map.bin_width_ms;
+                    let start = ((t0_ms / bw) as usize).min(n - 1);
+                    let end = (t1_ms.div_ceil(bw) as usize).max(start + 1).min(n);
+                    (start, end)
+                } else {
+                    let cov = covered_ms.max(1);
+                    let start =
+                        (((t0_ms.min(cov) as u128 * n as u128) / cov as u128) as usize).min(n - 1);
+                    let end = (((t1_ms.min(cov) as u128 * n as u128).div_ceil(cov as u128))
+                        as usize)
+                        .max(start + 1)
+                        .min(n);
+                    (start, end)
+                };
+
+                let (peak, low, mid, high) = if b1 - b0 >= 2 {
+                    (
+                        max_u8_slice(&wf.map.peaks, b0, b1),
+                        mean_u8_slice(&wf.map.low, b0, b1),
+                        mean_u8_slice(&wf.map.mid, b0, b1),
+                        mean_u8_slice(&wf.map.high, b0, b1),
+                    )
+                } else if let Some((p, l, m, h, _)) = wf.sample_channels(sample_mid_ms) {
+                    (p, l, m, h)
+                } else {
+                    (
+                        max_u8_slice(&wf.map.peaks, b0, b1),
+                        mean_u8_slice(&wf.map.low, b0, b1),
+                        mean_u8_slice(&wf.map.mid, b0, b1),
+                        mean_u8_slice(&wf.map.high, b0, b1),
+                    )
+                };
+
+                let is_climax = wf
+                    .section_at(sec_ms)
+                    .is_some_and(|sec| is_climax_section(sec.kind));
+
+                let amp = sanitize_unit(peak);
+                heights[i] = amp;
+                bars[i] = ResampledWaveBar {
+                    amp,
+                    low: sanitize_unit(low),
+                    mid: sanitize_unit(mid),
+                    high: sanitize_unit(high),
+                    measured: true,
+                    is_climax,
+                };
+            }
+        }
+    }
+
+    let result = MemoizedWaveBars {
+        heights: Rc::from(heights),
+        bars: Rc::from(bars),
+    };
+    WAVEFORM_BAR_MEMO.with(|memo| memo.borrow_mut().insert(key, result.clone()));
+    result
+}
 
 #[inline]
 fn sanitize_unit(v: f32) -> f32 {
@@ -150,7 +539,9 @@ pub fn section_accent_color(palette: &RytmThemePalette, kind: WaveformSectionKin
         WaveformSectionKind::Chorus => palette.accent,
         WaveformSectionKind::Drop => mix_accent(palette.accent, palette.danger, 0.42),
         WaveformSectionKind::Bridge => palette.secondary_accent,
-        WaveformSectionKind::Outro => mix_accent(palette.muted_text, palette.secondary_accent, 0.25),
+        WaveformSectionKind::Outro => {
+            mix_accent(palette.muted_text, palette.secondary_accent, 0.25)
+        }
     };
     sanitize_hsla(Hsla::from(rgb(hex)))
 }
@@ -270,7 +661,9 @@ pub fn paint_micro_bars(
                 (0.18 + raw_bands[i] * 0.72 + ripple + beat_boost).clamp(0.16, 1.0)
             } else {
                 let energy = sanitize_unit(sample.energy);
-                (0.22 + (0.28 + energy * 0.45) * ((phase * PHASE_FREQS[i] + PHASE_OFFSETS[i]).sin() * 0.5 + 0.5)
+                (0.22
+                    + (0.28 + energy * 0.45)
+                        * ((phase * PHASE_FREQS[i] + PHASE_OFFSETS[i]).sin() * 0.5 + 0.5)
                     + beat_boost)
                     .clamp(0.16, 1.0)
             }
@@ -349,8 +742,16 @@ pub fn render_micro_bars_el(
     playing: bool,
     palette: RytmThemePalette,
 ) -> AnyElement {
-    let w = if width.is_finite() { width.max(0.0) } else { 0.0 };
-    let h = if height.is_finite() { height.max(0.0) } else { 0.0 };
+    let w = if width.is_finite() {
+        width.max(0.0)
+    } else {
+        0.0
+    };
+    let h = if height.is_finite() {
+        height.max(0.0)
+    } else {
+        0.0
+    };
     div()
         .id(id)
         .w(px(w))
@@ -377,8 +778,16 @@ pub fn render_sparkline_el(
     progress: f32,
     palette: RytmThemePalette,
 ) -> AnyElement {
-    let w = if width.is_finite() { width.max(0.0) } else { 0.0 };
-    let h = if height.is_finite() { height.max(0.0) } else { 0.0 };
+    let w = if width.is_finite() {
+        width.max(0.0)
+    } else {
+        0.0
+    };
+    let h = if height.is_finite() {
+        height.max(0.0)
+    } else {
+        0.0
+    };
     div()
         .id(id)
         .w(px(w))
@@ -472,5 +881,95 @@ mod tests {
             assert_eq!(section_label(kind, true), ja);
             assert_valid_hsla(section_accent_color(palette, kind), en);
         }
+    }
+
+    fn sample_memo_waveform(track_id: &str, covered_ms: u64, duration_ms: u64) -> IndexedWaveform {
+        use rytm_core::{TrackWaveformMap, WaveformSection, WaveformUpdate};
+        let bins = 120usize;
+        let peaks: Vec<u8> = (0..bins).map(|i| ((i * 13 + 50) % 256) as u8).collect();
+        let low: Vec<u8> = (0..bins).map(|i| ((i * 7 + 40) % 256) as u8).collect();
+        let mid: Vec<u8> = (0..bins).map(|i| ((i * 11 + 60) % 256) as u8).collect();
+        let high: Vec<u8> = (0..bins).map(|i| ((i * 5 + 30) % 256) as u8).collect();
+        IndexedWaveform::from_update(WaveformUpdate {
+            track_id: track_id.to_string(),
+            playback_epoch: Some("epoch-memo".to_string()),
+            map: TrackWaveformMap {
+                duration_ms,
+                covered_ms,
+                bin_width_ms: 1_000,
+                is_complete: covered_ms >= duration_ms,
+                peaks,
+                low,
+                mid,
+                high,
+                vocal: vec![64; bins],
+                sections: vec![WaveformSection {
+                    start_ms: 20_000,
+                    end_ms: 60_000,
+                    kind: WaveformSectionKind::Chorus,
+                    intensity: 220,
+                }],
+                ..Default::default()
+            },
+        })
+    }
+
+    #[test]
+    fn bar_resampling_memo_reuses_rc_on_hit_and_recomputes_on_covered_ms_or_bar_count_change() {
+        let wf = sample_memo_waveform("track-memo-1", 60_000, 120_000);
+        let dock_a = memoized_dock_bars(Some(&wf), 120_000, 100);
+        let dock_b = memoized_dock_bars(Some(&wf), 120_000, 100);
+        assert!(Rc::ptr_eq(&dock_a.heights, &dock_b.heights));
+        assert!(Rc::ptr_eq(&dock_a.bars, &dock_b.bars));
+
+        let mini_a = memoized_mini_bars(Some(&wf), 120_000, 48);
+        let mini_b = memoized_mini_bars(Some(&wf), 120_000, 48);
+        assert!(Rc::ptr_eq(&mini_a.heights, &mini_b.heights));
+        assert!(Rc::ptr_eq(&mini_a.bars, &mini_b.bars));
+        // Coexisting Dock + Mini entries in the 4-slot LRU do not evict each other.
+        assert!(Rc::ptr_eq(
+            &dock_a.heights,
+            &memoized_dock_bars(Some(&wf), 120_000, 100).heights
+        ));
+
+        // Changed bar_count recomputes.
+        let dock_resized = memoized_dock_bars(Some(&wf), 120_000, 80);
+        assert!(!Rc::ptr_eq(&dock_a.heights, &dock_resized.heights));
+        assert_eq!(dock_resized.heights.len(), 80);
+
+        // Changed covered_ms recomputes and populates newly covered bars.
+        let wf_more = sample_memo_waveform("track-memo-1", 120_000, 120_000);
+        let dock_more = memoized_dock_bars(Some(&wf_more), 120_000, 100);
+        assert!(!Rc::ptr_eq(&dock_a.heights, &dock_more.heights));
+        assert!(!dock_a.bars[75].measured);
+        assert!(dock_more.bars[75].measured);
+
+        // 4-slot LRU promotes hits and evicts only the oldest entry on 5th insert.
+        let s1 = memoized_dock_bars(Some(&wf_more), 120_000, 61);
+        let s2 = memoized_dock_bars(Some(&wf_more), 120_000, 62);
+        let s3 = memoized_dock_bars(Some(&wf_more), 120_000, 63);
+        let s4 = memoized_dock_bars(Some(&wf_more), 120_000, 64);
+        // Touch s1 so s2 becomes LRU.
+        assert!(Rc::ptr_eq(
+            &s1.heights,
+            &memoized_dock_bars(Some(&wf_more), 120_000, 61).heights
+        ));
+        let _s5 = memoized_dock_bars(Some(&wf_more), 120_000, 65);
+        assert!(Rc::ptr_eq(
+            &s1.heights,
+            &memoized_dock_bars(Some(&wf_more), 120_000, 61).heights
+        ));
+        assert!(Rc::ptr_eq(
+            &s3.heights,
+            &memoized_dock_bars(Some(&wf_more), 120_000, 63).heights
+        ));
+        assert!(Rc::ptr_eq(
+            &s4.heights,
+            &memoized_dock_bars(Some(&wf_more), 120_000, 64).heights
+        ));
+        assert!(!Rc::ptr_eq(
+            &s2.heights,
+            &memoized_dock_bars(Some(&wf_more), 120_000, 62).heights
+        ));
     }
 }

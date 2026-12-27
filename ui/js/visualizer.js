@@ -188,7 +188,9 @@
       this.haloPulsing = false;
       this.haloLastBurst = -Infinity;
       this.haloFeel = { live: false, fx: "dynamic", bass: 0, mid: 0, treble: 0, peak: 0, onBeat: false };
-      this.haloColors = [this.accentColor, this.secondaryColor, this.inkColor];
+      this._haloColors = [this.accentColor, this.secondaryColor, this.inkColor];
+      this.haloColors = this._haloColors;
+      this._visibleEntries = [];
       this.reducedMotionQuery = null;
       if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
         try {
@@ -208,16 +210,24 @@
         this.resizeObserver = new ResizeObserver((entries) => {
           let becameVisible = false;
           for (const entry of entries) {
+            this.invalidateLayoutCache(entry.target || null);
             const cr = entry.contentRect;
             if (cr && cr.width > 0 && cr.height > 0) {
               becameVisible = true;
-              break;
             }
           }
           if (becameVisible) this.ensureRunning();
         });
       } else {
         this.resizeObserver = null;
+      }
+
+      this.onWindowResize = () => {
+        this.invalidateLayoutCache();
+        this.ensureRunning();
+      };
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        window.addEventListener("resize", this.onWindowResize, { passive: true });
       }
 
       if (typeof MutationObserver !== "undefined" && document.documentElement) {
@@ -247,8 +257,12 @@
       }
       if (typeof document !== "undefined" && document.addEventListener) {
         document.addEventListener("visibilitychange", () => {
-          if (document.hidden) this.stopLoop();
-          else this.ensureRunning();
+          if (document.hidden) {
+            this.stopLoop();
+          } else {
+            this.invalidateLayoutCache();
+            this.ensureRunning();
+          }
         });
       }
     }
@@ -274,6 +288,12 @@
       this.accentColor = `rgb(${this.accentRgb[0]},${this.accentRgb[1]},${this.accentRgb[2]})`;
       this.secondaryColor = `rgb(${this.secondaryRgb[0]},${this.secondaryRgb[1]},${this.secondaryRgb[2]})`;
       this.inkColor = `rgb(${this.inkRgb[0]},${this.inkRgb[1]},${this.inkRgb[2]})`;
+      if (this._haloColors) {
+        this._haloColors[0] = this.accentColor;
+        this._haloColors[1] = this.secondaryColor;
+        this.haloColors = this._haloColors;
+        this._haloColors[2] = this.inkColor;
+      }
     }
 
     refreshThemeColors() {
@@ -350,13 +370,57 @@
       }
     }
 
+    invalidateLayoutCache(target = null) {
+      for (const entry of this.canvases.values()) {
+        if (!target || entry.canvas === target) {
+          entry.rectDirty = true;
+          entry.coverDirty = true;
+        } else if (entry.coverEl === target) {
+          entry.coverDirty = true;
+        }
+      }
+    }
+
+    readCanvasMetrics(entry) {
+      const canvas = entry?.canvas;
+      if (!canvas) return null;
+      const rect = entry.rect || (entry.rect = { width: 0, height: 0, left: 0, top: 0 });
+      const dpr = Math.min((typeof window !== "undefined" && window.devicePixelRatio) || 1, 2);
+      if (entry._cachedCanvas !== canvas) {
+        entry._cachedCanvas = canvas;
+        entry.rectDirty = true;
+        entry.coverDirty = true;
+      }
+      if (entry.rectDirty !== false) {
+        const raw = typeof canvas.getBoundingClientRect === "function"
+          ? canvas.getBoundingClientRect()
+          : { width: canvas.width || 0, height: canvas.height || 0, left: 0, top: 0 };
+        rect.width = Number(raw?.width) || 0;
+        rect.height = Number(raw?.height) || 0;
+        rect.left = Number(raw?.left) || 0;
+        rect.top = Number(raw?.top) || 0;
+        entry.rectDirty = false;
+        entry.dpr = dpr;
+        entry.pixelWidth = Math.round(rect.width * dpr);
+        entry.pixelHeight = Math.round(rect.height * dpr);
+      } else if (entry.dpr !== dpr) {
+        entry.dpr = dpr;
+        entry.pixelWidth = Math.round(rect.width * dpr);
+        entry.pixelHeight = Math.round(rect.height * dpr);
+      }
+      return rect;
+    }
+
     hasVisibleCanvas() {
       for (const entry of this.canvases.values()) {
         if (!entry.canvas || !entry.canvas.isConnected) continue;
         const activeMode = entry.modeOverride || this.mode;
         if (activeMode === "off") continue;
-        const rect = entry.canvas.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) return true;
+        if (!this.resizeObserver && entry.rect && (entry.rect.width <= 0 || entry.rect.height <= 0)) {
+          entry.rectDirty = true;
+        }
+        const rect = this.readCanvasMetrics(entry);
+        if (rect && rect.width > 0 && rect.height > 0) return true;
       }
       return false;
     }
@@ -373,7 +437,23 @@
         }
         prev.panelObserver?.disconnect?.();
       }
-      this.canvases.set(id, { canvas, modeOverride: options.modeOverride || null, painted: true });
+      const rect = { width: 0, height: 0, left: 0, top: 0 };
+      const entry = {
+        canvas,
+        _cachedCanvas: canvas,
+        modeOverride: options.modeOverride || null,
+        painted: true,
+        rect,
+        dpr: 1,
+        pixelWidth: 0,
+        pixelHeight: 0,
+        rectDirty: true,
+        coverBox: { width: 0, height: 0, left: 0, top: 0 },
+        coverDirty: true,
+        viewItem: null
+      };
+      entry.viewItem = { canvas, activeMode: entry.modeOverride || this.mode, rect, entry, shape: null };
+      this.canvases.set(id, entry);
       if (this.resizeObserver) {
         try { this.resizeObserver.observe(canvas); } catch (_) {}
       }
@@ -475,6 +555,13 @@
 
     ensureRunning() {
       if (this.running || (typeof document !== "undefined" && document.hidden) || !this.hasActiveVisualMode()) return;
+      if (!this.resizeObserver) {
+        for (const entry of this.canvases.values()) {
+          if (entry.rect && (entry.rect.width <= 0 || entry.rect.height <= 0)) {
+            entry.rectDirty = true;
+          }
+        }
+      }
       this.consecutiveErrors = 0;
       this.running = true;
       this.raf = requestAnimationFrame(this.tick);
@@ -647,7 +734,11 @@
         try { this.resizeObserver.observe(entry.coverEl); } catch (_) {}
       }
       if (panel && !entry.panelObserver && typeof MutationObserver !== "undefined") {
-        entry.panelObserver = new MutationObserver(() => this.ensureRunning());
+        entry.panelObserver = new MutationObserver(() => {
+          entry.rectDirty = true;
+          entry.coverDirty = true;
+          this.ensureRunning();
+        });
         try {
           entry.panelObserver.observe(panel, {
             attributes: true,
@@ -663,9 +754,26 @@
     stageCoverShape(item) {
       if (item.shape) return item.shape;
       if (item.rect.height < 150) return null;
-      const box = this.findCover(item.entry)?.getBoundingClientRect();
-      if (!box || box.width < 8 || box.height < 8) return null;
-      const shape = item.entry.coverShape ??= {};
+      const entry = item.entry;
+      const coverEl = this.findCover(entry);
+      if (!coverEl) return null;
+      if (entry._cachedCoverEl !== coverEl) {
+        entry._cachedCoverEl = coverEl;
+        entry.coverDirty = true;
+      }
+      const box = entry.coverBox || (entry.coverBox = { width: 0, height: 0, left: 0, top: 0 });
+      if (entry.coverDirty !== false || (!this.resizeObserver && (box.width <= 0 || box.height <= 0))) {
+        const rawBox = typeof coverEl.getBoundingClientRect === "function"
+          ? coverEl.getBoundingClientRect()
+          : null;
+        box.width = Number(rawBox?.width) || 0;
+        box.height = Number(rawBox?.height) || 0;
+        box.left = Number(rawBox?.left) || 0;
+        box.top = Number(rawBox?.top) || 0;
+        entry.coverDirty = false;
+      }
+      if (box.width < 8 || box.height < 8) return null;
+      const shape = entry.coverShape ??= {};
       shape.x = box.left - item.rect.left;
       shape.y = box.top - item.rect.top;
       shape.w = box.width;
@@ -731,9 +839,9 @@
         && now - this.haloLastBurst >= 180;
       if (feel.onBeat) this.haloLastBurst = now;
       this.haloBeatSeen = this.lastBeatAt;
-      this.haloColors[0] = this.accentColor;
-      this.haloColors[1] = this.secondaryColor;
-      this.haloColors[2] = this.inkColor;
+      this._haloColors[0] = this.accentColor;
+      this._haloColors[1] = this.secondaryColor;
+      this._haloColors[2] = this.inkColor;
       halo.update(dt, feel, target.shape);
       return target;
     }
@@ -747,14 +855,21 @@
 
       this.pruneDisconnected();
 
-      const visibleEntries = [];
+      const visibleEntries = this._visibleEntries;
+      visibleEntries.length = 0;
       this.canvases.forEach((entry) => {
         const { canvas, modeOverride } = entry;
         const activeMode = modeOverride || this.mode;
         if (activeMode === "off") return;
-        const rect = canvas.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) {
-          visibleEntries.push({ canvas, activeMode, rect, entry });
+        const rect = this.readCanvasMetrics(entry);
+        if (rect && rect.width > 0 && rect.height > 0) {
+          const item = entry.viewItem || (entry.viewItem = { canvas, activeMode, rect, entry, shape: null });
+          item.canvas = canvas;
+          item.activeMode = activeMode;
+          item.rect = rect;
+          item.entry = entry;
+          item.shape = null;
+          visibleEntries.push(item);
         }
       });
 
@@ -791,9 +906,9 @@
         if (!shouldPaint && !entry.painted) continue;
         entry.painted = Boolean(shouldPaint);
 
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const w = Math.round(rect.width * dpr);
-        const h = Math.round(rect.height * dpr);
+        const dpr = entry.dpr;
+        const w = entry.pixelWidth;
+        const h = entry.pixelHeight;
         if (canvas.width !== w || canvas.height !== h) {
           canvas.width = w;
           canvas.height = h;
@@ -819,7 +934,7 @@
 
           if (item === haloTarget) {
             try {
-              this.coverHalo.draw(ctx, this.haloColors);
+              this.coverHalo.draw(ctx, this._haloColors);
             } catch (_) {
               this.haloFailed = true;
               this.coverHalo = null;

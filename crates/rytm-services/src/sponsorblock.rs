@@ -1,7 +1,9 @@
 //! SponsorBlock (https://sponsor.ajay.app) client: fetch skip segments for a
 //! video and pure helpers to look up the segment active at a position.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rytm_core::SponsorSegment;
 use serde::Deserialize;
@@ -13,6 +15,8 @@ const SPONSORBLOCK_BASE: &str = "https://sponsor.ajay.app";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SPONSORBLOCK_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SPONSORBLOCK_ERROR_BYTES: usize = 64 * 1024;
+const SPONSORBLOCK_CACHE_CAPACITY: usize = 256;
+const SPONSORBLOCK_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// One segment as sent by the `/api/skipSegments` endpoint.
 #[derive(Debug, Deserialize)]
@@ -39,11 +43,107 @@ struct VideoSegmentsBucketDto {
     segments: Vec<SkipSegmentDto>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SegmentCacheKey {
+    video_id: String,
+    sorted_categories: Vec<String>,
+}
+
+impl SegmentCacheKey {
+    fn new(video_id: &str, categories: &[String]) -> Self {
+        let mut sorted_categories = categories.to_vec();
+        sorted_categories.sort_unstable();
+        sorted_categories.dedup();
+        Self {
+            video_id: video_id.to_string(),
+            sorted_categories,
+        }
+    }
+}
+
+struct SegmentCacheEntry {
+    segments: Vec<SponsorSegment>,
+    expires_at: Instant,
+    last_used: u64,
+}
+
+struct SegmentLruCache {
+    entries: HashMap<SegmentCacheKey, SegmentCacheEntry>,
+    clock: u64,
+}
+
+impl SegmentLruCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn get(&mut self, key: &SegmentCacheKey, now: Instant) -> Option<Vec<SponsorSegment>> {
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|entry| now >= entry.expires_at)
+        {
+            self.entries.remove(key);
+            return None;
+        }
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(entry.segments.clone())
+    }
+
+    fn insert(
+        &mut self,
+        key: SegmentCacheKey,
+        segments: Vec<SponsorSegment>,
+        ttl: Duration,
+        now: Instant,
+    ) {
+        let expires_at = now + ttl;
+        self.clock = self.clock.wrapping_add(1);
+        let last_used = self.clock;
+
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.segments = segments;
+            existing.expires_at = expires_at;
+            existing.last_used = last_used;
+            return;
+        }
+
+        if self.entries.len() >= SPONSORBLOCK_CACHE_CAPACITY {
+            self.entries.retain(|_, entry| now < entry.expires_at);
+        }
+        if self.entries.len() >= SPONSORBLOCK_CACHE_CAPACITY
+            && let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&lru_key);
+        }
+
+        self.entries.insert(
+            key,
+            SegmentCacheEntry {
+                segments,
+                expires_at,
+                last_used,
+            },
+        );
+    }
+}
+
 /// Client for the SponsorBlock community API.
+#[derive(Clone)]
 pub struct SponsorBlockClient {
     http: reqwest::Client,
     base_url: String,
-    cooldown: std::sync::Arc<crate::request_policy::HostCooldown>,
+    cooldown: Arc<crate::request_policy::HostCooldown>,
+    cache: Arc<Mutex<SegmentLruCache>>,
 }
 
 impl SponsorBlockClient {
@@ -52,14 +152,29 @@ impl SponsorBlockClient {
         Self {
             http,
             base_url: SPONSORBLOCK_BASE.to_string(),
-            cooldown: std::sync::Arc::new(crate::request_policy::HostCooldown::new()),
+            cooldown: Arc::new(crate::request_policy::HostCooldown::new()),
+            cache: Arc::new(Mutex::new(SegmentLruCache::new())),
         }
     }
 
     /// Point the client at a different SponsorBlock deployment (tests).
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        let next = base_url.into().trim_end_matches('/').to_string();
+        if self.base_url != next {
+            self.base_url = next;
+            self.cache = Arc::new(Mutex::new(SegmentLruCache::new()));
+        }
         self
+    }
+
+    fn get_cached(&self, key: &SegmentCacheKey) -> Option<Vec<SponsorSegment>> {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(key, Instant::now())
+    }
+
+    fn put_cached(&self, key: SegmentCacheKey, segments: Vec<SponsorSegment>) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(key, segments, SPONSORBLOCK_CACHE_TTL, Instant::now());
     }
 
     /// Fetch skip segments for a video.
@@ -80,6 +195,11 @@ impl SponsorBlockClient {
             return Ok(Vec::new());
         }
 
+        let cache_key = SegmentCacheKey::new(video_id, categories);
+        if let Some(cached) = self.get_cached(&cache_key) {
+            return Ok(cached);
+        }
+
         let url = build_skip_segments_url(&self.base_url, video_id, categories)?;
         let cooldown_key = crate::request_policy::cooldown_key_for_url(&url);
         if cooldown_key
@@ -98,6 +218,7 @@ impl SponsorBlockClient {
 
         let status = response.status().as_u16();
         if status == 404 {
+            self.put_cached(cache_key, Vec::new());
             return Ok(Vec::new());
         }
         if !(200..300).contains(&status) {
@@ -110,8 +231,10 @@ impl SponsorBlockClient {
                         crate::request_policy::parse_retry_after(v, std::time::SystemTime::now())
                     });
                 if status == 429 || (status == 503 && explicit.is_some()) {
-                    self.cooldown
-                        .record_retry_after(host, explicit.unwrap_or(std::time::Duration::from_secs(5)));
+                    self.cooldown.record_retry_after(
+                        host,
+                        explicit.unwrap_or(std::time::Duration::from_secs(5)),
+                    );
                 }
             }
             let body = crate::lyrics::read_bounded_text(response, MAX_SPONSORBLOCK_ERROR_BYTES)
@@ -125,7 +248,9 @@ impl SponsorBlockClient {
 
         let body =
             crate::lyrics::read_bounded_text(response, MAX_SPONSORBLOCK_RESPONSE_BYTES).await?;
-        parse_hash_segments_json(&body, video_id)
+        let segments = parse_hash_segments_json(&body, video_id)?;
+        self.put_cached(cache_key, segments.clone());
+        Ok(segments)
     }
 }
 
@@ -555,5 +680,105 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(segments.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn repeat_lookups_hit_zero_http_requests_including_404_and_never_cache_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = Arc::clone(&requests);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let idx = server_requests.fetch_add(1, Ordering::SeqCst);
+                let mut buf = Vec::with_capacity(512);
+                let mut chunk = [0u8; 512];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 4096 {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let (status, body) = match idx {
+                    0 => ("200 OK", sample_hash_bucket("vid-hit")),
+                    1 => ("404 Not Found", String::new()),
+                    2 => ("500 Internal Server Error", "transient".to_string()),
+                    _ => ("200 OK", sample_hash_bucket("vid-err")),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client =
+            SponsorBlockClient::new(reqwest::Client::new()).with_base_url(format!("http://{addr}"));
+        let cats_a = vec!["sponsor".to_string(), "selfpromo".to_string()];
+        let cats_b = vec!["selfpromo".to_string(), "sponsor".to_string()];
+
+        let segs1 = client.fetch_segments("vid-hit", &cats_a).await.unwrap();
+        assert_eq!(segs1.len(), 3);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        let segs2 = client
+            .clone()
+            .fetch_segments("  vid-hit  ", &cats_b)
+            .await
+            .unwrap();
+        assert_eq!(segs2.len(), 3);
+        assert_eq!(segs2[0].uuid, segs1[0].uuid);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        let miss1 = client.fetch_segments("vid-404", &cats_a).await.unwrap();
+        assert!(miss1.is_empty());
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+        let miss2 = client.fetch_segments("vid-404", &cats_b).await.unwrap();
+        assert!(miss2.is_empty());
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+        assert!(client.fetch_segments("vid-err", &cats_a).await.is_err());
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+
+        let recovered = client.fetch_segments("vid-err", &cats_a).await.unwrap();
+        assert_eq!(recovered.len(), 3);
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
+
+        server.abort();
+
+        let mut cache = SegmentLruCache::new();
+        let t0 = Instant::now();
+        let k = SegmentCacheKey::new("v", &cats_a);
+        cache.insert(
+            k.clone(),
+            vec![seg("u1", 0, 1_000)],
+            SPONSORBLOCK_CACHE_TTL,
+            t0,
+        );
+        assert!(
+            cache
+                .get(&k, t0 + Duration::from_secs(15 * 60 - 1))
+                .is_some()
+        );
+        assert!(cache.get(&k, t0 + SPONSORBLOCK_CACHE_TTL).is_none());
+
+        for idx in 0..(SPONSORBLOCK_CACHE_CAPACITY + 5) {
+            cache.insert(
+                SegmentCacheKey::new(&format!("v-{idx}"), &cats_a),
+                Vec::new(),
+                SPONSORBLOCK_CACHE_TTL,
+                t0,
+            );
+            assert!(cache.entries.len() <= SPONSORBLOCK_CACHE_CAPACITY);
+        }
+        assert_eq!(cache.entries.len(), SPONSORBLOCK_CACHE_CAPACITY);
     }
 }

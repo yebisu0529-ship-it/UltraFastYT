@@ -45,6 +45,7 @@ struct MiniPeekState {
     _volume_release: Subscription,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct MiniWaveBar {
     peak: f32,
@@ -55,6 +56,7 @@ struct MiniWaveBar {
     is_climax: bool,
 }
 
+#[cfg(test)]
 impl MiniWaveBar {
     const fn ghost() -> Self {
         Self {
@@ -157,17 +159,7 @@ fn active_waveform(app: &UltraFastApp) -> Option<Arc<IndexedWaveform>> {
 }
 
 fn effective_timeline_ms(waveform: Option<&IndexedWaveform>, playback_dur_ms: u64) -> u64 {
-    match waveform {
-        Some(wf) => {
-            let wf_span = wf.map.duration_ms.max(wf.map.covered_ms);
-            if playback_dur_ms > 0 {
-                playback_dur_ms.max(wf.map.covered_ms)
-            } else {
-                wf_span
-            }
-        }
-        None => playback_dur_ms,
-    }
+    waveform::effective_mini_timeline_ms(waveform, playback_dur_ms)
 }
 
 fn mini_bar_count(inner_width_px: f32) -> usize {
@@ -177,28 +169,7 @@ fn mini_bar_count(inner_width_px: f32) -> usize {
     ((inner_width_px / 3.5).floor() as usize).clamp(1, MAX_MINI_BARS)
 }
 
-fn mean_u8_slice(bins: &[u8], start: usize, end: usize) -> f32 {
-    let len = bins.len();
-    let s = start.min(len);
-    let e = end.min(len);
-    if s >= e {
-        return 0.0;
-    }
-    let sum: u32 = bins[s..e].iter().map(|&v| u32::from(v)).sum();
-    (sum as f32 / ((e - s) as f32 * 255.0)).clamp(0.0, 1.0)
-}
-
-fn max_u8_slice(bins: &[u8], start: usize, end: usize) -> f32 {
-    let len = bins.len();
-    let s = start.min(len);
-    let e = end.min(len);
-    if s >= e {
-        return 0.0;
-    }
-    let peak = bins[s..e].iter().copied().max().unwrap_or(0);
-    (f32::from(peak) / 255.0).clamp(0.0, 1.0)
-}
-
+#[cfg(test)]
 fn build_mini_bars(
     waveform: Option<&IndexedWaveform>,
     playback_dur_ms: u64,
@@ -209,93 +180,18 @@ fn build_mini_bars(
     if count == 0 {
         return (out, 0);
     }
-    let Some(wf) = waveform else {
-        return (out, count);
-    };
-    let n = wf.map.peaks.len();
-    if n == 0 || wf.map.covered_ms == 0 {
-        return (out, count);
-    }
-    let timeline_ms = effective_timeline_ms(Some(wf), playback_dur_ms);
-    if timeline_ms == 0 {
-        return (out, count);
-    }
-
-    let covered_ms = wf.map.covered_ms;
-    let complete_span_ms = wf.map.duration_ms.max(covered_ms).max(1);
-
-    for (i, slot) in out.iter_mut().take(count).enumerate() {
-        let r0 = i as f64 / count as f64;
-        let r1 = (i + 1) as f64 / count as f64;
-        let rmid = (i as f64 + 0.5) / count as f64;
-
-        let (t0_ms, t1_ms, sample_mid_ms, sec_ms) = if wf.map.is_complete {
-            let s0 = ((r0 * complete_span_ms as f64).round() as u64).min(covered_ms);
-            let s1 = ((r1 * complete_span_ms as f64).round() as u64)
-                .min(covered_ms)
-                .max(s0);
-            let smid = ((rmid * complete_span_ms as f64).round() as u64).min(covered_ms);
-            let section_t = (rmid * timeline_ms as f64).round() as u64;
-            (s0, s1, smid, section_t)
-        } else {
-            let mid_timeline = (rmid * timeline_ms as f64).round() as u64;
-            if mid_timeline > covered_ms {
-                continue;
-            }
-            let s0 = ((r0 * timeline_ms as f64).round() as u64).min(covered_ms);
-            let s1 = ((r1 * timeline_ms as f64).round() as u64)
-                .min(covered_ms)
-                .max(s0);
-            (s0, s1, mid_timeline.min(covered_ms), mid_timeline)
-        };
-
-        let (b0, b1) = if wf.map.bin_width_ms > 0 {
-            let bw = wf.map.bin_width_ms;
-            let start = ((t0_ms / bw) as usize).min(n - 1);
-            let end = (t1_ms.div_ceil(bw) as usize).max(start + 1).min(n);
-            (start, end)
-        } else {
-            let cov = covered_ms.max(1);
-            let start = (((t0_ms.min(cov) as u128 * n as u128) / cov as u128) as usize).min(n - 1);
-            let end = (((t1_ms.min(cov) as u128 * n as u128).div_ceil(cov as u128)) as usize)
-                .max(start + 1)
-                .min(n);
-            (start, end)
-        };
-
-        let (peak, low, mid, high) = if b1 - b0 >= 2 {
-            (
-                max_u8_slice(&wf.map.peaks, b0, b1),
-                mean_u8_slice(&wf.map.low, b0, b1),
-                mean_u8_slice(&wf.map.mid, b0, b1),
-                mean_u8_slice(&wf.map.high, b0, b1),
-            )
-        } else if let Some((p, l, m, h, _)) = wf.sample_channels(sample_mid_ms) {
-            (p, l, m, h)
-        } else {
-            (
-                max_u8_slice(&wf.map.peaks, b0, b1),
-                mean_u8_slice(&wf.map.low, b0, b1),
-                mean_u8_slice(&wf.map.mid, b0, b1),
-                mean_u8_slice(&wf.map.high, b0, b1),
-            )
-        };
-
-        let is_climax = wf
-            .section_at(sec_ms)
-            .is_some_and(|sec| is_climax_section(sec.kind));
-
+    let memo = waveform::memoized_mini_bars(waveform, playback_dur_ms, count);
+    for (slot, bar) in out.iter_mut().zip(memo.bars.iter()) {
         *slot = MiniWaveBar {
-            peak: sanitize_unit(peak),
-            low: sanitize_unit(low),
-            mid: sanitize_unit(mid),
-            high: sanitize_unit(high),
-            measured: true,
-            is_climax,
+            peak: bar.amp,
+            low: bar.low,
+            mid: bar.mid,
+            high: bar.high,
+            measured: bar.measured,
+            is_climax: bar.is_climax,
         };
     }
-
-    (out, count)
+    (out, memo.bars.len())
 }
 
 fn collect_jewel_ticks(
@@ -557,7 +453,8 @@ fn render_mini_progress(
 
             let bar_count = mini_bar_count(inner_w);
             if bar_count > 0 {
-                let (bars, count) = build_mini_bars(waveform.as_deref(), dur_ms, bar_count);
+                let memo = waveform::memoized_mini_bars(waveform.as_deref(), dur_ms, bar_count);
+                let count = memo.heights.len();
                 let step = inner_w / count as f32;
                 let bar_w = safe_clamp(step * 0.62, 1.0, (step - 0.8).max(1.0));
                 let bar_radius = px(safe_clamp(bar_w * 0.5, 0.5, 1.6));
@@ -565,11 +462,12 @@ fn render_mini_progress(
                 let min_h = safe_clamp(usable_h * 0.20, 1.5, usable_h);
                 let center_y = 1.5 + usable_h * 0.5;
 
-                for (i, bar) in bars.iter().take(count).enumerate() {
+                for (i, (&bar_height, bar)) in memo.heights.iter().zip(memo.bars.iter()).enumerate()
+                {
                     let mid_frac = (i as f32 + 0.5) / count as f32;
                     let played = ratio > 0.001 && mid_frac <= ratio;
                     let amp = if bar.measured {
-                        sanitize_unit(bar.peak)
+                        sanitize_unit(bar_height)
                     } else {
                         GHOST_FALLBACK_LEVEL
                     };

@@ -213,6 +213,7 @@ fn cancel_scrub(app: &mut UltraFastApp) -> bool {
     dragging || preview.is_some()
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ScrubBarSample {
     amp: f32,
@@ -231,13 +232,6 @@ struct ScrubHoverPreview {
     section_kind: Option<WaveformSectionKind>,
     section_label: Option<&'static str>,
     snapped_to_climax: bool,
-}
-
-fn is_climax_section(kind: WaveformSectionKind) -> bool {
-    matches!(
-        kind,
-        WaveformSectionKind::Chorus | WaveformSectionKind::Drop
-    )
 }
 
 fn active_track_waveform(app: &UltraFastApp) -> Option<&Arc<IndexedWaveform>> {
@@ -259,18 +253,7 @@ fn scrub_bar_count(canvas_w: f32) -> usize {
         .max(1)
 }
 
-fn ghost_waveform_amp(frac: f32) -> f32 {
-    let u = if frac.is_finite() {
-        frac.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let slow = 0.5 + 0.5 * (u * 13.5 + 0.6).sin();
-    let mid = 0.5 + 0.5 * (u * 31.0 + 1.4).cos();
-    let detail = 0.5 + 0.5 * (u * 67.0 + 2.3).sin();
-    (0.20 + slow * 0.24 + mid * 0.14 + detail * 0.08).clamp(0.18, 0.72)
-}
-
+#[cfg(test)]
 fn sample_scrub_bar(
     wf: Option<&IndexedWaveform>,
     bar_idx: usize,
@@ -287,39 +270,25 @@ fn sample_scrub_bar(
             is_climax: false,
         };
     }
-
-    let frac = ((bar_idx as f32 + 0.5) / bar_count as f32).clamp(0.0, 1.0);
-    let effective_dur = if dur_ms > 0 {
-        dur_ms
-    } else {
-        wf.map_or(0, |w| w.map.duration_ms.max(w.map.covered_ms))
-    };
-
-    if let Some(wf) = wf
-        && let Some((amp, low, mid, high)) =
-            wf.sample_bar_channels(bar_idx, bar_count, effective_dur)
-    {
-        let bar_ms = ((frac as f64) * (effective_dur as f64)).round() as u64;
-        let is_climax = wf
-            .section_at(bar_ms)
-            .is_some_and(|s| is_climax_section(s.kind));
+    let memo = waveform::memoized_dock_bars(wf, dur_ms, bar_count);
+    let Some(sample) = memo.bars.get(bar_idx) else {
+        let frac = ((bar_idx as f32 + 0.5) / bar_count as f32).clamp(0.0, 1.0);
         return ScrubBarSample {
-            amp,
-            low,
-            mid,
-            high,
-            is_measured: true,
-            is_climax,
+            amp: waveform::ghost_waveform_amp(frac),
+            low: 0.0,
+            mid: 0.0,
+            high: 0.0,
+            is_measured: false,
+            is_climax: false,
         };
-    }
-
+    };
     ScrubBarSample {
-        amp: ghost_waveform_amp(frac),
-        low: 0.0,
-        mid: 0.0,
-        high: 0.0,
-        is_measured: false,
-        is_climax: false,
+        amp: sample.amp,
+        low: sample.low,
+        mid: sample.mid,
+        high: sample.high,
+        is_measured: sample.measured,
+        is_climax: sample.is_climax,
     }
 }
 
@@ -550,14 +519,16 @@ fn render_scrub_canvas(
             // Ghost-to-Truth 3-band mirrored spectral waveform bars
             let bar_count = scrub_bar_count(w);
             if bar_count > 0 && h >= 7.0 {
+                let memo = waveform::memoized_dock_bars(wf.as_deref(), effective_dur, bar_count);
                 let step = w / bar_count as f32;
                 let bar_w = (step * 0.56).clamp(1.0, (step - 0.5).max(1.0)).min(3.0);
                 let bar_radius = px((bar_w * 0.5).min(1.5));
                 let playhead_x = display_ratio * w;
 
-                for i in 0..bar_count {
+                for (i, (&base_amp, sample)) in
+                    memo.heights.iter().zip(memo.bars.iter()).enumerate()
+                {
                     let frac = (i as f32 + 0.5) / bar_count as f32;
-                    let sample = sample_scrub_bar(wf.as_deref(), i, bar_count, effective_dur);
                     let is_played = dur_ms > 0 && frac <= display_ratio;
                     let is_buffered = dur_ms > 0 && !is_played && frac <= buf_ratio;
                     let dist_px = (frac * w - playhead_x).abs();
@@ -567,15 +538,15 @@ fn render_scrub_canvas(
                         0.0
                     };
 
-                    let amp = if sample.is_measured {
-                        let base = 0.14 + sample.amp * 0.86;
+                    let amp = if sample.measured {
+                        let base = 0.14 + base_amp * 0.86;
                         if is_playing && fx_mode != WaveformFxMode::Off {
                             (base + playhead_prox * 0.08).clamp(0.14, 1.0)
                         } else {
                             base
                         }
                     } else {
-                        sample.amp
+                        base_amp
                     };
                     let Some(bar_h) = waveform_bar_height(amp, h) else {
                         continue;
@@ -583,7 +554,7 @@ fn render_scrub_canvas(
                     let bx = bounds.origin.x + px(i as f32 * step + (step - bar_w) * 0.5);
                     let by = bounds.origin.y + px((h - bar_h) * 0.5);
 
-                    let color: gpui::Hsla = if sample.is_measured {
+                    let color: gpui::Hsla = if sample.measured {
                         let mut c = waveform::spectral_bar_color(
                             &palette_copy,
                             sample.low,

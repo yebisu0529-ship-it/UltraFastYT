@@ -102,12 +102,30 @@ impl YouTubeAuthSession {
 
     /// Every cookie as one `Cookie` header value (`name=value; ...`).
     pub fn cookie_header(&self) -> String {
-        self.cookies
-            .iter()
-            .filter(|c| !c.name.is_empty())
-            .map(|c| format!("{}={}", c.name, c.value))
-            .collect::<Vec<_>>()
-            .join("; ")
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        for c in &self.cookies {
+            if !c.name.is_empty() {
+                count += 1;
+                bytes += c.name.len() + 1 + c.value.len();
+            }
+        }
+        if count == 0 {
+            return String::new();
+        }
+        let mut out = String::with_capacity(bytes + (count - 1) * 2);
+        for c in &self.cookies {
+            if c.name.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push_str("; ");
+            }
+            out.push_str(&c.name);
+            out.push('=');
+            out.push_str(&c.value);
+        }
+        out
     }
 
     /// Build the YouTube authorization value for one request.
@@ -118,18 +136,29 @@ impl YouTubeAuthSession {
     /// The main hash prefers `SAPISID` and falls back to the partitioned
     /// cookies when the plain one is absent.
     pub fn sapisidhash_header(&self, origin: &str, unix_secs: u64) -> Option<String> {
-        let main = self
-            .cookie_value(SAPISID)
-            .or_else(|| self.cookie_value(SAPISID_3P))
-            .or_else(|| self.cookie_value(SAPISID_1P))?;
-        let mut parts = vec![format!("SAPISIDHASH {}", sapisid_value(&main, origin, unix_secs))];
-        if let Some(p1) = self.cookie_value(SAPISID_1P) {
-            parts.push(format!("SAPISID1PHASH {}", sapisid_value(p1, origin, unix_secs)));
+        let p1 = self.cookie_value(SAPISID_1P);
+        let p3 = self.cookie_value(SAPISID_3P);
+        let main = self.cookie_value(SAPISID).or(p3).or(p1)?;
+
+        let mut ts_buf = [0u8; 20];
+        let ts = format_u64_stack(unix_secs, &mut ts_buf);
+
+        let mut cap = 12 + ts.len() + 1 + 40;
+        if p1.is_some() {
+            cap += 15 + ts.len() + 1 + 40;
         }
-        if let Some(p3) = self.cookie_value(SAPISID_3P) {
-            parts.push(format!("SAPISID3PHASH {}", sapisid_value(p3, origin, unix_secs)));
+        if p3.is_some() {
+            cap += 15 + ts.len() + 1 + 40;
         }
-        Some(parts.join(" "))
+        let mut out = String::with_capacity(cap);
+        push_sapisid_token(&mut out, "SAPISIDHASH ", ts, main, origin);
+        if let Some(p1) = p1 {
+            push_sapisid_token(&mut out, " SAPISID1PHASH ", ts, p1, origin);
+        }
+        if let Some(p3) = p3 {
+            push_sapisid_token(&mut out, " SAPISID3PHASH ", ts, p3, origin);
+        }
+        Some(out)
     }
 
     /// Stamp a request with the signed-in headers: `Cookie`,
@@ -187,10 +216,9 @@ impl YouTubeAuthSession {
         let mut cookies: Vec<JarCookie> = Vec::new();
         for c in &self.cookies {
             let Some(jc) = jar_cookie(c) else { continue };
-            if let Some(existing) = cookies
-                .iter_mut()
-                .find(|e| e.domain_field == jc.domain_field && e.path == jc.path && e.name == jc.name)
-            {
+            if let Some(existing) = cookies.iter_mut().find(|e| {
+                e.domain_field == jc.domain_field && e.path == jc.path && e.name == jc.name
+            }) {
                 existing.value = jc.value;
                 existing.secure = jc.secure;
                 existing.expires = jc.expires;
@@ -219,9 +247,9 @@ impl YouTubeAuthSession {
             // `yt-dlp --cookies` sends it to both `www.youtube.com` and
             // `music.youtube.com`; skipped when a real parent-domain cookie
             // of the same `(domain, path, name)` is already in the jar.
-            let parent_present = cookies
-                .iter()
-                .any(|e| e.domain_field == ".youtube.com" && e.path == jc.path && e.name == jc.name);
+            let parent_present = cookies.iter().any(|e| {
+                e.domain_field == ".youtube.com" && e.path == jc.path && e.name == jc.name
+            });
             if !parent_present {
                 out.push_str(&netscape_line(
                     ".youtube.com",
@@ -297,7 +325,11 @@ fn jar_cookie(c: &AuthCookie) -> Option<JarCookie> {
         format!(".{domain}")
     };
     let path_clean = strip_cookie_ctl(&c.path);
-    let path = if path_clean.is_empty() { "/".to_string() } else { path_clean };
+    let path = if path_clean.is_empty() {
+        "/".to_string()
+    } else {
+        path_clean
+    };
     let value = strip_cookie_ctl(&c.value);
     let expires = c.expires.unwrap_or(0).max(0);
     Some(JarCookie {
@@ -332,27 +364,51 @@ fn strip_cookie_ctl(s: &str) -> String {
         .collect()
 }
 
-/// `{ts}_{sha1_hex(ts + " " + value + " " + origin)}` — the per-request
-/// digest YouTube's `SAPISIDHASH`-family schemes expect.
-fn sapisid_value(value: &str, origin: &str, unix_secs: u64) -> String {
-    format!("{unix_secs}_{}", sha1_hex(&format!("{unix_secs} {value} {origin}")))
+fn format_u64_stack(mut n: u64, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).unwrap_or("0")
+}
+
+/// Appends `{prefix}{ts}_{sha1_hex(ts + " " + value + " " + origin)}` directly
+/// into `out` without intermediate heap allocations.
+fn push_sapisid_token(out: &mut String, prefix: &str, ts: &str, value: &str, origin: &str) {
+    out.push_str(prefix);
+    out.push_str(ts);
+    out.push('_');
+    let mut hasher = Sha1::new();
+    hasher.update(ts.as_bytes());
+    hasher.update(b" ");
+    hasher.update(value.as_bytes());
+    hasher.update(b" ");
+    hasher.update(origin.as_bytes());
+    push_hex_lower(out, &hasher.finalize());
 }
 
 /// Lower-case hex SHA-1 of a UTF-8 string.
+#[cfg(test)]
 pub(crate) fn sha1_hex(input: &str) -> String {
     let mut hasher = Sha1::new();
     hasher.update(input.as_bytes());
-    hex_lower(&hasher.finalize())
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    push_hex_lower(&mut out, &digest);
+    out
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+fn push_hex_lower(out: &mut String, bytes: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push(HEX[(*b >> 4) as usize] as char);
-        out.push(HEX[(*b & 0x0f) as usize] as char);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
     }
-    out
 }
 
 #[cfg(test)]
@@ -462,8 +518,80 @@ mod tests {
 
     #[test]
     fn cookie_header_joins_every_cookie() {
-        assert_eq!(session().cookie_header(), "SAPISID=SAPISID_TEST_1234; __Secure-1PAPISID=SEC1P_abcdef; __Secure-3PAPISID=SEC3P_ghijkl; LOGIN_INFO=AFmmF2swRAI");
-        assert_eq!(YouTubeAuthSession::default().cookie_header(), "");
+        let joined = session().cookie_header();
+        assert_eq!(
+            joined,
+            "SAPISID=SAPISID_TEST_1234; __Secure-1PAPISID=SEC1P_abcdef; __Secure-3PAPISID=SEC3P_ghijkl; LOGIN_INFO=AFmmF2swRAI"
+        );
+        assert_eq!(joined.len(), joined.capacity());
+
+        let empty = YouTubeAuthSession::default().cookie_header();
+        assert_eq!(empty, "");
+        assert_eq!(empty.capacity(), 0);
+
+        let mixed = YouTubeAuthSession {
+            cookies: vec![
+                cookie("", "ignored"),
+                cookie("EMPTY_VAL", ""),
+                cookie("", "also_ignored"),
+                cookie("SID", "sid_1"),
+                cookie("PREF", "f6=400"),
+            ],
+            auth_user: 0,
+        };
+        let mixed_hdr = mixed.cookie_header();
+        assert_eq!(mixed_hdr, "EMPTY_VAL=; SID=sid_1; PREF=f6=400");
+        assert_eq!(mixed_hdr.len(), mixed_hdr.capacity());
+    }
+
+    #[test]
+    fn sapisidhash_header_preallocates_exact_capacity_across_cookie_combinations() {
+        let full = session()
+            .sapisidhash_header("https://music.youtube.com", 0)
+            .expect("full session");
+        assert_eq!(full.len(), full.capacity());
+        assert_eq!(
+            full,
+            format!(
+                "SAPISIDHASH 0_{} SAPISID1PHASH 0_{} SAPISID3PHASH 0_{}",
+                sha1_hex("0 SAPISID_TEST_1234 https://music.youtube.com"),
+                sha1_hex("0 SEC1P_abcdef https://music.youtube.com"),
+                sha1_hex("0 SEC3P_ghijkl https://music.youtube.com"),
+            )
+        );
+
+        let plain_only = YouTubeAuthSession {
+            cookies: vec![cookie("SAPISID", "plain_val")],
+            auth_user: 0,
+        };
+        let plain_hdr = plain_only
+            .sapisidhash_header("https://www.youtube.com", u64::MAX)
+            .expect("plain SAPISID");
+        assert_eq!(plain_hdr.len(), plain_hdr.capacity());
+        assert_eq!(
+            plain_hdr,
+            format!(
+                "SAPISIDHASH {}_{}",
+                u64::MAX,
+                sha1_hex(&format!("{} plain_val https://www.youtube.com", u64::MAX)),
+            )
+        );
+
+        let only_1p = YouTubeAuthSession {
+            cookies: vec![cookie("__Secure-1PAPISID", "v1")],
+            auth_user: 0,
+        };
+        let hdr_1p = only_1p
+            .sapisidhash_header("https://www.youtube.com", 42)
+            .expect("1P fallback");
+        assert_eq!(hdr_1p.len(), hdr_1p.capacity());
+        assert_eq!(
+            hdr_1p,
+            format!(
+                "SAPISIDHASH 42_{0} SAPISID1PHASH 42_{0}",
+                sha1_hex("42 v1 https://www.youtube.com")
+            )
+        );
     }
 
     #[test]
@@ -471,7 +599,10 @@ mod tests {
         let mut headers = HeaderMap::new();
         session().apply_auth_headers(&mut headers, "https://music.youtube.com");
 
-        let cookie = headers.get(COOKIE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let cookie = headers
+            .get(COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
         assert!(cookie.contains("SAPISID=SAPISID_TEST_1234"));
         assert!(cookie.contains("LOGIN_INFO=AFmmF2swRAI"));
 
@@ -556,7 +687,10 @@ mod tests {
         };
         let jar = dirty.to_netscape_cookies();
         let lines: Vec<&str> = jar.lines().skip(2).collect();
-        assert_eq!(lines[0], ".youtube.com\tTRUE\t/app\tFALSE\t0\tSAPISID\tvalue1");
+        assert_eq!(
+            lines[0],
+            ".youtube.com\tTRUE\t/app\tFALSE\t0\tSAPISID\tvalue1"
+        );
     }
 
     fn host_cookie(name: &str, value: &str, domain: &str) -> AuthCookie {

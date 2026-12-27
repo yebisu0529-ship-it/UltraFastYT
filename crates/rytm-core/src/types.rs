@@ -599,11 +599,7 @@ fn is_instrumental_placeholder(raw: &str) -> bool {
     }
     matches!(
         s.to_ascii_lowercase().as_str(),
-        "[instrumental]"
-            | "(instrumental)"
-            | "instrumental"
-            | "インストゥルメンタル"
-            | "インスト"
+        "[instrumental]" | "(instrumental)" | "instrumental" | "インストゥルメンタル" | "インスト"
     )
 }
 
@@ -726,7 +722,9 @@ impl LyricsBundle {
                 })
                 .unwrap_or_default();
             let lines_are_placeholder = !line_texts.is_empty()
-                && line_texts.iter().all(|text| is_instrumental_placeholder(text));
+                && line_texts
+                    .iter()
+                    .all(|text| is_instrumental_placeholder(text));
             let plain_is_placeholder = !plain_lines.is_empty()
                 && plain_lines
                     .iter()
@@ -945,7 +943,10 @@ impl TrackWaveformMap {
             bins.resize(target_len, 0);
         }
 
-        self.bpm = self.bpm.filter(|v| v.is_finite()).map(|v| v.clamp(30.0, 300.0));
+        self.bpm = self
+            .bpm
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(30.0, 300.0));
         self.dynamic_range_db = self
             .dynamic_range_db
             .filter(|v| v.is_finite())
@@ -970,12 +971,7 @@ impl TrackWaveformMap {
             while self.beat_times_ms.len().div_ceil(stride) > MAX_WAVEFORM_BEATS {
                 stride = stride.saturating_mul(2);
             }
-            self.beat_times_ms = self
-                .beat_times_ms
-                .iter()
-                .step_by(stride)
-                .copied()
-                .collect();
+            self.beat_times_ms = self.beat_times_ms.iter().step_by(stride).copied().collect();
         }
 
         for section in &mut self.sections {
@@ -1005,9 +1001,13 @@ pub struct WaveformUpdate {
 pub fn is_valid_waveform_track_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_WAVEFORM_TRACK_ID_BYTES
-        && id
-            .bytes()
-            .all(|b| b.is_ascii() && !b.is_ascii_control() && !b.is_ascii_whitespace() && b != b'/' && b != b'\\')
+        && id.bytes().all(|b| {
+            b.is_ascii()
+                && !b.is_ascii_control()
+                && !b.is_ascii_whitespace()
+                && b != b'/'
+                && b != b'\\'
+        })
         && !id.contains("..")
 }
 
@@ -1027,10 +1027,34 @@ fn downsample_bins_max_halve(bins: &mut Vec<u8>) {
         bins.clear();
         return;
     }
-    *bins = bins
-        .chunks(2)
-        .map(|pair| pair.iter().copied().max().unwrap_or(0))
-        .collect();
+    let new_len = bins.len().div_ceil(2);
+    for i in 0..new_len {
+        let a = bins[i * 2];
+        let b = bins.get(i * 2 + 1).copied().unwrap_or(0);
+        bins[i] = a.max(b);
+    }
+    bins.truncate(new_len);
+}
+
+fn waveform_wire_bytes_upper_bound(update: &WaveformUpdate) -> usize {
+    let epoch_len = update.playback_epoch.as_ref().map_or(0, String::len);
+    let total_bins = update
+        .map
+        .peaks
+        .len()
+        .saturating_add(update.map.low.len())
+        .saturating_add(update.map.mid.len())
+        .saturating_add(update.map.high.len())
+        .saturating_add(update.map.vocal.len());
+
+    // Worst-case JSON escapes (\u00XX = 6x per ASCII control byte), 20-digit u64 scalars,
+    // and max 96-byte WaveformSection entries guarantee upper_bound >= exact serialized bytes.
+    640usize
+        .saturating_add(update.track_id.len().saturating_mul(6))
+        .saturating_add(epoch_len.saturating_mul(6))
+        .saturating_add(total_bins.saturating_mul(4))
+        .saturating_add(update.map.beat_times_ms.len().saturating_mul(12))
+        .saturating_add(update.map.sections.len().saturating_mul(104))
 }
 
 fn waveform_wire_bytes(update: &WaveformUpdate) -> usize {
@@ -1057,6 +1081,11 @@ fn waveform_wire_bytes(update: &WaveformUpdate) -> usize {
     counter.0
 }
 
+fn exceeds_waveform_wire_cap(update: &WaveformUpdate) -> bool {
+    waveform_wire_bytes_upper_bound(update) > MAX_WAVEFORM_WIRE_BYTES
+        && waveform_wire_bytes(update) > MAX_WAVEFORM_WIRE_BYTES
+}
+
 impl WaveformUpdate {
     /// Sanitize identifiers and map fields, then shed optional detail in order
     /// (beats -> lowest-intensity sections -> max-pooled bins) until the
@@ -1068,20 +1097,23 @@ impl WaveformUpdate {
         }
         self.map.sanitize();
 
-        while !self.map.beat_times_ms.is_empty()
-            && waveform_wire_bytes(self) > MAX_WAVEFORM_WIRE_BYTES
-        {
+        if waveform_wire_bytes_upper_bound(self) <= MAX_WAVEFORM_WIRE_BYTES {
+            return;
+        }
+
+        while !self.map.beat_times_ms.is_empty() && exceeds_waveform_wire_cap(self) {
             if self.map.beat_times_ms.len() <= 1 {
                 self.map.beat_times_ms.clear();
             } else {
-                self.map.beat_times_ms =
-                    self.map.beat_times_ms.iter().copied().step_by(2).collect();
+                let new_len = self.map.beat_times_ms.len().div_ceil(2);
+                for i in 1..new_len {
+                    self.map.beat_times_ms[i] = self.map.beat_times_ms[i * 2];
+                }
+                self.map.beat_times_ms.truncate(new_len);
             }
         }
 
-        while !self.map.sections.is_empty()
-            && waveform_wire_bytes(self) > MAX_WAVEFORM_WIRE_BYTES
-        {
+        while !self.map.sections.is_empty() && exceeds_waveform_wire_cap(self) {
             if let Some((min_idx, _)) = self
                 .map
                 .sections
@@ -1093,7 +1125,7 @@ impl WaveformUpdate {
             }
         }
 
-        while !self.map.peaks.is_empty() && waveform_wire_bytes(self) > MAX_WAVEFORM_WIRE_BYTES {
+        while !self.map.peaks.is_empty() && exceeds_waveform_wire_cap(self) {
             let was_single = self.map.peaks.len() <= 1;
             for bins in [
                 &mut self.map.peaks,
@@ -2326,7 +2358,10 @@ mod tests {
         );
 
         let unterminated_then_gt = format!("{}\">", "<a ".repeat(50_000));
-        assert_eq!(strip_html_markup(&unterminated_then_gt), unterminated_then_gt);
+        assert_eq!(
+            strip_html_markup(&unterminated_then_gt),
+            unterminated_then_gt
+        );
 
         let nested_quotes = format!("{}>", "<a \"<b '".repeat(15_000));
         assert!(strip_html_markup(&nested_quotes).len() < nested_quotes.len());
@@ -2422,10 +2457,19 @@ mod tests {
         assert_eq!(WaveformFxMode::Subtle.as_str(), "subtle");
         assert_eq!(WaveformFxMode::Off.as_str(), "off");
 
-        assert_eq!(WaveformFxMode::from_str_lossy("dynamic"), WaveformFxMode::Dynamic);
-        assert_eq!(WaveformFxMode::from_str_lossy("  SUBTLE "), WaveformFxMode::Subtle);
+        assert_eq!(
+            WaveformFxMode::from_str_lossy("dynamic"),
+            WaveformFxMode::Dynamic
+        );
+        assert_eq!(
+            WaveformFxMode::from_str_lossy("  SUBTLE "),
+            WaveformFxMode::Subtle
+        );
         assert_eq!(WaveformFxMode::from_str_lossy("Off\n"), WaveformFxMode::Off);
-        assert_eq!(WaveformFxMode::from_str_lossy("unknown"), WaveformFxMode::Dynamic);
+        assert_eq!(
+            WaveformFxMode::from_str_lossy("unknown"),
+            WaveformFxMode::Dynamic
+        );
 
         assert_eq!(WaveformFxMode::Dynamic.cycle_next(), WaveformFxMode::Subtle);
         assert_eq!(WaveformFxMode::Subtle.cycle_next(), WaveformFxMode::Off);
@@ -2556,7 +2600,9 @@ mod tests {
         assert!(is_valid_waveform_track_id("local:abc_123.wav"));
         assert!(is_valid_waveform_track_id("dQw4w9WgXcQ"));
         assert!(is_valid_waveform_track_id("yt-1_2:3.opus"));
-        assert!(is_valid_waveform_track_id(&"a".repeat(MAX_WAVEFORM_TRACK_ID_BYTES)));
+        assert!(is_valid_waveform_track_id(
+            &"a".repeat(MAX_WAVEFORM_TRACK_ID_BYTES)
+        ));
 
         assert!(!is_valid_waveform_track_id(""));
         assert!(!is_valid_waveform_track_id(".."));
@@ -2569,7 +2615,9 @@ mod tests {
         assert!(!is_valid_waveform_track_id("ctrl\x00id"));
         assert!(!is_valid_waveform_track_id("ctrl\x7fid"));
         assert!(!is_valid_waveform_track_id("non_ascii_あ"));
-        assert!(!is_valid_waveform_track_id(&"a".repeat(MAX_WAVEFORM_TRACK_ID_BYTES + 1)));
+        assert!(!is_valid_waveform_track_id(
+            &"a".repeat(MAX_WAVEFORM_TRACK_ID_BYTES + 1)
+        ));
     }
 
     #[test]
@@ -2588,7 +2636,11 @@ mod tests {
             vocal: vec![120; 250],
             bpm: Some(f32::NAN),
             beat_offset_ms: 100,
-            beat_times_ms: (0..700).rev().map(|i| i * 100).chain([500, 500, 120_000]).collect(),
+            beat_times_ms: (0..700)
+                .rev()
+                .map(|i| i * 100)
+                .chain([500, 500, 120_000])
+                .collect(),
             sections: (0..30)
                 .map(|i| WaveformSection {
                     start_ms: (29 - i) * 3_000,
@@ -2632,14 +2684,23 @@ mod tests {
 
         assert!(map.beat_times_ms.len() <= MAX_WAVEFORM_BEATS);
         assert!(map.beat_times_ms.windows(2).all(|w| w[0] < w[1]));
-        assert!(map.beat_times_ms.iter().all(|&b| u64::from(b) <= map.duration_ms));
+        assert!(
+            map.beat_times_ms
+                .iter()
+                .all(|&b| u64::from(b) <= map.duration_ms)
+        );
 
         assert_eq!(map.sections.len(), MAX_WAVEFORM_SECTIONS);
-        assert!(map.sections.iter().all(|s| s.end_ms > s.start_ms && s.end_ms <= map.duration_ms));
-        assert!(map
-            .sections
-            .windows(2)
-            .all(|w| (w[0].start_ms, w[0].end_ms) <= (w[1].start_ms, w[1].end_ms)));
+        assert!(
+            map.sections
+                .iter()
+                .all(|s| s.end_ms > s.start_ms && s.end_ms <= map.duration_ms)
+        );
+        assert!(
+            map.sections
+                .windows(2)
+                .all(|w| (w[0].start_ms, w[0].end_ms) <= (w[1].start_ms, w[1].end_ms))
+        );
 
         map.bpm = Some(5.0);
         map.dynamic_range_db = Some(-3.0);
@@ -2800,8 +2861,121 @@ mod tests {
         assert_eq!(longer.beat_times_ms.len(), 288);
         assert_eq!(longer.beat_times_ms[0], 100);
         assert!(
-            longer.beat_times_ms.windows(2).all(|w| w[1] - w[0] == 2_000),
+            longer
+                .beat_times_ms
+                .windows(2)
+                .all(|w| w[1] - w[0] == 2_000),
             "expected constant quarter-time delta of 2000ms"
         );
+    }
+
+    #[test]
+    fn waveform_wire_fast_path_and_in_place_halving_accuracy() {
+        // Verify in-place halving handles empty, singleton, even, and odd lengths without reallocating.
+        let mut empty: Vec<u8> = Vec::new();
+        downsample_bins_max_halve(&mut empty);
+        assert!(empty.is_empty());
+
+        let mut single = vec![42];
+        downsample_bins_max_halve(&mut single);
+        assert!(single.is_empty());
+
+        let mut even = vec![12, 99, 180, 40, 5, 6, 255, 0];
+        let even_ptr = even.as_ptr();
+        let even_cap = even.capacity();
+        downsample_bins_max_halve(&mut even);
+        assert_eq!(even, vec![99, 180, 6, 255]);
+        assert_eq!(even.as_ptr(), even_ptr);
+        assert_eq!(even.capacity(), even_cap);
+
+        let mut odd = vec![3, 19, 88, 12, 200, 150, 73];
+        let odd_ptr = odd.as_ptr();
+        let odd_cap = odd.capacity();
+        downsample_bins_max_halve(&mut odd);
+        assert_eq!(odd, vec![19, 88, 200, 73]);
+        downsample_bins_max_halve(&mut odd);
+        assert_eq!(odd, vec![88, 200]);
+        assert_eq!(odd.as_ptr(), odd_ptr);
+        assert_eq!(odd.capacity(), odd_cap);
+
+        // Verify analytical upper bound >= real serialized size across small, typical, and max-escaped inputs,
+        // and fast-path leaves normal updates untouched.
+        let small = WaveformUpdate {
+            track_id: "dQw4w9WgXcQ".to_string(),
+            playback_epoch: Some("epoch-1700000000".to_string()),
+            map: TrackWaveformMap {
+                version: WAVEFORM_VERSION,
+                revision: 7,
+                duration_ms: 213_000,
+                covered_ms: 213_000,
+                bin_width_ms: 887,
+                is_complete: true,
+                peaks: (0..120u8).collect(),
+                low: (0..120u8).map(|v| v / 2).collect(),
+                mid: (0..120u8).map(|v| v / 3).collect(),
+                high: (0..120u8).map(|v| v / 4).collect(),
+                vocal: (0..120u8).map(|v| v / 5).collect(),
+                bpm: Some(113.0),
+                beat_offset_ms: 420,
+                beat_times_ms: (0..200u32).map(|i| 420 + i * 530).collect(),
+                sections: vec![
+                    WaveformSection {
+                        start_ms: 0,
+                        end_ms: 30_000,
+                        kind: WaveformSectionKind::Intro,
+                        intensity: 90,
+                    },
+                    WaveformSection {
+                        start_ms: 30_000,
+                        end_ms: 95_000,
+                        kind: WaveformSectionKind::Chorus,
+                        intensity: 220,
+                    },
+                ],
+                peak_drop_ms: Some(30_000),
+                climax_ms: Some(75_000),
+                dynamic_range_db: Some(11.5),
+            },
+        };
+        assert!(waveform_wire_bytes_upper_bound(&small) >= waveform_wire_bytes(&small));
+        assert!(waveform_wire_bytes_upper_bound(&small) <= MAX_WAVEFORM_WIRE_BYTES);
+
+        let mut fast_path = small.clone();
+        fast_path.sanitize_for_wire();
+        assert_eq!(fast_path, small);
+
+        // Adversarial scalar-max empty-array case must still satisfy upper_bound >= exact bytes.
+        let scalar_max = WaveformUpdate {
+            track_id: "\x01\"\\\x1f".repeat(32),
+            playback_epoch: Some("\x00\n\r\t".repeat(16)),
+            map: TrackWaveformMap {
+                version: u8::MAX,
+                revision: u32::MAX,
+                duration_ms: u64::MAX,
+                covered_ms: u64::MAX,
+                bin_width_ms: u64::MAX,
+                is_complete: false,
+                peaks: Vec::new(),
+                low: Vec::new(),
+                mid: Vec::new(),
+                high: Vec::new(),
+                vocal: Vec::new(),
+                bpm: Some(299.99997),
+                beat_offset_ms: u32::MAX,
+                beat_times_ms: Vec::new(),
+                sections: (0..MAX_WAVEFORM_SECTIONS as u64)
+                    .map(|i| WaveformSection {
+                        start_ms: u64::MAX - 100 + i,
+                        end_ms: u64::MAX - 50 + i,
+                        kind: WaveformSectionKind::Chorus,
+                        intensity: u8::MAX,
+                    })
+                    .collect(),
+                peak_drop_ms: Some(u64::MAX),
+                climax_ms: Some(u64::MAX),
+                dynamic_range_db: Some(59.999996),
+            },
+        };
+        assert!(waveform_wire_bytes_upper_bound(&scalar_max) >= waveform_wire_bytes(&scalar_max));
     }
 }
