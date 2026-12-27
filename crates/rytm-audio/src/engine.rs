@@ -565,6 +565,7 @@ struct Inner {
     clock_mu: Mutex<()>,
     clock_cv: Condvar,
     silent_frames_fed: AtomicU32,
+    idle_telemetry_reset: AtomicBool,
     handles: AtomicUsize,
     shutdown: AtomicBool,
     underruns: AtomicU64,
@@ -769,6 +770,11 @@ impl Inner {
         }
     }
 
+    fn reset_idle_silence_gate(&self) {
+        self.silent_frames_fed.store(0, Ordering::Relaxed);
+        self.idle_telemetry_reset.store(false, Ordering::Relaxed);
+    }
+
     fn publish_output_format(&self, format: Option<OutputFormat>) {
         *self.output_format.write() = format;
         let guard = format.is_some_and(|out| out.bluetooth && !out.voice)
@@ -962,7 +968,7 @@ fn render_stereo(inner: &Inner, stereo: &mut [f32]) -> usize {
     }
 
     if played > 0 {
-        inner.silent_frames_fed.store(0, Ordering::Relaxed);
+        inner.reset_idle_silence_gate();
         if let Some(mut eq_proc) = inner.eq_proc.try_lock() {
             if inner.eq_dirty.load(Ordering::Acquire)
                 && let Some(guard) = inner.eq.try_read()
@@ -1016,15 +1022,16 @@ fn render_stereo(inner: &Inner, stereo: &mut [f32]) -> usize {
         let cur_status = inner.status.load(Ordering::Acquire);
         let output_rate = inner.output_rate.load(Ordering::Relaxed).max(1);
         let (feed_silence, finish_idle_reset) = if pause_fade.is_some() || resume_fade_active {
-            inner.silent_frames_fed.store(0, Ordering::Relaxed);
+            inner.reset_idle_silence_gate();
             (true, false)
         } else {
             let fed = inner.silent_frames_fed.load(Ordering::Relaxed);
             let next_fed = fed.saturating_add(frames as u32);
             inner.silent_frames_fed.store(next_fed, Ordering::Relaxed);
             let should_feed = cur_status == STATUS_PLAYING || fed < output_rate;
-            let should_reset =
-                cur_status != STATUS_PLAYING && fed < output_rate && next_fed >= output_rate;
+            let should_reset = cur_status != STATUS_PLAYING
+                && next_fed >= output_rate
+                && !inner.idle_telemetry_reset.swap(true, Ordering::Relaxed);
             (should_feed, should_reset)
         };
         if feed_silence {
@@ -1317,6 +1324,7 @@ fn decoder_thread(
     output_rate: u32,
     start_ms: u64,
 ) {
+    tap.bind_pump_thread();
     let my_generation = tap.generation;
     let mut decoded = match source.open(output_rate).and_then(|src| src.for_tap(&tap)) {
         Ok(src) => src,
@@ -2010,6 +2018,7 @@ impl AudioEngine {
             clock_mu: Mutex::new(()),
             clock_cv: Condvar::new(),
             silent_frames_fed: AtomicU32::new(0),
+            idle_telemetry_reset: AtomicBool::new(false),
             handles: AtomicUsize::new(1),
             shutdown: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
@@ -2100,7 +2109,7 @@ impl AudioEngine {
             pipe.seek_fallback_ms = None;
         }
         self.inner.eq_proc.lock().reset_state();
-        self.inner.silent_frames_fed.store(0, Ordering::Relaxed);
+        self.inner.reset_idle_silence_gate();
         self.inner.telemetry.request_reset();
         self.inner.viz_ring.clear();
         self.inner.analyzer.lock().reset();
@@ -2367,7 +2376,7 @@ impl AudioEngine {
             .store(f32::NAN.to_bits(), Ordering::Relaxed);
         self.inner.pause_fade_total.store(0, Ordering::Release);
         self.inner.resume_fade_total.store(0, Ordering::Release);
-        self.inner.silent_frames_fed.store(0, Ordering::Relaxed);
+        self.inner.reset_idle_silence_gate();
         self.inner.telemetry.set_track_lkfs(None);
         self.inner.telemetry.request_reset();
         self.inner.viz_ring.clear();
@@ -2451,7 +2460,7 @@ impl AudioEngine {
                 .store(0.0_f64.to_bits(), Ordering::Relaxed);
         }
         self.inner.eq_proc.lock().reset_state();
-        self.inner.silent_frames_fed.store(0, Ordering::Relaxed);
+        self.inner.reset_idle_silence_gate();
         self.inner.telemetry.request_reset();
         self.inner.viz_ring.clear();
         self.inner.analyzer.lock().reset();
@@ -3250,7 +3259,7 @@ impl AudioEngine {
         inner.sync_epoch.fetch_add(1, Ordering::AcqRel);
         *inner.active_decoder_desc.write() = None;
         commit_output_rate_change(inner, new_rate);
-        inner.silent_frames_fed.store(0, Ordering::Relaxed);
+        inner.reset_idle_silence_gate();
         inner.telemetry.request_reset();
 
         let ring_samples =
@@ -6680,6 +6689,100 @@ mod tests {
         engine.inner.shutdown.store(true, Ordering::Release);
         engine.inner.notify_clock();
         let _ = handle.join();
+        engine.stop();
+    }
+
+    #[test]
+    fn underrun_exceeding_one_second_still_resets_loudness_on_subsequent_pause() {
+        let engine = manually_clocked_engine();
+        let rate = engine.output_sample_rate();
+        let step_frames = 480usize;
+        let mut buf = vec![0.0_f32; step_frames * STEREO];
+
+        let tap = SourceTap::new(4_096, 100, "pcm".into(), None, None, 1, true);
+        tap.ring.push(&vec![0.5_f32; step_frames * STEREO * 4]);
+        engine
+            .inner
+            .pipeline
+            .lock()
+            .gapless
+            .set_active(Some(Arc::clone(&tap)));
+        engine.inner.status.store(STATUS_PLAYING, Ordering::Release);
+        for _ in 0..4 {
+            assert_eq!(render_stereo(&engine.inner, &mut buf), step_frames);
+        }
+        assert!(engine.loudness().short_term_lufs > -100.0);
+
+        let mut underrun_frames = 0usize;
+        while underrun_frames < (rate as usize) + (rate as usize / 2) {
+            assert_eq!(render_stereo(&engine.inner, &mut buf), 0);
+            underrun_frames += step_frames;
+        }
+        assert!(
+            engine.inner.silent_frames_fed.load(Ordering::Relaxed) >= rate,
+            "underrun should push silent_frames_fed past 1s while still playing"
+        );
+        assert!(engine.loudness().short_term_lufs > -100.0);
+
+        engine.inner.last_sample_bits[0].store(0.0_f32.to_bits(), Ordering::Relaxed);
+        engine.inner.last_sample_bits[1].store(0.0_f32.to_bits(), Ordering::Relaxed);
+        engine.inner.status.store(STATUS_PAUSED, Ordering::Release);
+        assert_eq!(render_stereo(&engine.inner, &mut buf), 0);
+
+        let idle_loud = engine.loudness();
+        assert_eq!(idle_loud.momentary_lufs, -120.0);
+        assert_eq!(idle_loud.short_term_lufs, -120.0);
+        assert_eq!(idle_loud.true_peak_dbtp, -120.0);
+        engine.stop();
+    }
+
+    #[test]
+    fn active_decoder_thread_binds_pump_thread_and_wakes_immediately() {
+        let engine = manually_clocked_engine();
+        let wav = test_wav(&engine, "bind-pump.wav", 0.5);
+        let rate = engine.output_sample_rate();
+        let generation = engine.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let tap = SourceTap::new(
+            4_096,
+            500,
+            "pcm".into(),
+            None,
+            Some("bind".into()),
+            generation,
+            true,
+        );
+        engine
+            .inner
+            .pipeline
+            .lock()
+            .gapless
+            .set_active(Some(Arc::clone(&tap)));
+        engine.inner.status.store(STATUS_PAUSED, Ordering::Release);
+
+        let inner_bg = Arc::clone(&engine.inner);
+        let tap_bg = Arc::clone(&tap);
+        let wav_bg = wav.clone();
+        let handle = std::thread::spawn(move || {
+            decoder_thread(inner_bg, tap_bg, AudioInput::File(wav_bg), rate, 0);
+        });
+        for _ in 0..100 {
+            if tap.decoder_desc.read().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(tap.decoder_desc.read().is_some());
+
+        std::thread::sleep(Duration::from_millis(15));
+        let start = Instant::now();
+        tap.cancel();
+        handle.join().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(20),
+            "bound active decoder took {:?} to wake on cancel",
+            start.elapsed()
+        );
+        let _ = std::fs::remove_file(&wav);
         engine.stop();
     }
 }

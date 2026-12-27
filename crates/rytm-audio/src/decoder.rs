@@ -947,7 +947,10 @@ fn fetch_range_with_retry(
                     truncated_hint: false,
                 });
             }
-            if shared.cache.lock().total_len.is_some_and(|len| start < len) {
+            if {
+                let cache = shared.cache.lock();
+                cache.full_body.is_none() && cache.total_len.is_some_and(|len| start < len)
+            } {
                 return Err(std::io::Error::new(
                     ErrorKind::BrokenPipe,
                     format!("HTTP 416 unexpected for range {range_header} before EOF"),
@@ -981,11 +984,11 @@ fn fetch_range_with_retry(
                     ),
                 ));
             };
-            if cs != cursor || ce < cs || ce > target_end || total_len.is_some_and(|t| ce >= t) {
+            if cs != cursor || ce < cs || ce > req_end || total_len.is_some_and(|t| ce >= t) {
                 return Err(std::io::Error::new(
                     ErrorKind::InvalidData,
                     format!(
-                        "HTTP 206 Content-Range {cs}-{ce}/{total_len:?} does not match requested {cursor}-{target_end}"
+                        "HTTP 206 Content-Range {cs}-{ce}/{total_len:?} does not match requested {cursor}-{req_end}"
                     ),
                 ));
             }
@@ -1404,13 +1407,13 @@ impl HttpRangeMediaSource {
             (start, end)
         };
 
-        match fetch_range_with_retry(&self.shared, start, end)? {
-            RangeOutcome::Chunk {
+        match fetch_range_with_retry(&self.shared, start, end) {
+            Ok(RangeOutcome::Chunk {
                 data,
                 total_len,
                 truncated_hint,
                 ..
-            } => {
+            }) => {
                 let mut cache = self.shared.cache.lock();
                 if cache.full_body.is_none() {
                     if let Some(t) = total_len {
@@ -1422,22 +1425,15 @@ impl HttpRangeMediaSource {
                 }
                 Ok(())
             }
-            RangeOutcome::FullBody { body, .. } => {
+            Ok(RangeOutcome::FullBody { body, .. }) => {
                 let mut cache = self.shared.cache.lock();
                 cache.set_full_body(body);
                 Ok(())
             }
-            RangeOutcome::NotSatisfiable { total_len } => {
+            Ok(RangeOutcome::NotSatisfiable { total_len }) => {
                 let mut cache = self.shared.cache.lock();
-                if let Some(full) = &cache.full_body {
-                    return if usize::try_from(self.pos).is_ok_and(|p| p < full.len()) {
-                        Err(std::io::Error::new(
-                            ErrorKind::BrokenPipe,
-                            format!("HTTP 416 unexpected at pos {}", self.pos),
-                        ))
-                    } else {
-                        Ok(())
-                    };
+                if cache.full_body.is_some() {
+                    return Ok(());
                 }
                 if let Some(t) = total_len {
                     cache.total_len = Some(t);
@@ -1451,6 +1447,14 @@ impl HttpRangeMediaSource {
                         ErrorKind::BrokenPipe,
                         format!("HTTP 416 unexpected at pos {}", self.pos),
                     ))
+                }
+            }
+            Err(err) => {
+                let cache = self.shared.cache.lock();
+                if cache.full_body.is_some() || cache.contains_pos(target_pos) {
+                    Ok(())
+                } else {
+                    Err(err)
                 }
             }
         }
@@ -6042,5 +6046,139 @@ pub(crate) mod tests {
         src.pos = 100;
         let mut extra = [0_u8; 8];
         assert_eq!(src.read(&mut extra).unwrap(), 0);
+    }
+
+    #[test]
+    fn http_206_rejects_adaptive_subrequest_end_past_req_end() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let body = vec![3_u8; 270_001];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0_u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-270000/600000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        let url = format!("http://{addr}/adaptive.bin");
+        let (public_client, allowed_origin_client) =
+            build_audio_http_clients(Duration::from_secs(2));
+        let shared = Arc::new(HttpSharedState {
+            public_client,
+            allowed_origin_client,
+            allowed_origin: Some({
+                let u = reqwest::Url::parse(&url).unwrap();
+                format!(
+                    "{}://{}:{}",
+                    u.scheme(),
+                    u.host_str().unwrap(),
+                    u.port().unwrap()
+                )
+            }),
+            allow_loopback_for_tests: true,
+            url_state: ParkingMutex::new(UrlState {
+                source: RefreshedUrl {
+                    url,
+                    user_agent: None,
+                },
+                refresh_cb: None,
+            }),
+            cache: ParkingMutex::new(ChunkCache::new()),
+            cv: ParkingCondvar::new(),
+            stop_flag: AtomicBool::new(false),
+            adaptive_chunk_bytes: AtomicUsize::new(HTTP_MIN_ADAPTIVE_CHUNK_SIZE),
+            cooldown: rytm_core::request_policy::HostCooldown::new(),
+        });
+
+        let err = fetch_range_with_retry(&shared, 0, 512_000).expect_err("subrequest overflow");
+        assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
+        let _ = server.join();
+    }
+
+    #[test]
+    fn concurrent_full_body_absorbs_stale_foreground_range_failure() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let full_data: Vec<u8> = (0u8..48).collect();
+        let (public_client, allowed_origin_client) =
+            build_audio_http_clients(Duration::from_secs(2));
+        let mut cache = ChunkCache::new();
+        cache.total_len = Some(1024);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/race.bin");
+        let shared = Arc::new(HttpSharedState {
+            public_client,
+            allowed_origin_client,
+            allowed_origin: Some({
+                let u = reqwest::Url::parse(&url).unwrap();
+                format!(
+                    "{}://{}:{}",
+                    u.scheme(),
+                    u.host_str().unwrap(),
+                    u.port().unwrap()
+                )
+            }),
+            allow_loopback_for_tests: true,
+            url_state: ParkingMutex::new(UrlState {
+                source: RefreshedUrl {
+                    url,
+                    user_agent: None,
+                },
+                refresh_cb: None,
+            }),
+            cache: ParkingMutex::new(cache),
+            cv: ParkingCondvar::new(),
+            stop_flag: AtomicBool::new(false),
+            adaptive_chunk_bytes: AtomicUsize::new(HTTP_CHUNK_SIZE),
+            cooldown: rytm_core::request_policy::HostCooldown::new(),
+        });
+
+        for reply in [
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */48\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ] {
+            {
+                let mut c = shared.cache.lock();
+                c.full_body = None;
+                c.chunks.clear();
+                c.chunk_order.clear();
+                c.total_cached_bytes = 0;
+                c.total_len = Some(1024);
+                c.stop = false;
+            }
+            shared.stop_flag.store(false, Ordering::Release);
+            let listener_one = listener.try_clone().unwrap();
+            let shared_srv = Arc::clone(&shared);
+            let full_srv = full_data.clone();
+            let server = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener_one.accept() {
+                    let mut req_buf = [0_u8; 1024];
+                    let _ = stream.read(&mut req_buf);
+                    shared_srv.cache.lock().set_full_body(full_srv);
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+            let mut src = HttpRangeMediaSource {
+                shared: Arc::clone(&shared),
+                pos: 0,
+                content_type: "audio/mpeg".into(),
+            };
+            let mut out = Vec::new();
+            src.read_to_end(&mut out)
+                .expect("stale range failure must defer to installed full_body");
+            assert_eq!(out, full_data);
+            let _ = server.join();
+        }
     }
 }

@@ -3,7 +3,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -211,6 +211,14 @@ struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -482,30 +490,63 @@ impl RytmHttpClient {
         timeout: Duration,
         cacheable: bool,
     ) -> Result<(StatusCode, http::Version, HeaderMap, Bytes)> {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+        let mut permit = if !is_local_origin {
+            Some(
+                Arc::clone(&self.fetch_semaphore)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("GPUI HTTP fetch semaphore closed"))?,
+            )
+        } else {
+            None
+        };
+
         if cacheable && let Some(disk) = self.disk_cache.clone() {
             let url_key = url.to_string();
-            if let Ok(Some((content_type, raw_bytes))) = self
+            let cancel_disk = Arc::clone(&cancel_flag);
+            let disk_permit = permit.take();
+            if let Ok((disk_hit, returned_permit)) = self
                 .runtime
-                .spawn_blocking(move || disk.get(&url_key))
+                .spawn_blocking(move || {
+                    if cancel_disk.load(Ordering::Acquire) {
+                        return (None, disk_permit);
+                    }
+                    let Some((seen_seq, content_type, raw_bytes)) = disk.get_with_seq(&url_key)
+                    else {
+                        return (None, disk_permit);
+                    };
+                    let mut hit_headers = HeaderMap::new();
+                    let valid = HeaderValue::from_str(&content_type).ok().and_then(|ct| {
+                        hit_headers.insert(header::CONTENT_TYPE, ct);
+                        validate_and_sanitize_image_bytes(Bytes::from(raw_bytes), &mut hit_headers)
+                            .ok()
+                            .map(|validated| (hit_headers, validated))
+                    });
+                    if valid.is_none() {
+                        disk.invalidate_if_seq(&url_key, seen_seq);
+                    }
+                    (valid, disk_permit)
+                })
                 .await
-                && let Ok(ct_header) = HeaderValue::from_str(&content_type)
             {
-                let mut hit_headers = HeaderMap::new();
-                hit_headers.insert(header::CONTENT_TYPE, ct_header);
-                let shared_bytes = Bytes::from(raw_bytes);
-                self.cache.lock().insert(
-                    url.clone(),
-                    CachedImage {
-                        headers: hit_headers.clone(),
-                        bytes: shared_bytes.clone(),
-                    },
-                );
-                return Ok((
-                    StatusCode::OK,
-                    http::Version::HTTP_11,
-                    hit_headers,
-                    shared_bytes,
-                ));
+                permit = returned_permit;
+                if let Some((hit_headers, shared_bytes)) = disk_hit {
+                    self.cache.lock().insert(
+                        url.clone(),
+                        CachedImage {
+                            headers: hit_headers.clone(),
+                            bytes: shared_bytes.clone(),
+                        },
+                    );
+                    return Ok((
+                        StatusCode::OK,
+                        http::Version::HTTP_11,
+                        hit_headers,
+                        shared_bytes,
+                    ));
+                }
             }
         }
 
@@ -523,16 +564,6 @@ impl RytmHttpClient {
             );
             *request.body_mut() = Some(bytes.into());
         }
-        let _permit = if !is_local_origin {
-            Some(
-                self.fetch_semaphore
-                    .acquire()
-                    .await
-                    .map_err(|_| anyhow::anyhow!("GPUI HTTP fetch semaphore closed"))?,
-            )
-        } else {
-            None
-        };
         let client = if is_local_origin {
             &self.local_http
         } else if redirects == RedirectPolicy::FollowAll {
@@ -560,7 +591,13 @@ impl RytmHttpClient {
         };
         let mut bytes = read_response(response, max_response_bytes).await?;
         if !is_local_origin && status.is_success() {
+            let cancel_decode = Arc::clone(&cancel_flag);
+            let decode_permit = permit.take();
             let (sanitized, updated_headers) = tokio::task::spawn_blocking(move || {
+                let _permit = decode_permit;
+                if cancel_decode.load(Ordering::Acquire) {
+                    anyhow::bail!("GPUI HTTP decode cancelled");
+                }
                 let bytes = validate_and_sanitize_image_bytes(bytes, &mut headers)?;
                 Ok::<_, anyhow::Error>((bytes, headers))
             })
@@ -2386,5 +2423,122 @@ mod tests {
             .to_rgba8();
         assert_eq!(decoded.dimensions(), (2, 2));
         assert_eq!(decoded.get_pixel(1, 1).0, [12, 34, 56, 255]);
+    }
+
+    #[test]
+    fn corrupt_disk_artwork_is_invalidated_and_healed_from_upstream() {
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        let mut valid_png = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 200, 90, 255]))
+            .write_to(&mut Cursor::new(&mut valid_png), ImageFormat::Png)
+            .unwrap();
+        let mut corrupt_png = valid_png.clone();
+        let idat_pos = corrupt_png.windows(4).position(|w| w == b"IDAT").unwrap();
+        corrupt_png[idat_pos + 6] ^= 0xff;
+        corrupt_png[idat_pos + 7] ^= 0xff;
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(
+            rytm_db::ArtworkCache::with_default_cap(dir.path().join("artwork_cache")).unwrap(),
+        );
+        let expected_png = valid_png.clone();
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("http://{addr}/healed.png");
+            disk.put(&url, "image/png", &corrupt_png);
+
+            let server = tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        valid_png.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&valid_png).await;
+                }
+            });
+
+            let client = RytmHttpClient::new_for_external_test_with_disk_cache(
+                Handle::current(),
+                Some(Arc::clone(&disk)),
+            )
+            .unwrap();
+            let resp = client.get(&url, AsyncBody::empty(), true).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut body = Vec::new();
+            resp.into_body().read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, expected_png);
+            server.await.unwrap();
+
+            assert_eq!(
+                client
+                    .cache
+                    .lock()
+                    .get(&Url::parse(&url).unwrap())
+                    .map(|img| img.bytes.to_vec()),
+                Some(expected_png.clone())
+            );
+            for _ in 0..100 {
+                if disk
+                    .get(&url)
+                    .is_some_and(|(_, bytes)| bytes == expected_png)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                disk.get(&url).map(|(_, bytes)| bytes),
+                Some(expected_png)
+            );
+        });
+    }
+
+    #[test]
+    fn decode_permit_stays_held_after_async_abort_until_blocking_task_exits() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let sem = Arc::new(Semaphore::new(1));
+            let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let cancel_worker = Arc::clone(&cancel_flag);
+            let outer_cancel = Arc::clone(&cancel_flag);
+            let outer = tokio::spawn(async move {
+                let _cancel_guard = CancelOnDrop(outer_cancel);
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                    cancel_worker.load(Ordering::Acquire)
+                })
+                .await
+            });
+
+            started_rx.await.unwrap();
+            outer.abort();
+            let _ = outer.await;
+            assert!(cancel_flag.load(Ordering::Acquire));
+            assert!(sem.try_acquire().is_err());
+
+            release_tx.send(()).unwrap();
+            for _ in 0..100 {
+                if sem.available_permits() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(sem.available_permits(), 1);
+        });
     }
 }

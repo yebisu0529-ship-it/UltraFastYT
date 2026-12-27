@@ -123,11 +123,21 @@ impl ArtworkIndex {
         }
     }
 
-    fn record_hit(&mut self, key: &[u8; 32], now: SystemTime) -> bool {
+    fn record_hit(
+        &mut self,
+        key: &[u8; 32],
+        expected_seq: u64,
+        now: SystemTime,
+    ) -> (Option<u64>, bool) {
+        if !self
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.seq == expected_seq)
+        {
+            return (None, false);
+        }
         let seq = self.alloc_seq();
-        let Some(entry) = self.entries.get_mut(key) else {
-            return false;
-        };
+        let entry = self.entries.get_mut(key).expect("entry checked above");
         let prev_seq = entry.seq;
         let len = entry.len;
         entry.seq = seq;
@@ -138,7 +148,7 @@ impl ArtworkIndex {
         if should_touch {
             entry.disk_touched = now;
         }
-        should_touch
+        (Some(seq), should_touch)
     }
 }
 
@@ -177,6 +187,10 @@ impl ArtworkCache {
     /// Looks up cached `(content_type, image_bytes)` for `url`, refreshing LRU order
     /// on hit so frequently displayed artwork stays warm in the LRU window.
     pub fn get(&self, url: &str) -> Option<(String, Vec<u8>)> {
+        self.get_with_seq(url).map(|(_, ct, bytes)| (ct, bytes))
+    }
+
+    pub fn get_with_seq(&self, url: &str) -> Option<(u64, String, Vec<u8>)> {
         if self.max_bytes == 0 || url.trim().is_empty() {
             return None;
         }
@@ -196,19 +210,32 @@ impl ArtworkCache {
         let meta = file.metadata().ok()?;
         if meta.len() > (MAX_ARTWORK_ENTRY_BYTES as u64).saturating_add(1024) {
             drop(file);
-            self.cleanup_oversized(&digest, seen_seq, &path);
+            self.remove_entry_if_seq(&digest, seen_seq, &path);
             return None;
         }
         let mut raw = Vec::with_capacity(meta.len() as usize);
         file.read_to_end(&mut raw).ok()?;
         drop(file);
 
-        let parsed = decode_envelope(raw)?;
-        let should_touch = self.index.lock().record_hit(&digest, SystemTime::now());
+        let (content_type, bytes) = decode_envelope(raw)?;
+        let (hit_seq, should_touch) =
+            self.index
+                .lock()
+                .record_hit(&digest, seen_seq, SystemTime::now());
         if should_touch {
             let _ = touch_mtime(&path);
         }
-        Some(parsed)
+        Some((hit_seq.unwrap_or(seen_seq), content_type, bytes))
+    }
+
+    pub fn invalidate_if_seq(&self, url: &str, seen_seq: u64) {
+        if url.trim().is_empty() {
+            return;
+        }
+        let digest = hash_url_digest(url);
+        let hex = digest_to_hex(&digest);
+        let path = self.entry_path_for_hex(hex_str(&hex));
+        self.remove_entry_if_seq(&digest, seen_seq, &path);
     }
 
     /// Atomically stores sanitized `(content_type, bytes)` for `url` and enforces
@@ -324,7 +351,7 @@ impl ArtworkCache {
         }
     }
 
-    fn cleanup_oversized(&self, digest: &[u8; 32], seen_seq: u64, path: &Path) {
+    fn remove_entry_if_seq(&self, digest: &[u8; 32], seen_seq: u64, path: &Path) {
         let _guard = self.write_lock.lock();
         let still_same = self
             .index
@@ -536,7 +563,7 @@ mod tests {
         let old_seq = cache.index.lock().entries[&digest].seq;
 
         cache.put(url, "image/webp", b"replacement");
-        cache.cleanup_oversized(&digest, old_seq, &path);
+        cache.remove_entry_if_seq(&digest, old_seq, &path);
         assert!(path.exists());
         assert_eq!(
             cache.get(url),
@@ -548,6 +575,29 @@ mod tests {
         assert_eq!(cache.get(url), None);
         assert!(!path.exists());
         assert!(!cache.index.lock().entries.contains_key(&digest));
+        Ok(())
+    }
+
+    #[test]
+    fn invalidate_if_seq_removes_matching_entry_and_preserves_newer_replacement()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = ArtworkCache::new(dir.path(), 16 * 1024 * 1024)?;
+        let url = "https://img.example/corrupt.png";
+
+        cache.put(url, "image/png", b"corrupt-v1");
+        let (seq_v1, _, _) = cache.get_with_seq(url).expect("seeded v1");
+        cache.put(url, "image/png", b"good-v2");
+        cache.invalidate_if_seq(url, seq_v1);
+        assert_eq!(
+            cache.get(url),
+            Some(("image/png".to_string(), b"good-v2".to_vec()))
+        );
+
+        let (seq_v2, _, _) = cache.get_with_seq(url).expect("seeded v2");
+        cache.invalidate_if_seq(url, seq_v2);
+        assert_eq!(cache.get(url), None);
+        assert!(!cache.entry_path(url).exists());
         Ok(())
     }
 }
