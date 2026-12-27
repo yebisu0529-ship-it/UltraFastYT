@@ -720,6 +720,7 @@ fn send_guarded_audio_get(
     )
 }
 
+#[derive(Debug)]
 enum RangeOutcome {
     Chunk {
         data: Vec<u8>,
@@ -830,7 +831,7 @@ fn fetch_range_with_retry(
             }
         }
 
-        let mut resp = match send_guarded_audio_get(
+        let resp = match send_guarded_audio_get(
             shared,
             &source.url,
             source.effective_user_agent(),
@@ -968,42 +969,67 @@ fn fetch_range_with_retry(
                 .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
-            let bounds = content_range_hdr
+            let Some((cs, ce, total_len)) = content_range_hdr
                 .as_deref()
-                .and_then(parse_content_range_bounds);
-            let total_len = bounds.and_then(|(_, _, t)| t).or_else(|| {
-                content_range_hdr
-                    .as_deref()
-                    .and_then(parse_content_range_total)
-            });
+                .and_then(parse_content_range_bounds)
+            else {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "HTTP 206 missing or malformed Content-Range for {range_header}: {:?}",
+                        content_range_hdr
+                    ),
+                ));
+            };
+            if cs != cursor || ce < cs || ce > target_end || total_len.is_some_and(|t| ce >= t) {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "HTTP 206 Content-Range {cs}-{ce}/{total_len:?} does not match requested {cursor}-{target_end}"
+                    ),
+                ));
+            }
+            let expected_len = usize::try_from(ce - cs + 1).map_err(|_| {
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("HTTP 206 Content-Range span overflows usize: {cs}-{ce}"),
+                )
+            })?;
 
             if refreshed_source.is_some() {
                 check_refreshed_length(shared, total_len)?;
             }
-            let mut data = Vec::with_capacity(req_span);
-            match resp.read_to_end(&mut data) {
+            let mut data = Vec::with_capacity(expected_len.min(req_span));
+            match resp
+                .take((expected_len as u64).saturating_add(1))
+                .read_to_end(&mut data)
+            {
                 Ok(_) => {
-                    let expected_by_header =
-                        bounds.map(|(cs, ce, _)| ce.saturating_sub(cs).saturating_add(1) as usize);
-                    if let Some(exp) = expected_by_header {
-                        if data.len() < exp {
-                            last_err = Some(std::io::Error::new(
-                                ErrorKind::BrokenPipe,
-                                format!(
-                                    "HTTP chunk truncated mid-stream ({} < {} bytes)",
-                                    data.len(),
-                                    exp
-                                ),
-                            ));
-                            if retry_idx < RETRY_BACKOFF_MS.len() {
-                                sleep_interruptible(RETRY_BACKOFF_MS[retry_idx], &shared.stop_flag);
-                                retry_idx += 1;
-                                continue;
-                            }
-                            return Err(last_err.unwrap_or_else(|| {
-                                std::io::Error::new(ErrorKind::BrokenPipe, "HTTP chunk truncated")
-                            }));
+                    if data.len() > expected_len {
+                        return Err(std::io::Error::new(
+                            ErrorKind::InvalidData,
+                            format!(
+                                "HTTP 206 body exceeded Content-Range ({} > {expected_len} bytes)",
+                                data.len()
+                            ),
+                        ));
+                    }
+                    if data.len() < expected_len {
+                        last_err = Some(std::io::Error::new(
+                            ErrorKind::BrokenPipe,
+                            format!(
+                                "HTTP chunk truncated mid-stream ({} < {expected_len} bytes)",
+                                data.len()
+                            ),
+                        ));
+                        if retry_idx < RETRY_BACKOFF_MS.len() {
+                            sleep_interruptible(RETRY_BACKOFF_MS[retry_idx], &shared.stop_flag);
+                            retry_idx += 1;
+                            continue;
                         }
+                        return Err(last_err.unwrap_or_else(|| {
+                            std::io::Error::new(ErrorKind::BrokenPipe, "HTTP chunk truncated")
+                        }));
                     }
                     if let Some(ref new_src) = refreshed_source {
                         shared.url_state.lock().source = new_src.clone();
@@ -1184,21 +1210,25 @@ fn prefetch_worker(shared: Arc<HttpSharedState>) {
                         truncated_hint,
                         ..
                     } => {
-                        if let Some(t) = total_len {
-                            cache.total_len = Some(t);
-                        } else if truncated_hint {
-                            cache.total_len = Some(start.saturating_add(data.len() as u64));
+                        if cache.full_body.is_none() {
+                            if let Some(t) = total_len {
+                                cache.total_len = Some(t);
+                            } else if truncated_hint {
+                                cache.total_len = Some(start.saturating_add(data.len() as u64));
+                            }
+                            cache.insert_chunk(start, data);
                         }
-                        cache.insert_chunk(start, data);
                     }
                     RangeOutcome::FullBody { body, .. } => {
                         cache.set_full_body(body);
                     }
                     RangeOutcome::NotSatisfiable { total_len } => {
-                        if let Some(t) = total_len {
-                            cache.total_len = Some(t);
-                        } else if cache.total_len.is_none() {
-                            cache.total_len = Some(start);
+                        if cache.full_body.is_none() {
+                            if let Some(t) = total_len {
+                                cache.total_len = Some(t);
+                            } else if cache.total_len.is_none() {
+                                cache.total_len = Some(start);
+                            }
                         }
                     }
                 }
@@ -1382,12 +1412,14 @@ impl HttpRangeMediaSource {
                 ..
             } => {
                 let mut cache = self.shared.cache.lock();
-                if let Some(t) = total_len {
-                    cache.total_len = Some(t);
-                } else if truncated_hint {
-                    cache.total_len = Some(start.saturating_add(data.len() as u64));
+                if cache.full_body.is_none() {
+                    if let Some(t) = total_len {
+                        cache.total_len = Some(t);
+                    } else if truncated_hint {
+                        cache.total_len = Some(start.saturating_add(data.len() as u64));
+                    }
+                    cache.insert_chunk(start, data);
                 }
-                cache.insert_chunk(start, data);
                 Ok(())
             }
             RangeOutcome::FullBody { body, .. } => {
@@ -1397,6 +1429,16 @@ impl HttpRangeMediaSource {
             }
             RangeOutcome::NotSatisfiable { total_len } => {
                 let mut cache = self.shared.cache.lock();
+                if let Some(full) = &cache.full_body {
+                    return if usize::try_from(self.pos).is_ok_and(|p| p < full.len()) {
+                        Err(std::io::Error::new(
+                            ErrorKind::BrokenPipe,
+                            format!("HTTP 416 unexpected at pos {}", self.pos),
+                        ))
+                    } else {
+                        Ok(())
+                    };
+                }
                 if let Some(t) = total_len {
                     cache.total_len = Some(t);
                 } else if cache.total_len.is_none() {
@@ -1423,15 +1465,20 @@ impl Read for HttpRangeMediaSource {
 
         {
             let cache = self.shared.cache.lock();
-            if cache.total_len.is_some_and(|len| self.pos >= len) {
-                return Ok(0);
-            }
             if let Some(full) = &cache.full_body {
-                let start = self.pos as usize;
-                let n = buf.len().min(full.len().saturating_sub(start));
+                let Ok(start) = usize::try_from(self.pos) else {
+                    return Ok(0);
+                };
+                if start >= full.len() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(full.len() - start);
                 buf[..n].copy_from_slice(&full[start..start + n]);
                 self.pos += n as u64;
                 return Ok(n);
+            }
+            if cache.total_len.is_some_and(|len| self.pos >= len) {
+                return Ok(0);
             }
         }
 
@@ -1439,15 +1486,20 @@ impl Read for HttpRangeMediaSource {
 
         let (n, lookahead_next) = {
             let mut cache = self.shared.cache.lock();
-            if cache.total_len.is_some_and(|len| self.pos >= len) {
-                return Ok(0);
-            }
             if let Some(full) = &cache.full_body {
-                let start = self.pos as usize;
-                let n = buf.len().min(full.len().saturating_sub(start));
+                let Ok(start) = usize::try_from(self.pos) else {
+                    return Ok(0);
+                };
+                if start >= full.len() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(full.len() - start);
                 buf[..n].copy_from_slice(&full[start..start + n]);
                 self.pos += n as u64;
                 return Ok(n);
+            }
+            if cache.total_len.is_some_and(|len| self.pos >= len) {
+                return Ok(0);
             }
             let Some((chunk_start, chunk_len, n)) = (|| {
                 let (start, chunk) = cache.find_chunk(self.pos)?;
@@ -5867,5 +5919,128 @@ pub(crate) mod tests {
         assert!(pub_a.is_ok() && allow_a.is_ok() && pub_b.is_ok() && allow_b.is_ok());
         let (custom_pub, custom_allow) = build_audio_http_clients(Duration::from_millis(750));
         assert!(custom_pub.is_ok() && custom_allow.is_ok());
+    }
+
+    #[test]
+    fn http_206_rejects_missing_wrong_offset_and_oversized_bodies() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        fn serve_once(
+            status_and_headers: &'static str,
+            body: &'static [u8],
+        ) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0_u8; 1024];
+                    let _ = stream.read(&mut req_buf);
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\n{status_and_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+            });
+            (format!("http://{addr}/track.bin"), handle)
+        }
+
+        let cases = [
+            ("missing header", "", b"abcd".as_slice()),
+            (
+                "wrong start offset",
+                "Content-Range: bytes 5-8/100\r\n",
+                b"abcd".as_slice(),
+            ),
+            (
+                "end past request",
+                "Content-Range: bytes 0-99/100\r\n",
+                &[0_u8; 100],
+            ),
+            (
+                "oversized body",
+                "Content-Range: bytes 0-3/100\r\n",
+                &[7_u8; 64],
+            ),
+        ];
+
+        for (label, hdr, body) in cases {
+            let (url, server) = serve_once(hdr, body);
+            let (public_client, allowed_origin_client) =
+                build_audio_http_clients(Duration::from_secs(2));
+            let shared = Arc::new(HttpSharedState {
+                public_client,
+                allowed_origin_client,
+                allowed_origin: Some({
+                    let u = reqwest::Url::parse(&url).unwrap();
+                    format!(
+                        "{}://{}:{}",
+                        u.scheme(),
+                        u.host_str().unwrap(),
+                        u.port().unwrap()
+                    )
+                }),
+                allow_loopback_for_tests: true,
+                url_state: ParkingMutex::new(UrlState {
+                    source: RefreshedUrl {
+                        url,
+                        user_agent: None,
+                    },
+                    refresh_cb: None,
+                }),
+                cache: ParkingMutex::new(ChunkCache::new()),
+                cv: ParkingCondvar::new(),
+                stop_flag: AtomicBool::new(false),
+                adaptive_chunk_bytes: AtomicUsize::new(HTTP_CHUNK_SIZE),
+                cooldown: rytm_core::request_policy::HostCooldown::new(),
+            });
+            let err = fetch_range_with_retry(&shared, 0, 15).expect_err(label);
+            assert_eq!(err.kind(), ErrorKind::InvalidData, "{label}: {err}");
+            let _ = server.join();
+        }
+    }
+
+    #[test]
+    fn full_body_read_derives_eof_from_buffer_and_ignores_stale_total_len() {
+        let (public_client, allowed_origin_client) =
+            build_audio_http_clients(Duration::from_secs(2));
+        let full_data: Vec<u8> = (0u8..32).collect();
+        let mut cache = ChunkCache::new();
+        cache.set_full_body(full_data.clone());
+        // Simulate a stale total_len larger than the installed full_body.
+        cache.total_len = Some(1_024);
+
+        let shared = Arc::new(HttpSharedState {
+            public_client,
+            allowed_origin_client,
+            allowed_origin: None,
+            allow_loopback_for_tests: true,
+            url_state: ParkingMutex::new(UrlState {
+                source: RefreshedUrl {
+                    url: "http://127.0.0.1:1/unused.bin".into(),
+                    user_agent: None,
+                },
+                refresh_cb: None,
+            }),
+            cache: ParkingMutex::new(cache),
+            cv: ParkingCondvar::new(),
+            stop_flag: AtomicBool::new(false),
+            adaptive_chunk_bytes: AtomicUsize::new(HTTP_CHUNK_SIZE),
+            cooldown: rytm_core::request_policy::HostCooldown::new(),
+        });
+
+        let mut src = HttpRangeMediaSource {
+            shared,
+            pos: 0,
+            content_type: "audio/mpeg".into(),
+        };
+        let mut all = Vec::new();
+        src.read_to_end(&mut all).expect("read full_body safely");
+        assert_eq!(all, full_data);
+        src.pos = 100;
+        let mut extra = [0_u8; 8];
+        assert_eq!(src.read(&mut extra).unwrap(), 0);
     }
 }

@@ -2,7 +2,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -355,8 +358,11 @@ pub struct WaveformFrameSample {
     pub fx_mode: WaveformFxMode,
 }
 
+static NEXT_WAVEFORM_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug, Clone)]
 pub struct IndexedWaveform {
+    pub generation: u64,
     pub map: TrackWaveformMap,
     pub track_id: String,
     pub playback_epoch: Option<String>,
@@ -446,6 +452,7 @@ impl IndexedWaveform {
         }
 
         Self {
+            generation: NEXT_WAVEFORM_GENERATION.fetch_add(1, Ordering::Relaxed),
             map: update.map,
             track_id: update.track_id,
             playback_epoch: update.playback_epoch,

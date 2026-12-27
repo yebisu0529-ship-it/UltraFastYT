@@ -1860,3 +1860,46 @@ test("axis revisions keep late or unnumbered snapshots from rewinding the screen
   assert.equal(reverse.page.player.currentVideo?.id, VIDEO.id, "the new video activates in Cinema");
   assert.equal(reverse.page.player.activeTab, "cinema");
 });
+
+test("stream catalog cache hits preserve original TTL and capability memo includes effective bitrate", async () => {
+  const page = openPage();
+  const vmDate = page.player.getCachedStreamCatalog.constructor("return Date")();
+  const origDateNow = vmDate.now;
+  let fakeNow = 1_000_000;
+  vmDate.now = () => fakeNow;
+  try {
+    let streamFetches = 0;
+    const probedBitrates = [];
+    page.doc.window.navigator.mediaCapabilities = {
+      decodingInfo: async (cfg) => {
+        probedBitrates.push(cfg.video.bitrate);
+        return { supported: true, smooth: true, powerEfficient: true };
+      }
+    };
+    const origGetStreams = page.api.getYoutubeStreams;
+    page.api.getYoutubeStreams = async (id) => {
+      streamFetches += 1;
+      await origGetStreams(id);
+      return {
+        formats: [
+          { itag: 137, mime_type: 'video/mp4; codecs="avc1.640028"', width: 1920, height: 1080, fps: 30, bitrate: 500000, url: `http://127.0.0.1:9/${id}-low.mp4` },
+          { itag: 299, mime_type: 'video/mp4; codecs="avc1.640028"', width: 1920, height: 1080, fps: 30, bitrate: 6000000, url: `http://127.0.0.1:9/${id}-high.mp4` }
+        ]
+      };
+    };
+
+    await page.player.resolveAndBindVideo(VIDEO.id, 0, ++page.player.loadSeq);
+    assert.equal(streamFetches, 1, "initial bind fetches catalog");
+    assert.deepEqual(probedBitrates.sort((a, b) => a - b), [500000, 6000000], "distinct bitrates are probed separately");
+
+    fakeNow += 200_000;
+    await page.player.resolveAndBindVideo(VIDEO.id, 0, ++page.player.loadSeq);
+    assert.equal(streamFetches, 1, "bind within 5 min hits cache");
+
+    fakeNow += 100_001;
+    await page.player.resolveAndBindVideo(VIDEO.id, 0, ++page.player.loadSeq);
+    assert.equal(streamFetches, 2, "cache hit does not extend TTL past 300_001 ms from original fetch");
+  } finally {
+    vmDate.now = origDateNow;
+  }
+});

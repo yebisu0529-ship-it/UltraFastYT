@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -16,6 +19,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use tokio::{
     runtime::Handle,
     sync::{Semaphore, watch},
+    task::AbortHandle,
 };
 
 const MAX_CACHE_BYTES: usize = 96 * 1024 * 1024;
@@ -107,36 +111,120 @@ impl ImageCache {
     }
 }
 
-type SingleflightOutcome = std::result::Result<CachedImage, String>;
-type SingleflightMap = HashMap<Url, watch::Sender<Option<SingleflightOutcome>>>;
+#[derive(Clone)]
+struct SharedResponse {
+    status: StatusCode,
+    version: http::Version,
+    headers: HeaderMap,
+    bytes: Bytes,
+}
+
+type SingleflightKey = (Url, Duration);
+type SingleflightOutcome = std::result::Result<SharedResponse, String>;
+
+struct SingleflightEntry {
+    tx: watch::Sender<Option<SingleflightOutcome>>,
+    waiters: AtomicUsize,
+    abort: Mutex<Option<AbortHandle>>,
+}
+
+type SingleflightMap = HashMap<SingleflightKey, Arc<SingleflightEntry>>;
 
 struct SingleflightGuard {
     in_flight: Arc<Mutex<SingleflightMap>>,
-    url: Url,
-    tx: Option<watch::Sender<Option<SingleflightOutcome>>>,
+    key: SingleflightKey,
+    entry: Arc<SingleflightEntry>,
+    completed: bool,
 }
 
 impl SingleflightGuard {
     fn complete(mut self, outcome: SingleflightOutcome) {
-        self.in_flight.lock().remove(&self.url);
-        if let Some(tx) = self.tx.take() {
-            tx.send_replace(Some(outcome));
+        {
+            let mut in_flight = self.in_flight.lock();
+            if in_flight
+                .get(&self.key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.entry))
+            {
+                in_flight.remove(&self.key);
+            }
         }
+        self.completed = true;
+        self.entry.tx.send_replace(Some(outcome));
     }
 }
 
 impl Drop for SingleflightGuard {
     fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            self.in_flight.lock().remove(&self.url);
-            tx.send_replace(Some(Err("singleflight leader cancelled".to_string())));
+        if self.completed {
+            return;
         }
+        {
+            let mut in_flight = self.in_flight.lock();
+            if in_flight
+                .get(&self.key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.entry))
+            {
+                in_flight.remove(&self.key);
+            }
+        }
+        self.entry
+            .tx
+            .send_replace(Some(Err("singleflight leader cancelled".to_string())));
+    }
+}
+
+struct SingleflightWaiter {
+    in_flight: Arc<Mutex<SingleflightMap>>,
+    key: SingleflightKey,
+    entry: Arc<SingleflightEntry>,
+    done: bool,
+}
+
+impl Drop for SingleflightWaiter {
+    fn drop(&mut self) {
+        let abort = {
+            let mut in_flight = self.in_flight.lock();
+            if self.entry.waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
+                if in_flight
+                    .get(&self.key)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &self.entry))
+                {
+                    in_flight.remove(&self.key);
+                }
+                if !self.done {
+                    self.entry.abort.lock().take()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = abort {
+            handle.abort();
+        }
+    }
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
 fn response_from_cached_image(image: CachedImage) -> Response<AsyncBody> {
     let mut res = Response::new(image.bytes.into());
     *res.headers_mut() = image.headers;
+    res
+}
+
+fn response_from_shared_response(shared: SharedResponse) -> Response<AsyncBody> {
+    let mut res = Response::new(shared.bytes.into());
+    *res.status_mut() = shared.status;
+    *res.headers_mut() = shared.headers;
+    *res.version_mut() = shared.version;
     res
 }
 
@@ -268,73 +356,96 @@ impl RytmHttpClient {
             if let Some(image) = self.cache.lock().get(&url) {
                 return Ok(response_from_cached_image(image));
             }
-            let mut rx_opt = None;
-            let mut guard_opt = None;
-            {
+            let key = (url.clone(), timeout);
+            let (mut rx, mut waiter) = {
                 let mut in_flight = self.in_flight.lock();
-                if let Some(sender) = in_flight.get(&url) {
-                    rx_opt = Some(sender.subscribe());
+                if let Some(entry) = in_flight.get(&key) {
+                    entry.waiters.fetch_add(1, Ordering::AcqRel);
+                    let rx = entry.tx.subscribe();
+                    let waiter = SingleflightWaiter {
+                        in_flight: Arc::clone(&self.in_flight),
+                        key,
+                        entry: Arc::clone(entry),
+                        done: false,
+                    };
+                    (rx, waiter)
                 } else {
                     let (tx, _) = watch::channel(None);
-                    in_flight.insert(url.clone(), tx.clone());
-                    guard_opt = Some(SingleflightGuard {
-                        in_flight: Arc::clone(&self.in_flight),
-                        url: url.clone(),
-                        tx: Some(tx),
+                    let entry = Arc::new(SingleflightEntry {
+                        tx,
+                        waiters: AtomicUsize::new(1),
+                        abort: Mutex::new(None),
                     });
+                    in_flight.insert(key.clone(), Arc::clone(&entry));
+                    let rx = entry.tx.subscribe();
+                    let guard = SingleflightGuard {
+                        in_flight: Arc::clone(&self.in_flight),
+                        key: key.clone(),
+                        entry: Arc::clone(&entry),
+                        completed: false,
+                    };
+                    let leader_client = self.clone();
+                    let leader_url = url.clone();
+                    let leader_method = parts.method;
+                    let leader_headers = parts.headers;
+                    let handle = self.runtime.spawn(async move {
+                        if let Some(image) = leader_client.cache.lock().get(&leader_url) {
+                            guard.complete(Ok(SharedResponse {
+                                status: StatusCode::OK,
+                                version: http::Version::HTTP_11,
+                                headers: image.headers,
+                                bytes: image.bytes,
+                            }));
+                            return;
+                        }
+                        let result = leader_client
+                            .fetch_uncached(
+                                &leader_url,
+                                leader_method,
+                                leader_headers,
+                                body,
+                                request_body,
+                                is_local_origin,
+                                redirects,
+                                timeout,
+                                true,
+                            )
+                            .await;
+                        match result {
+                            Ok((status, version, headers, bytes)) => {
+                                guard.complete(Ok(SharedResponse {
+                                    status,
+                                    version,
+                                    headers,
+                                    bytes,
+                                }));
+                            }
+                            Err(err) => {
+                                guard.complete(Err(err.to_string()));
+                            }
+                        }
+                    });
+                    *entry.abort.lock() = Some(handle.abort_handle());
+                    let waiter = SingleflightWaiter {
+                        in_flight: Arc::clone(&self.in_flight),
+                        key,
+                        entry,
+                        done: false,
+                    };
+                    (rx, waiter)
                 }
-            }
-            if let Some(mut rx) = rx_opt {
-                let outcome = match rx.wait_for(|v| v.is_some()).await {
-                    Ok(val) => val
-                        .as_ref()
-                        .cloned()
-                        .unwrap_or_else(|| Err("singleflight leader missing result".to_string())),
-                    Err(_) => Err("singleflight leader cancelled".to_string()),
-                };
-                return match outcome {
-                    Ok(image) => Ok(response_from_cached_image(image)),
-                    Err(msg) => bail!("{msg}"),
-                };
-            }
-            let guard = guard_opt.expect("singleflight leader guard");
-            if let Some(image) = self.cache.lock().get(&url) {
-                guard.complete(Ok(image.clone()));
-                return Ok(response_from_cached_image(image));
-            }
-            let result = self
-                .fetch_uncached(
-                    &url,
-                    parts.method,
-                    parts.headers,
-                    body,
-                    request_body,
-                    is_local_origin,
-                    redirects,
-                    timeout,
-                    true,
-                )
-                .await;
-            return match result {
-                Ok((status, version, headers, bytes)) => {
-                    if status == StatusCode::OK {
-                        guard.complete(Ok(CachedImage {
-                            headers: headers.clone(),
-                            bytes: bytes.clone(),
-                        }));
-                    } else {
-                        guard.complete(Err(format!("upstream HTTP {status}")));
-                    }
-                    let mut out = Response::new(bytes.into());
-                    *out.status_mut() = status;
-                    *out.headers_mut() = headers;
-                    *out.version_mut() = version;
-                    Ok(out)
-                }
-                Err(err) => {
-                    guard.complete(Err(err.to_string()));
-                    Err(err)
-                }
+            };
+            let outcome = match rx.wait_for(|v| v.is_some()).await {
+                Ok(val) => val
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or_else(|| Err("singleflight leader missing result".to_string())),
+                Err(_) => Err("singleflight leader cancelled".to_string()),
+            };
+            waiter.done = true;
+            return match outcome {
+                Ok(shared) => Ok(response_from_shared_response(shared)),
+                Err(msg) => bail!("{msg}"),
             };
         }
 
@@ -908,25 +1019,17 @@ fn is_potentially_animated_raster(bytes: &[u8]) -> bool {
 pub fn validate_and_sanitize_image_bytes(bytes: Bytes, headers: &mut HeaderMap) -> Result<Bytes> {
     ensure!(!bytes.is_empty(), "empty external image response");
     if image::guess_format(&bytes).is_ok() {
-        if is_potentially_animated_raster(&bytes) {
-            let rgba = crate::image_hq::decode_bounded_rgba(
-                &bytes,
-                crate::image_hq::DEFAULT_MAX_IMAGE_DIM,
-                crate::image_hq::DEFAULT_MAX_IMAGE_DIM,
-                crate::image_hq::DEFAULT_MAX_DECODED_BYTES,
-            )
-            .map_err(anyhow::Error::msg)?;
-            let sanitized = encode_rgba_fast_png(&rgba)?;
-            return Ok(finish_sanitized_png(headers, sanitized));
-        }
-
-        crate::image_hq::validate_bounded_raster_header(
+        let rgba = crate::image_hq::decode_bounded_rgba(
             &bytes,
             crate::image_hq::DEFAULT_MAX_IMAGE_DIM,
             crate::image_hq::DEFAULT_MAX_IMAGE_DIM,
             crate::image_hq::DEFAULT_MAX_DECODED_BYTES,
         )
         .map_err(anyhow::Error::msg)?;
+        if is_potentially_animated_raster(&bytes) {
+            let sanitized = encode_rgba_fast_png(&rgba)?;
+            return Ok(finish_sanitized_png(headers, sanitized));
+        }
         return Ok(bytes);
     }
 
@@ -955,10 +1058,11 @@ impl HttpClient for RytmHttpClient {
 
     fn send(&self, request: Request<AsyncBody>) -> BoxFuture<'static, Result<Response<AsyncBody>>> {
         let client = self.clone();
-        let task = self
-            .runtime
-            .spawn(async move { client.fetch(request).await });
-        Box::pin(async move { task.await? })
+        let mut task = AbortOnDrop(
+            self.runtime
+                .spawn(async move { client.fetch(request).await }),
+        );
+        Box::pin(async move { (&mut task.0).await? })
     }
 }
 
@@ -1994,15 +2098,24 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let in_flight: Arc<Mutex<SingleflightMap>> = Arc::new(Mutex::new(HashMap::new()));
-            let url = Url::parse("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg").unwrap();
+            let key = (
+                Url::parse("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg").unwrap(),
+                Duration::from_secs(30),
+            );
             let (tx, _) = watch::channel(None);
-            in_flight.lock().insert(url.clone(), tx.clone());
-            let mut rx1 = tx.subscribe();
-            let mut rx2 = tx.subscribe();
+            let entry = Arc::new(SingleflightEntry {
+                tx,
+                waiters: AtomicUsize::new(2),
+                abort: Mutex::new(None),
+            });
+            in_flight.lock().insert(key.clone(), Arc::clone(&entry));
+            let mut rx1 = entry.tx.subscribe();
+            let mut rx2 = entry.tx.subscribe();
             let guard = SingleflightGuard {
                 in_flight: Arc::clone(&in_flight),
-                url,
-                tx: Some(tx),
+                key,
+                entry,
+                completed: false,
             };
             drop(guard);
             assert!(in_flight.lock().is_empty());
@@ -2018,6 +2131,204 @@ mod tests {
                     matches!(res, Some(Err(ref msg)) if msg == "singleflight leader cancelled")
                 );
             }
+        });
+    }
+
+    #[test]
+    fn corrupt_idat_png_is_rejected_and_never_cached() {
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 40, 60, 255]))
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let idat_pos = png.windows(4).position(|w| w == b"IDAT").unwrap();
+        png[idat_pos + 6] ^= 0xff;
+        png[idat_pos + 7] ^= 0xff;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+        assert!(validate_and_sanitize_image_bytes(Bytes::from(png.clone()), &mut headers).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(
+            rytm_db::ArtworkCache::with_default_cap(dir.path().join("artwork_cache")).unwrap(),
+        );
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&png).await;
+                }
+            });
+            let url = format!("http://{addr}/corrupt.png");
+            let client = RytmHttpClient::new_for_external_test_with_disk_cache(
+                Handle::current(),
+                Some(Arc::clone(&disk)),
+            )
+            .unwrap();
+            assert!(client.get(&url, AsyncBody::empty(), true).await.is_err());
+            server.await.unwrap();
+            assert!(client.cache.lock().get(&Url::parse(&url).unwrap()).is_none());
+            assert!(disk.get(&url).is_none());
+        });
+    }
+
+    #[test]
+    fn singleflight_shares_404_isolates_timeout_keys_and_handles_cancellation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([90, 80, 70, 255]))
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_server = Arc::clone(&hits);
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    hits_server.fetch_add(1, Ordering::SeqCst);
+                    let png_body = png.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        if req.starts_with("GET /missing.png") {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else if req.starts_with("GET /slow.png") {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                png_body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(&png_body).await;
+                        } else {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                png_body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(&png_body).await;
+                        }
+                    });
+                }
+            });
+
+            let client = RytmHttpClient::new_for_external_test(Handle::current()).unwrap();
+
+            // 1. Both leader and follower receive Ok(404) on shared URL + timeout.
+            let url_404 = format!("http://{addr}/missing.png");
+            let c1 = client.clone();
+            let c2 = client.clone();
+            let u1 = url_404.clone();
+            let u2 = url_404.clone();
+            let (r1, r2) = tokio::join!(
+                async move { c1.get(&u1, AsyncBody::empty(), true).await },
+                async move { c2.get(&u2, AsyncBody::empty(), true).await },
+            );
+            assert_eq!(r1.unwrap().status(), StatusCode::NOT_FOUND);
+            assert_eq!(r2.unwrap().status(), StatusCode::NOT_FOUND);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+            // 2. Different RequestTimeout values do not coalesce.
+            hits.store(0, Ordering::SeqCst);
+            let url_to = format!("http://{addr}/timeout.png");
+            let make_req = |timeout_secs: u64| {
+                let mut req = Request::builder()
+                    .method(Method::GET)
+                    .uri(&url_to)
+                    .body(AsyncBody::empty())
+                    .unwrap();
+                req.extensions_mut()
+                    .insert(RedirectPolicy::FollowAll);
+                req.extensions_mut()
+                    .insert(RequestTimeout(Duration::from_secs(timeout_secs)));
+                req
+            };
+            let (t1, t2) = tokio::join!(
+                client.send(make_req(5)),
+                client.send(make_req(10)),
+            );
+            assert_eq!(t1.unwrap().status(), StatusCode::OK);
+            assert_eq!(t2.unwrap().status(), StatusCode::OK);
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+            // 3. Dropping one caller preserves the other caller's response.
+            let url_slow = format!("http://{addr}/slow.png");
+            let mut req_a = Request::builder()
+                .method(Method::GET)
+                .uri(&url_slow)
+                .body(AsyncBody::empty())
+                .unwrap();
+            req_a.extensions_mut().insert(RedirectPolicy::FollowAll);
+            let mut req_b = Request::builder()
+                .method(Method::GET)
+                .uri(&url_slow)
+                .body(AsyncBody::empty())
+                .unwrap();
+            req_b.extensions_mut().insert(RedirectPolicy::FollowAll);
+            let mut fut_a = client.send(req_a);
+            let mut fut_b = client.send(req_b);
+            let _ = tokio::time::timeout(Duration::from_millis(20), &mut fut_a).await;
+            let _ = tokio::time::timeout(Duration::from_millis(20), &mut fut_b).await;
+            drop(fut_a);
+            assert_eq!(fut_b.await.unwrap().status(), StatusCode::OK);
+
+            // 4. Dropping the sole caller aborts the leader and cleans up in_flight promptly.
+            let url_cancel = format!("http://{addr}/slow.png?solo=1");
+            let mut req_solo = Request::builder()
+                .method(Method::GET)
+                .uri(&url_cancel)
+                .body(AsyncBody::empty())
+                .unwrap();
+            req_solo.extensions_mut().insert(RedirectPolicy::FollowAll);
+            let mut fut_solo = client.send(req_solo);
+            let _ = tokio::time::timeout(Duration::from_millis(20), &mut fut_solo).await;
+            drop(fut_solo);
+            for _ in 0..40 {
+                if client.in_flight.lock().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(client.in_flight.lock().is_empty());
+            tokio::time::sleep(Duration::from_millis(320)).await;
+            assert!(
+                client
+                    .cache
+                    .lock()
+                    .get(&Url::parse(&url_cancel).unwrap())
+                    .is_none()
+            );
+
+            server.abort();
         });
     }
 

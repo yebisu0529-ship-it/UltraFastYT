@@ -3,8 +3,8 @@
 
 use std::collections::VecDeque;
 use std::f64::consts::FRAC_PI_2;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -504,6 +504,8 @@ pub struct SourceTap {
     pub generation: u64,
     pump: Mutex<()>,
     pump_cv: Condvar,
+    pump_wake: AtomicBool,
+    pump_thread: OnceLock<std::thread::Thread>,
     active_flag: AtomicBool,
     cancelled: AtomicBool,
     capture_epoch: AtomicU64,
@@ -572,6 +574,8 @@ impl SourceTap {
             generation,
             pump: Mutex::new(()),
             pump_cv: Condvar::new(),
+            pump_wake: AtomicBool::new(false),
+            pump_thread: OnceLock::new(),
             active_flag: AtomicBool::new(is_active),
             cancelled: AtomicBool::new(false),
             capture_epoch: AtomicU64::new(capture_epoch),
@@ -580,18 +584,40 @@ impl SourceTap {
         })
     }
 
+    pub(crate) fn bind_pump_thread(&self) {
+        let _ = self.pump_thread.set(std::thread::current());
+    }
+
     pub fn notify_pump(&self) {
+        self.pump_wake.store(true, Ordering::Release);
+        if let Some(thread) = self.pump_thread.get() {
+            thread.unpark();
+        }
         self.pump_cv.notify_all();
     }
 
     pub fn wait_pump(&self, timeout: Duration) {
+        if self.pump_wake.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if self
+            .pump_thread
+            .get()
+            .is_some_and(|t| t.id() == std::thread::current().id())
+        {
+            std::thread::park_timeout(timeout);
+            return;
+        }
         let mut g = self.pump.lock();
+        if self.pump_wake.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let _ = self.pump_cv.wait_for(&mut g, timeout);
     }
 
     pub fn set_active(&self, active: bool) {
         self.active_flag.store(active, Ordering::Release);
-        self.pump_cv.notify_all();
+        self.notify_pump();
     }
 
     pub fn is_active(&self) -> bool {
@@ -1252,6 +1278,7 @@ pub(crate) fn spawn_standby_predecoder_with_hooks(
     std::thread::Builder::new()
         .name("rytm-gapless-predecode".into())
         .spawn(move || {
+            tap.bind_pump_thread();
             let mut src = match open() {
                 Ok(s) => s,
                 Err(e) => {
@@ -2257,6 +2284,41 @@ mod crossfade_tail_tests {
             current.ring.len() / STEREO,
             1_000 - first.frames_written - second.frames_written,
             "every frame heard must take exactly one frame of the current track"
+        );
+    }
+
+    #[test]
+    fn pre_wait_notify_and_set_active_wake_wait_pump_immediately() {
+        let tap = SourceTap::new(1_024, 100, "pcm".into(), None, Some("W".into()), 1, false);
+        let tap_notify = Arc::clone(&tap);
+        let elapsed_notify = std::thread::spawn(move || {
+            tap_notify.bind_pump_thread();
+            tap_notify.notify_pump();
+            let start = Instant::now();
+            tap_notify.wait_pump(Duration::from_millis(250));
+            start.elapsed()
+        })
+        .join()
+        .unwrap();
+        assert!(
+            elapsed_notify < Duration::from_millis(40),
+            "notify_pump before wait_pump slept {elapsed_notify:?}"
+        );
+
+        let tap2 = SourceTap::new(1_024, 100, "pcm".into(), None, Some("W2".into()), 2, false);
+        let tap2_active = Arc::clone(&tap2);
+        let elapsed_active = std::thread::spawn(move || {
+            tap2_active.bind_pump_thread();
+            tap2_active.set_active(true);
+            let start = Instant::now();
+            tap2_active.wait_pump(Duration::from_millis(250));
+            start.elapsed()
+        })
+        .join()
+        .unwrap();
+        assert!(
+            elapsed_active < Duration::from_millis(40),
+            "set_active before wait_pump slept {elapsed_active:?}"
         );
     }
 }

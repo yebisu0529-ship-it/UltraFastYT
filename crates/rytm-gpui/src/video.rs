@@ -759,12 +759,15 @@ impl NativeVideoEngine for HybridVideoEngine {
             {
                 decoder.restore_full_size = !exceeds_720p(decoder.dimensions);
             }
-            if let (Some(source), Some(decoder)) = (&self.source, &mut ffmpeg.decoder)
-                && decoder.decode_fps < effective_decode_fps(source.format.fps, speed)
-            {
-                decoder.restore_full_size = true;
-                ffmpeg.failed_resize = None;
-                ffmpeg.resize_pending = true;
+            if let (Some(source), Some(decoder)) = (&self.source, &mut ffmpeg.decoder) {
+                let target_fps = effective_decode_fps(source.format.fps, speed);
+                if decoder.decode_fps != target_fps {
+                    if decoder.decode_fps < target_fps {
+                        decoder.restore_full_size = true;
+                    }
+                    ffmpeg.failed_resize = None;
+                    ffmpeg.resize_pending = true;
+                }
             }
             ffmpeg.downscale_fallback = false;
             ffmpeg.consecutive_reseeks = 0;
@@ -793,7 +796,7 @@ impl NativeVideoEngine for HybridVideoEngine {
                 window.scale_factor(),
             ));
             engine.resize_pending = engine.needs_resize(target)
-                || engine.needs_fps_upgrade(source.format.fps, self.speed, target);
+                || engine.needs_fps_change(source.format.fps, self.speed, target);
         }
     }
 
@@ -1520,12 +1523,11 @@ impl FfmpegFrameBackend {
             })
     }
 
-    fn needs_fps_upgrade(&self, source_fps: u32, speed: f32, target: (u32, u32)) -> bool {
+    fn needs_fps_change(&self, source_fps: u32, speed: f32, target: (u32, u32)) -> bool {
         self.failed_resize != Some(target)
-            && self
-                .decoder
-                .as_ref()
-                .is_some_and(|decoder| decoder.decode_fps < effective_decode_fps(source_fps, speed))
+            && self.decoder.as_ref().is_some_and(|decoder| {
+                decoder.decode_fps != effective_decode_fps(source_fps, speed)
+            })
     }
 
     fn poll_standby(&mut self, now: Instant) {
@@ -1664,7 +1666,7 @@ impl FfmpegFrameBackend {
                 }
             }
         } else if (self.needs_resize(target_dims)
-            || self.needs_fps_upgrade(source.format.fps, speed, target_dims))
+            || self.needs_fps_change(source.format.fps, speed, target_dims))
             && self.standby.is_none()
             && self.decoder.as_ref().is_some_and(|decoder| {
                 now.saturating_duration_since(decoder.started) >= Duration::from_millis(350)
@@ -3955,8 +3957,40 @@ mod tests {
         engine.set_speed(1.0);
         let backend = engine.ffmpeg.as_ref().unwrap();
         assert!(backend.resize_pending);
-        assert!(backend.needs_fps_upgrade(60, 1.0, (1280, 720)));
-        assert!(!backend.needs_fps_upgrade(60, 2.0, (1280, 720)));
+        assert!(backend.decoder.as_ref().unwrap().restore_full_size);
+        assert!(backend.needs_fps_change(60, 1.0, (1280, 720)));
+        assert!(!backend.needs_fps_change(60, 2.0, (1280, 720)));
+
+        // Speed increases (1x -> 4x) also schedule replacement to apply the lower FPS cap without forcing full-size restore.
+        let backend = engine.ffmpeg.as_mut().unwrap();
+        backend.resize_pending = false;
+        backend.decoder.as_mut().unwrap().decode_fps = 60;
+        backend.decoder.as_mut().unwrap().restore_full_size = false;
+        engine.set_speed(4.0);
+        let backend = engine.ffmpeg.as_ref().unwrap();
+        assert!(backend.resize_pending);
+        assert!(!backend.decoder.as_ref().unwrap().restore_full_size);
+        assert!(backend.needs_fps_change(60, 4.0, (1280, 720)));
+        assert!(!backend.needs_fps_change(60, 1.0, (1280, 720)));
+
+        // Stepping 4x (15fps) -> 2x (30fps) -> 1x (60fps) detects every change in either direction.
+        let backend = engine.ffmpeg.as_mut().unwrap();
+        backend.resize_pending = false;
+        backend.decoder.as_mut().unwrap().decode_fps = 15;
+        engine.set_speed(2.0);
+        let backend = engine.ffmpeg.as_ref().unwrap();
+        assert!(backend.resize_pending);
+        assert!(backend.decoder.as_ref().unwrap().restore_full_size);
+        assert!(backend.needs_fps_change(60, 2.0, (1280, 720)));
+        assert!(!backend.needs_fps_change(60, 4.0, (1280, 720)));
+
+        let backend = engine.ffmpeg.as_mut().unwrap();
+        backend.resize_pending = false;
+        backend.decoder.as_mut().unwrap().decode_fps = 30;
+        engine.set_speed(1.0);
+        let backend = engine.ffmpeg.as_ref().unwrap();
+        assert!(backend.resize_pending);
+        assert!(backend.needs_fps_change(60, 1.0, (1280, 720)));
     }
 
     #[test]

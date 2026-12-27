@@ -304,11 +304,12 @@
 
     const width = Math.max(16, Number(fmt.width) || 1920);
     const fps = Math.max(1, Number(fmt.fps) || 30);
-    const cacheKey = `${contentType}|${width}x${height}@${fps}`;
+    const bitrate = Math.max(100000, Number(fmt.bitrate) || 2500000);
+    const cacheKey = `${contentType}|${width}x${height}@${fps}|${bitrate}`;
     const cached = MEDIA_CAPABILITY_CACHE.get(cacheKey);
     if (cached) return cached;
 
-    const result = await probeMediaCapabilityUncached(fam, contentType, fmt, width, height, fps);
+    const result = await probeMediaCapabilityUncached(fam, contentType, width, height, fps, bitrate);
     MEDIA_CAPABILITY_CACHE.set(cacheKey, result);
     while (MEDIA_CAPABILITY_CACHE.size > MEDIA_CAPABILITY_CACHE_MAX) {
       const oldest = MEDIA_CAPABILITY_CACHE.keys().next().value;
@@ -317,7 +318,7 @@
     return result;
   }
 
-  async function probeMediaCapabilityUncached(fam, contentType, fmt, width, height, fps) {
+  async function probeMediaCapabilityUncached(fam, contentType, width, height, fps, bitrate) {
     if (navigator.mediaCapabilities && typeof navigator.mediaCapabilities.decodingInfo === "function") {
       try {
         const res = await navigator.mediaCapabilities.decodingInfo({
@@ -326,7 +327,7 @@
             contentType,
             width,
             height,
-            bitrate: Math.max(100000, Number(fmt.bitrate) || 2500000),
+            bitrate,
             framerate: fps
           }
         });
@@ -1828,11 +1829,12 @@
 
     async resolveAndBindVideo(id, startPositionMs, seq) {
       let catalog = this.getCachedStreamCatalog(id);
+      const fromCache = Boolean(catalog);
       let ranked = [];
       try {
         if (!catalog) catalog = await RYTM.api.getYoutubeStreams(id);
         if (seq !== this.loadSeq) return;
-        this.cacheStreamCatalog(id, catalog);
+        if (!fromCache) this.cacheStreamCatalog(id, catalog);
         this.stream.catalog = catalog;
         if (catalog?.captions?.length) this.setCaptionTracks(catalog.captions);
 

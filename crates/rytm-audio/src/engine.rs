@@ -1015,21 +1015,26 @@ fn render_stereo(inner: &Inner, stereo: &mut [f32]) -> usize {
     } else {
         let cur_status = inner.status.load(Ordering::Acquire);
         let output_rate = inner.output_rate.load(Ordering::Relaxed).max(1);
-        let feed_silence = if pause_fade.is_some() || resume_fade_active {
+        let (feed_silence, finish_idle_reset) = if pause_fade.is_some() || resume_fade_active {
             inner.silent_frames_fed.store(0, Ordering::Relaxed);
-            true
+            (true, false)
         } else {
             let fed = inner.silent_frames_fed.load(Ordering::Relaxed);
-            inner
-                .silent_frames_fed
-                .store(fed.saturating_add(frames as u32), Ordering::Relaxed);
-            cur_status == STATUS_PLAYING || fed < output_rate
+            let next_fed = fed.saturating_add(frames as u32);
+            inner.silent_frames_fed.store(next_fed, Ordering::Relaxed);
+            let should_feed = cur_status == STATUS_PLAYING || fed < output_rate;
+            let should_reset =
+                cur_status != STATUS_PLAYING && fed < output_rate && next_fed >= output_rate;
+            (should_feed, should_reset)
         };
         if feed_silence {
             if let Some(mut meter) = inner.meter.try_lock() {
                 meter.process_stereo_and_publish(&stereo[..frames * STEREO], &inner.telemetry);
             }
             let _ = inner.viz_ring.try_push(&stereo[..frames * STEREO]);
+        }
+        if finish_idle_reset {
+            inner.telemetry.request_reset();
         }
     }
 
@@ -1249,6 +1254,12 @@ fn headless_clock(inner: Arc<Inner>) {
         if !inner.clock_enabled.load(Ordering::Acquire)
             || inner.status.load(Ordering::Acquire) != STATUS_PLAYING
         {
+            if inner.clock_enabled.load(Ordering::Acquire) {
+                inner.telemetry.request_reset();
+                buf.clear();
+                buf.resize(MAX_CB_FRAMES * STEREO, 0.0);
+                let _ = inner.viz_ring.try_push(&buf);
+            }
             let mut guard = inner.clock_mu.lock();
             while !inner.shutdown.load(Ordering::Acquire)
                 && (!inner.clock_enabled.load(Ordering::Acquire)
@@ -6620,7 +6631,55 @@ mod tests {
         assert_eq!(render_stereo(&engine.inner, &mut buf), step_frames);
         assert_eq!(engine.inner.silent_frames_fed.load(Ordering::Relaxed), 0);
         assert_eq!(engine.inner.viz_ring.len(), step_frames * STEREO);
+        let active_loud = engine.loudness();
+        assert!(active_loud.true_peak_dbtp > -100.0);
 
+        // After pausing and draining 1s of silence, telemetry resets to silence instead of freezing.
+        engine.inner.status.store(STATUS_PAUSED, Ordering::Release);
+        engine.inner.pipeline.lock().gapless.set_active(None);
+        let mut drained = 0usize;
+        while drained < rate as usize {
+            assert_eq!(render_stereo(&engine.inner, &mut buf), 0);
+            drained += step_frames;
+        }
+        let idle_loud = engine.loudness();
+        assert_eq!(idle_loud.momentary_lufs, -120.0);
+        assert_eq!(idle_loud.short_term_lufs, -120.0);
+        assert_eq!(idle_loud.true_peak_dbtp, -120.0);
+
+        engine.stop();
+    }
+
+    #[test]
+    fn headless_clock_resets_loudness_and_viz_before_parking_on_pause() {
+        let engine = manually_clocked_engine();
+        engine.inner.viz_ring.clear();
+        engine.inner.clock_enabled.store(true, Ordering::Release);
+        engine.inner.status.store(STATUS_PAUSED, Ordering::Release);
+        engine
+            .inner
+            .meter
+            .lock()
+            .process_stereo_and_publish(&vec![0.5_f32; 480 * STEREO], &engine.inner.telemetry);
+        assert!(engine.loudness().true_peak_dbtp > -100.0);
+
+        let inner_bg = Arc::clone(&engine.inner);
+        let handle = std::thread::spawn(move || headless_clock(inner_bg));
+        for _ in 0..100 {
+            if engine.loudness().true_peak_dbtp <= -120.0 && !engine.inner.viz_ring.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let loud = engine.loudness();
+        assert_eq!(loud.momentary_lufs, -120.0);
+        assert_eq!(loud.short_term_lufs, -120.0);
+        assert_eq!(loud.true_peak_dbtp, -120.0);
+        assert!(!engine.inner.viz_ring.is_empty());
+
+        engine.inner.shutdown.store(true, Ordering::Release);
+        engine.inner.notify_clock();
+        let _ = handle.join();
         engine.stop();
     }
 }

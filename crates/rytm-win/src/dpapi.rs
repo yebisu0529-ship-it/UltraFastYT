@@ -419,10 +419,28 @@ pub fn sweep_stale_files(dir: &Path, suffix: &str) -> usize {
 }
 
 #[cfg(windows)]
-fn current_process_token_user_buf() -> WinResult<Vec<u8>> {
+struct AlignedTokenUserBuf(Vec<usize>);
+
+#[cfg(windows)]
+impl AlignedTokenUserBuf {
+    fn as_token_user(&self) -> &windows::Win32::Security::TOKEN_USER {
+        use windows::Win32::Security::TOKEN_USER;
+        const {
+            assert!(std::mem::align_of::<usize>() >= std::mem::align_of::<TOKEN_USER>());
+        }
+        assert!(
+            self.0.len() * std::mem::size_of::<usize>() >= std::mem::size_of::<TOKEN_USER>(),
+            "TokenUser buffer shorter than TOKEN_USER header"
+        );
+        unsafe { &*(self.0.as_ptr().cast::<TOKEN_USER>()) }
+    }
+}
+
+#[cfg(windows)]
+fn current_process_token_user_buf() -> WinResult<AlignedTokenUserBuf> {
     use std::ffi::c_void;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenUser};
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     struct HandleGuard(HANDLE);
@@ -443,12 +461,13 @@ fn current_process_token_user_buf() -> WinResult<Vec<u8>> {
 
     let mut needed = 0u32;
     let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut needed) };
-    if needed == 0 {
+    if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
         return Err(WinError::Io(std::io::Error::other(
-            "GetTokenInformation returned empty length for TokenUser",
+            "GetTokenInformation returned invalid length for TokenUser",
         )));
     }
-    let mut token_buf = vec![0u8; needed as usize];
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut token_buf = vec![0usize; words];
     unsafe {
         GetTokenInformation(
             token.0,
@@ -459,7 +478,7 @@ fn current_process_token_user_buf() -> WinResult<Vec<u8>> {
         )
     }
     .map_err(|e| WinError::Io(std::io::Error::other(format!("GetTokenInformation: {e}"))))?;
-    Ok(token_buf)
+    Ok(AlignedTokenUserBuf(token_buf))
 }
 
 #[cfg(windows)]
@@ -603,12 +622,11 @@ fn has_expected_private_dir_dacl_for_sid(
 #[cfg(all(test, windows))]
 fn has_expected_private_dir_dacl(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt as _;
-    use windows::Win32::Security::TOKEN_USER;
 
     let Ok(token_buf) = current_process_token_user_buf() else {
         return false;
     };
-    let token_user = unsafe { &*(token_buf.as_ptr().cast::<TOKEN_USER>()) };
+    let token_user = token_buf.as_token_user();
     let wide_path: Vec<u16> = path
         .as_os_str()
         .encode_wide()
@@ -628,7 +646,7 @@ fn apply_windows_private_dir_dacl(path: &Path) -> WinResult<()> {
     };
     use windows::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_USER,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     };
     use windows::core::PCWSTR;
 
@@ -644,7 +662,7 @@ fn apply_windows_private_dir_dacl(path: &Path) -> WinResult<()> {
     }
 
     let token_buf = current_process_token_user_buf()?;
-    let token_user = unsafe { &*(token_buf.as_ptr().cast::<TOKEN_USER>()) };
+    let token_user = token_buf.as_token_user();
     let wide_path: Vec<u16> = path
         .as_os_str()
         .encode_wide()

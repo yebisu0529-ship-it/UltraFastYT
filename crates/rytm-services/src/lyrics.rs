@@ -1568,6 +1568,7 @@ impl LyricsClient {
                     .is_some()
                     .then_some(hit),
                     Err(err) => {
+                        transient_failure.store(true, Ordering::Relaxed);
                         tracing::debug!(error = %err, "lrclib /api/get body was not a lyrics object");
                         None
                     }
@@ -1629,6 +1630,7 @@ impl LyricsClient {
                 {
                     Ok(hits) => Ok(hits),
                     Err(err) => {
+                        transient_failure.store(true, Ordering::Relaxed);
                         tracing::debug!(error = %err, "lrclib /api/search body was not a list");
                         Ok(Vec::new())
                     }
@@ -3855,6 +3857,64 @@ mod tests {
                 .get(&LyricsCacheKey::new("song-1", "artist", 100, true), t0)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn broken_200_json_body_is_never_negatively_cached() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let get_requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = Arc::clone(&requests);
+        let server_gets = Arc::clone(&get_requests);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let n = server_requests.fetch_add(1, Ordering::SeqCst);
+                let head = read_http_head(&mut socket).await;
+                if head.starts_with("GET /api/get") {
+                    let g = server_gets.fetch_add(1, Ordering::SeqCst);
+                    if g == 0 {
+                        write_http_reply(&mut socket, "200 OK", "{\"trackName\":\"truncated").await;
+                    } else {
+                        let body = serde_json::json!({
+                            "id": 1,
+                            "trackName": "Retry Song",
+                            "artistName": "Retry Artist",
+                            "duration": 180.0,
+                            "plainLyrics": "recovered line"
+                        })
+                        .to_string();
+                        write_http_reply(&mut socket, "200 OK", &body).await;
+                    }
+                } else if n < 4 {
+                    write_http_reply(&mut socket, "200 OK", "[{\"broken").await;
+                } else {
+                    write_http_reply(&mut socket, "200 OK", "[]").await;
+                }
+            }
+        });
+
+        let cli = client(&format!("http://{addr}"));
+        let first = cli
+            .fetch_lyrics("trk-1", "Retry Song", "Retry Artist", 180_000)
+            .await
+            .unwrap();
+        assert!(first.plain.is_none());
+        let first_pass_reqs = requests.load(Ordering::SeqCst);
+        assert!(first_pass_reqs >= 2);
+
+        let second = cli
+            .fetch_lyrics("trk-1", "Retry Song", "Retry Artist", 180_000)
+            .await
+            .unwrap();
+        assert_eq!(second.plain.as_deref(), Some("recovered line"));
+        assert!(requests.load(Ordering::SeqCst) > first_pass_reqs);
+
+        server.abort();
     }
 
     #[tokio::test]

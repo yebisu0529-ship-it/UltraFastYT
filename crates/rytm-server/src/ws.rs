@@ -48,6 +48,7 @@ fn encode_ws_event(event: &WsEvent) -> Utf8Bytes {
 pub struct WsBroadcaster {
     tx: broadcast::Sender<WsEvent>,
     wire_tx: broadcast::Sender<Arc<PreSerializedWsEvent>>,
+    send_lock: parking_lot::Mutex<()>,
 }
 
 impl WsBroadcaster {
@@ -55,11 +56,16 @@ impl WsBroadcaster {
     pub fn new() -> Self {
         let (tx, _rx) = broadcast::channel(256);
         let (wire_tx, _wire_rx) = broadcast::channel(256);
-        Self { tx, wire_tx }
+        Self {
+            tx,
+            wire_tx,
+            send_lock: parking_lot::Mutex::new(()),
+        }
     }
 
     /// Broadcast an event to all connected sessions (no-op when nobody listens).
     pub fn send(&self, event: WsEvent) {
+        let _guard = self.send_lock.lock();
         let has_in_proc = self.tx.receiver_count() > 0;
         let has_wire = self.wire_tx.receiver_count() > 0;
         match (has_in_proc, has_wire) {
@@ -654,5 +660,42 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn native_and_wire_subscribers_observe_identical_event_order() {
+        let ws = Arc::new(WsBroadcaster::new());
+        let mut in_proc = ws.subscribe();
+        let mut wire = ws.subscribe_wire();
+        let producers = 4usize;
+        let per_producer = 50usize;
+        let barrier = Arc::new(std::sync::Barrier::new(producers));
+
+        let mut handles = Vec::with_capacity(producers);
+        for p in 0..producers {
+            let ws = Arc::clone(&ws);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..per_producer {
+                    ws.send(WsEvent::Toast {
+                        level: "info".into(),
+                        message: format!("p{p}-{i}"),
+                    });
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let total = producers * per_producer;
+        let mut native_seq = Vec::with_capacity(total);
+        let mut wire_seq = Vec::with_capacity(total);
+        for _ in 0..total {
+            native_seq.push(in_proc.recv().await.unwrap());
+            wire_seq.push(wire.recv().await.unwrap().event.clone());
+        }
+        assert_eq!(native_seq, wire_seq);
     }
 }

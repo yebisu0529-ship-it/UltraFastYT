@@ -1,8 +1,4 @@
-use std::{
-    cell::RefCell,
-    hash::{DefaultHasher, Hash, Hasher},
-    rc::Rc,
-};
+use std::{cell::RefCell, rc::Rc};
 
 use gpui::{
     AnyElement, Background, Bounds, Corners, ElementId, Hsla, InteractiveElement, IntoElement,
@@ -46,7 +42,7 @@ pub(crate) struct MemoizedWaveBars {
 struct WaveformBarCacheKey {
     profile: WaveformResampleProfile,
     has_waveform: bool,
-    identity_hash: u64,
+    generation: u64,
     covered_ms: u64,
     duration_ms: u64,
     timeline_ms: u64,
@@ -88,40 +84,6 @@ const fn is_climax_section(kind: WaveformSectionKind) -> bool {
         kind,
         WaveformSectionKind::Chorus | WaveformSectionKind::Drop
     )
-}
-
-fn waveform_identity_hash(wf: &IndexedWaveform) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    wf.track_id.hash(&mut hasher);
-    wf.map.revision.hash(&mut hasher);
-    wf.map.bin_width_ms.hash(&mut hasher);
-    wf.map.is_complete.hash(&mut hasher);
-    let peaks = &wf.map.peaks;
-    if !peaks.is_empty() {
-        peaks[0].hash(&mut hasher);
-        peaks[peaks.len() / 2].hash(&mut hasher);
-        peaks[peaks.len() - 1].hash(&mut hasher);
-    }
-    let low = &wf.map.low;
-    if !low.is_empty() {
-        low[0].hash(&mut hasher);
-        low[low.len() - 1].hash(&mut hasher);
-    }
-    wf.sections.len().hash(&mut hasher);
-    for sec in &wf.sections {
-        sec.start_ms.hash(&mut hasher);
-        sec.end_ms.hash(&mut hasher);
-        let kind_tag: u8 = match sec.kind {
-            WaveformSectionKind::Intro => 0,
-            WaveformSectionKind::Verse => 1,
-            WaveformSectionKind::Chorus => 2,
-            WaveformSectionKind::Drop => 3,
-            WaveformSectionKind::Bridge => 4,
-            WaveformSectionKind::Outro => 5,
-        };
-        kind_tag.hash(&mut hasher);
-    }
-    hasher.finish()
 }
 
 pub(crate) fn ghost_waveform_amp(frac: f32) -> f32 {
@@ -195,7 +157,7 @@ pub(crate) fn memoized_dock_bars(
         Some(w) => WaveformBarCacheKey {
             profile: WaveformResampleProfile::DockScrub,
             has_waveform: true,
-            identity_hash: waveform_identity_hash(w),
+            generation: w.generation,
             covered_ms: w.map.covered_ms,
             duration_ms: w.map.duration_ms,
             timeline_ms: effective_dur,
@@ -205,7 +167,7 @@ pub(crate) fn memoized_dock_bars(
         None => WaveformBarCacheKey {
             profile: WaveformResampleProfile::DockScrub,
             has_waveform: false,
-            identity_hash: 0,
+            generation: 0,
             covered_ms: 0,
             duration_ms: 0,
             timeline_ms: effective_dur,
@@ -276,7 +238,7 @@ pub(crate) fn memoized_mini_bars(
         Some(w) => WaveformBarCacheKey {
             profile: WaveformResampleProfile::MiniStrip,
             has_waveform: true,
-            identity_hash: waveform_identity_hash(w),
+            generation: w.generation,
             covered_ms: w.map.covered_ms,
             duration_ms: w.map.duration_ms,
             timeline_ms,
@@ -286,7 +248,7 @@ pub(crate) fn memoized_mini_bars(
         None => WaveformBarCacheKey {
             profile: WaveformResampleProfile::MiniStrip,
             has_waveform: false,
-            identity_hash: 0,
+            generation: 0,
             covered_ms: 0,
             duration_ms: 0,
             timeline_ms,
@@ -971,5 +933,37 @@ mod tests {
             &s2.heights,
             &memoized_dock_bars(Some(&wf_more), 120_000, 62).heights
         ));
+    }
+
+    #[test]
+    fn bar_resampling_memo_invalidates_on_same_revision_mid_or_high_change() {
+        let wf_a = sample_memo_waveform("track-memo-gen", 120_000, 120_000);
+        let mut updated_map = wf_a.map.clone();
+        updated_map.mid[10] = updated_map.mid[10].saturating_add(120);
+        updated_map.high[10] = updated_map.high[10].saturating_add(150);
+        let wf_b = IndexedWaveform::from_update(rytm_core::WaveformUpdate {
+            track_id: wf_a.track_id.clone(),
+            playback_epoch: wf_a.playback_epoch.clone(),
+            map: updated_map,
+        });
+        assert_eq!(wf_a.map.revision, wf_b.map.revision);
+        assert_eq!(wf_a.map.peaks, wf_b.map.peaks);
+        assert_eq!(wf_a.map.low, wf_b.map.low);
+        assert_ne!(wf_a.generation, wf_b.generation);
+
+        let dock_a1 = memoized_dock_bars(Some(&wf_a), 120_000, 60);
+        let dock_a2 = memoized_dock_bars(Some(&wf_a), 120_000, 60);
+        assert!(Rc::ptr_eq(&dock_a1.bars, &dock_a2.bars));
+
+        let dock_b = memoized_dock_bars(Some(&wf_b), 120_000, 60);
+        assert!(!Rc::ptr_eq(&dock_a1.bars, &dock_b.bars));
+        assert!(dock_b.bars[5].mid > dock_a1.bars[5].mid);
+        assert!(dock_b.bars[5].high > dock_a1.bars[5].high);
+
+        let mini_a = memoized_mini_bars(Some(&wf_a), 120_000, 48);
+        let mini_b = memoized_mini_bars(Some(&wf_b), 120_000, 48);
+        assert!(!Rc::ptr_eq(&mini_a.bars, &mini_b.bars));
+        assert!(mini_b.bars[4].mid > mini_a.bars[4].mid);
+        assert!(mini_b.bars[4].high > mini_a.bars[4].high);
     }
 }
