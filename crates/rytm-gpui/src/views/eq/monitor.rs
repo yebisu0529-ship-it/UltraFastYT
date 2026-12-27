@@ -82,9 +82,10 @@ impl Hearing {
                 "Temporary preview, editing ends preview",
                 "一時試聴中（変更すると試聴を終了）",
             ),
-            Self::Audition { track_only: true } => {
-                ("Applied to this track only", "この曲の間のみ適用")
-            }
+            Self::Audition { track_only: true } => (
+                "This track only, editing restores saved EQ",
+                "この曲のみ適用（変更すると保存設定に戻る）",
+            ),
         };
         say(locale, fixed).to_owned()
     }

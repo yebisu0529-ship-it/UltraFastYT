@@ -505,7 +505,7 @@ pub fn render(
             let is_cur = current_id.as_deref() == Some(track.id.as_str());
             let art = sized_cover_url(&track.thumbnail_url, ROW_COVER, scale);
             let t_play = track.clone();
-            let rank_color = if is_cur || rank <= 3 {
+            let rank_color = if rank <= 3 {
                 accent
             } else if rank <= 10 {
                 fg
