@@ -2758,11 +2758,10 @@ fn render_kinetic_focus_hud(
                         .items_center()
                         .gap(px(4.0))
                         .child(
-                            pill("stage-hud-calm", store.t("Calm", "しっぽり"), false).on_click(
-                                cx.listener(|app, _, _, cx| {
+                            pill("stage-hud-calm", store.t("Scroll", "スクロール"), false)
+                                .on_click(cx.listener(|app, _, _, cx| {
                                     choose_lyrics_mode(app, LyricsDisplayMode::Calm, cx);
-                                }),
-                            ),
+                                })),
                         )
                         .child(pill("stage-hud-exit-focus", exit_label, false).on_click(
                             cx.listener(move |app, _, window, cx| {
@@ -3388,21 +3387,18 @@ fn render_lyrics(
         [
             (
                 LyricsDisplayMode::Calm,
-                store.t("Calm", "しっぽり"),
-                store.t("Calm scrolling lyrics", "しっぽり歌詞リスト表示"),
+                store.t("Scroll", "スクロール"),
+                store.t("Scrolling synced lyrics", "スクロール同期歌詞"),
             ),
             (
                 LyricsDisplayMode::Kinetic,
-                store.t("Kinetic", "モーション"),
+                store.t("Kinetic", "キネティック"),
                 if synced_possible {
-                    store.t(
-                        "Motion-graphics hero lyrics",
-                        "モーショングラフィックス表示",
-                    )
+                    store.t("Kinetic typography lyrics", "キネティック歌詞表示")
                 } else {
                     store.t(
-                        "Kinetic lyrics need synced lyrics",
-                        "モーション表示には同期歌詞が必要です",
+                        "Kinetic view requires synced lyrics",
+                        "キネティック表示には同期歌詞が必要です",
                     )
                 },
             ),

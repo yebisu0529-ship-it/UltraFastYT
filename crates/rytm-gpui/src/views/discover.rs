@@ -413,10 +413,6 @@ pub fn render(
                 .text_color(rgb(palette.secondary_text))
                 .child(note)
         }))
-        .line(Some(app.store.t(
-            "Songs you haven't heard yet and artists new to you",
-            "まだ聴いていない曲や、初めてのアーティストに出会えます",
-        )))
         .action(
             main_button(
                 "discover-reroll-btn",

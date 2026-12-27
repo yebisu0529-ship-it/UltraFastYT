@@ -33,22 +33,6 @@ fn heading(text: &'static str) -> Div {
         .child(text)
 }
 
-fn hint(text: &'static str, skin: Skin) -> Div {
-    div()
-        .text_xs()
-        .text_color(rgb(skin.p.muted_text))
-        .child(text)
-}
-
-fn described(control: impl IntoElement, text: &'static str, skin: Skin) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(control)
-        .child(hint(text, skin))
-}
-
 /// Filled while the saved curve is heard and hollow while the original plays, so the state reads
 /// without relying on hue.
 fn lamp(hearing: Hearing, p: RytmThemePalette) -> AnyElement {
@@ -262,66 +246,44 @@ pub(super) fn clip_guard(
     let store = &app.store;
     let say = |wording: Wording| store.t(wording.0, wording.1);
     let peak = Peak::of(meters.readings[Meters::TRUE_PEAK]);
+    let guard = ClipGuard::of(eq);
+    let warn_status =
+        hearing.curve_applied() && matches!(guard, ClipGuard::HeadroomOnly | ClipGuard::Off);
     skin.card()
         .gap_3()
         .child(heading(store.t("Clip protection", "音割れ対策")))
-        .child(
-            div()
-                .text_sm()
-                .text_color(rgb(skin.p.secondary_text))
-                .child(say(ClipGuard::of(eq).status(hearing))),
-        )
-        .child(described(
-            eq_switch(
-                "eq-headroom",
-                store.t("Auto headroom", "自動ヘッドルーム"),
-                eq.auto_headroom,
-                editor,
-                cx,
-                |eq, value| eq.auto_headroom = value,
-            ),
-            store.t(
-                "Lowers the overall level to match your boosts.",
-                "ブーストに合わせて全体の音量を下げます。",
-            ),
+        .when(warn_status, |card| {
+            card.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(skin.p.warning))
+                    .child(say(guard.status(hearing))),
+            )
+        })
+        .child(eq_switch(
+            "eq-headroom",
+            store.t("Auto headroom", "自動ヘッドルーム"),
+            eq.auto_headroom,
+            editor,
+            cx,
+            |eq, value| eq.auto_headroom = value,
+        ))
+        .child(eq_switch(
+            "eq-limiter",
+            store.t("True-peak limiter", "True-Peak リミッター"),
+            eq.true_peak_limiter,
+            editor,
+            cx,
+            |eq, value| eq.true_peak_limiter = value,
+        ))
+        .child(meter(
+            store.t("True peak (dBTP)", "トゥルーピーク (dBTP)"),
+            Meters::TRUE_PEAK,
+            (-24.0, 3.0),
+            Some((peak, peak.label().map(say))),
+            meters,
             skin,
         ))
-        .child(described(
-            eq_switch(
-                "eq-limiter",
-                store.t("True-peak limiter", "True-Peak リミッター"),
-                eq.true_peak_limiter,
-                editor,
-                cx,
-                |eq, value| eq.true_peak_limiter = value,
-            ),
-            store.t(
-                "Holds peaks under the true-peak ceiling.",
-                "ピークを上限以下に抑えます。",
-            ),
-            skin,
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(meter(
-                    store.t("True peak (dBTP)", "トゥルーピーク (dBTP)"),
-                    Meters::TRUE_PEAK,
-                    (-24.0, 3.0),
-                    Some((peak, peak.label().map(say))),
-                    meters,
-                    skin,
-                ))
-                .child(hint(
-                    store.t(
-                        "The two marks sit at −1 dBTP and 0 dBTP.",
-                        "2 本の目盛りは −1 dBTP と 0 dBTP の位置です。",
-                    ),
-                    skin,
-                )),
-        )
 }
 
 pub(super) fn loudness(
@@ -337,20 +299,16 @@ pub(super) fn loudness(
     skin.card()
         .gap_3()
         .child(heading(store.t("Loudness", "ラウドネス")))
-        .child(described(
-            eq_switch(
-                "eq-normalization",
-                store.t("Loudness normalization", "ラウドネス正規化"),
-                eq.loudness_norm,
-                editor,
-                cx,
-                |eq, value| eq.loudness_norm = value,
-            ),
+        .child(eq_switch(
+            "eq-normalization",
             store.t(
-                "Evens out the volume between tracks, toward -14 LUFS.",
-                "曲ごとの音量差を -14 LUFS に近づけてそろえます。",
+                "Loudness normalization (-14 LUFS)",
+                "ラウドネス正規化 (-14 LUFS)",
             ),
-            skin,
+            eq.loudness_norm,
+            editor,
+            cx,
+            |eq, value| eq.loudness_norm = value,
         ))
         .child(
             div()
@@ -367,13 +325,6 @@ pub(super) fn loudness(
                 ))
                 .child(lufs(store.t("Track LKFS", "トラック LKFS"), Meters::TRACK)),
         )
-        .child(hint(
-            store.t(
-                "Momentary and short-term are measured after processing, before the volume control. Track is the value that came with the track.",
-                "瞬間と短期は処理後・音量調整前の実測値です。トラックは曲に付いている値です。",
-            ),
-            skin,
-        ))
 }
 
 fn tier(tier: &str, p: RytmThemePalette) -> (Wording, u32) {
@@ -539,26 +490,23 @@ pub(super) fn more(
                         .font_semibold()
                         .child(store.t("BS2B Crossfeed", "BS2B クロスフィード")),
                 )
-                .child(hint(
-                    store.t(
-                        "For headphones. Blends a little of each channel into the other.",
-                        "ヘッドホン向けです。左右の音を少しずつ混ぜます。",
-                    ),
-                    skin,
-                ))
-                .child(div().flex().flex_wrap().gap_1().children(
-                    crossfeed.enumerate().map(|(i, (mode, label))| {
-                        let editor = editor.clone();
-                        Button::new(("eq-crossfeed", i))
-                            .small()
-                            .rounded_full()
-                            .label(label)
-                            .when(eq.crossfeed == mode, Button::primary)
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                edit_eq(app, &editor, cx, |eq| eq.crossfeed = mode.to_owned());
-                            }))
-                    }),
-                )),
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(crossfeed.enumerate().map(|(i, (mode, label))| {
+                            let editor = editor.clone();
+                            Button::new(("eq-crossfeed", i))
+                                .small()
+                                .rounded_full()
+                                .label(label)
+                                .when(eq.crossfeed == mode, Button::primary)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    edit_eq(app, &editor, cx, |eq| eq.crossfeed = mode.to_owned());
+                                }))
+                        })),
+                ),
         )
         .child(stepper(
             "eq-crossfade",
@@ -570,20 +518,13 @@ pub(super) fn more(
             editor,
             cx,
         ))
-        .child(described(
-            eq_switch(
-                "eq-pure-direct",
-                "Pure Direct",
-                eq.pure_direct,
-                editor,
-                cx,
-                |eq, value| eq.pure_direct = value,
-            ),
-            store.t(
-                "Sends the original sound out untouched, the same as choosing Original. It stays on until you turn it off.",
-                "原音をそのまま出力します。「原音」を選んだときと同じ音です。オフにするまで続きます。",
-            ),
-            skin,
+        .child(eq_switch(
+            "eq-pure-direct",
+            "Pure Direct",
+            eq.pure_direct,
+            editor,
+            cx,
+            |eq, value| eq.pure_direct = value,
         ))
 }
 

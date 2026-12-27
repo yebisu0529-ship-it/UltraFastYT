@@ -190,11 +190,7 @@ pub fn render(
 
     let frame = layout.frame;
     let header = PageHeader::new(store.tr(Text::Eq), &p)
-        .beside(Some(panels::compare(hearing, app, &editor, cx)))
-        .line(Some(store.t(
-            "Changes apply right away and are saved automatically.",
-            "変更はすぐ音に反映され、自動で保存されます。",
-        )));
+        .beside(Some(panels::compare(hearing, app, &editor, cx)));
     let controls = skin
         .card()
         .w(px(layout.curve))
@@ -235,7 +231,9 @@ pub fn render(
                                         store.t("Gain curve", "ゲインカーブ")
                                     },
                                 ))
-                                .when(!layout.compact(), |line| line.child(note().truncate())),
+                                .when(!layout.compact() && !hearing.curve_applied(), |line| {
+                                    line.child(note().truncate())
+                                }),
                         )
                         .when_some(curve.selected, |view, band| {
                             view.child(
@@ -253,7 +251,9 @@ pub fn render(
                             )
                         }),
                 )
-                .when(layout.compact(), |view| view.child(note())),
+                .when(layout.compact() && !hearing.curve_applied(), |view| {
+                    view.child(note())
+                }),
         )
         .child(graph(curve, layout, skin, store.locale, &editor, cx))
         .child(band_controls(gains, layout, app, &editor, cx).mt(px(-space::S)));
@@ -296,11 +296,7 @@ pub fn render(
                             div()
                                 .font_semibold()
                                 .child(store.t("Match this track", "この曲に合わせる")),
-                        )
-                        .child(div().text_xs().text_color(rgb(p.muted_text)).child(store.t(
-                            "Analyze on this device and preview before applying.",
-                            "端末で原音を解析。試聴してから適用できます。",
-                        ))),
+                        ),
                 )
                 .child(
                     div().flex().items_center().flex_wrap().gap_2().children(

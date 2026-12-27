@@ -53,70 +53,47 @@ impl Hearing {
 
     pub(super) fn headline(self) -> Wording {
         match self {
-            Self::Shaped => ("Your EQ is shaping the sound", "EQ が音に反映されています"),
-            Self::Flat => ("EQ on, flat curve", "EQ オン · フラット"),
-            Self::Off => (
-                "EQ is off. You hear the original sound.",
-                "EQ はオフです。原音のまま出力します。",
-            ),
-            Self::PureDirect => (
-                "Pure Direct is on. You hear the original sound.",
-                "Pure Direct がオンです。原音のまま出力します。",
-            ),
-            Self::Audition { track_only: false } => {
-                ("A Copilot audition is playing", "Copilot の試聴中です")
+            Self::Shaped => ("EQ active", "EQ オン"),
+            Self::Flat => ("EQ on, flat", "EQ オン · フラット"),
+            Self::Off => ("Original (EQ off)", "原音（EQ オフ）"),
+            Self::PureDirect => ("Pure Direct", "Pure Direct（原音）"),
+            Self::Audition { track_only: false } => ("Copilot preview", "Copilot 試聴中"),
+            Self::Audition { track_only: true } => {
+                ("Copilot EQ (this track)", "この曲のみ Copilot EQ")
             }
-            Self::Audition { track_only: true } => (
-                "A Copilot sound is on for this track",
-                "この曲だけ Copilot の音になっています",
-            ),
         }
     }
 
     pub(super) fn detail(self, eq: &EqSettings, locale: Locale) -> String {
         let fixed = match self {
             Self::Shaped => {
-                let tone = ToneChange::of(eq).describe(locale);
-                return match locale {
-                    Locale::En => format!("Change from the original: {tone}"),
-                    Locale::Ja => format!("原音との差: {tone}"),
-                };
+                return ToneChange::of(eq).describe(locale);
             }
             Self::Flat if eq.loudness_norm => (
-                "The tone matches the original. Only the volume is evened out.",
-                "音色は原音と同じです。音量だけをそろえています。",
+                "Loudness normalized (-14 LUFS)",
+                "ラウドネス正規化 (-14 LUFS)",
             ),
-            Self::Flat => ("The tone matches the original.", "音色は原音と同じです。"),
+            Self::Flat => ("0 dB flat", "±0.0 dB フラット"),
             Self::Off | Self::PureDirect => (
-                "Your curve and settings are kept. It stays this way until you choose With EQ.",
-                "カーブと設定は残っています。「EQ あり」を選ぶまでこのままです。",
+                "Saved, choose With EQ to apply",
+                "保存済み（「EQ あり」で適用）",
             ),
             Self::Audition { track_only: false } => (
-                "It is temporary and differs from the saved curve below. Changing a setting here ends the audition.",
-                "一時的な音で、下の保存済みカーブとは異なります。ここで設定を変えると試聴は終わります。",
+                "Temporary preview, editing ends preview",
+                "一時試聴中（変更すると試聴を終了）",
             ),
-            Self::Audition { track_only: true } => (
-                "It differs from the saved curve below and ends with the track. Changing a setting here ends it now.",
-                "下の保存済みカーブとは異なり、曲が変わると元に戻ります。ここで設定を変えるとすぐ元に戻ります。",
-            ),
+            Self::Audition { track_only: true } => {
+                ("Applied to this track only", "この曲の間のみ適用")
+            }
         };
         say(locale, fixed).to_owned()
     }
 
     pub(super) fn curve_caption(self) -> Wording {
         match self {
-            Self::Flat | Self::Shaped => (
-                "The 0 dB line is the original sound. The shaded area is what your EQ changes.",
-                "0 dB の線が原音です。塗りの部分が EQ による変化です。",
-            ),
-            Self::Off | Self::PureDirect => (
-                "This curve is saved but not applied right now.",
-                "このカーブは保存されていますが、いまは適用されていません。",
-            ),
-            Self::Audition { .. } => (
-                "This is your saved curve, not the Copilot sound playing now.",
-                "これは保存済みのカーブで、いま鳴っている Copilot の音とは別です。",
-            ),
+            Self::Flat | Self::Shaped => ("0 dB reference", "基準 0 dB"),
+            Self::Off | Self::PureDirect => ("Saved (bypassed)", "保存済み（未適用）"),
+            Self::Audition { .. } => ("Saved curve (preview active)", "保存済みカーブ（試聴中）"),
         }
     }
 }
@@ -989,13 +966,13 @@ mod tests {
         assert!(
             Hearing::Flat
                 .detail(&level_only, Locale::En)
-                .contains("volume")
+                .contains("-14 LUFS")
         );
         level_only.loudness_norm = false;
         assert!(
             !Hearing::Flat
                 .detail(&level_only, Locale::En)
-                .contains("volume")
+                .contains("-14 LUFS")
         );
 
         for side in Side::BOTH {

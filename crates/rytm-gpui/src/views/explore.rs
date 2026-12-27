@@ -50,6 +50,20 @@ fn chart_columns(frame: &PageFrame) -> usize {
     (columns as usize).clamp(1, 3)
 }
 
+fn chart_column_ranges(len: usize, columns: usize) -> Vec<std::ops::Range<usize>> {
+    if len == 0 || columns == 0 {
+        return Vec::new();
+    }
+    let cols = columns.min(len);
+    let per_col = len.div_ceil(cols);
+    (0..cols)
+        .filter_map(|col| {
+            let start = col * per_col;
+            (start < len).then(|| start..(start + per_col).min(len))
+        })
+        .collect()
+}
+
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     app.active_palette()
 }
@@ -216,10 +230,6 @@ pub fn render(
 
     let frame = PageFrame::new(app.content_width(window));
     let header = PageHeader::new(app.store.t("Explore & Charts", "探索・チャート"), &palette)
-        .line(Some(app.store.t(
-            "Regional leaderboards, genre spotlights, and curated mixes",
-            "地域別トップチャート・ジャンル別ランキング・人気ミックス",
-        )))
         .action(
             page_button(
                 "explore-refresh-btn",
@@ -495,7 +505,13 @@ pub fn render(
             let is_cur = current_id.as_deref() == Some(track.id.as_str());
             let art = sized_cover_url(&track.thumbnail_url, ROW_COVER, scale);
             let t_play = track.clone();
-            let rank_color = if rank <= 3 { fg } else { fg_muted };
+            let rank_color = if is_cur || rank <= 3 {
+                accent
+            } else if rank <= 10 {
+                fg
+            } else {
+                fg_sec
+            };
             let queue_action = |id: (&'static str, usize), action: QueueAction| {
                 let track = track.clone();
                 div()
@@ -523,12 +539,16 @@ pub fn render(
                 }))
                 .child(
                     div()
-                        .w(px(20.0))
+                        .w(px(36.0))
                         .flex_none()
-                        .text_xs()
+                        .pr(px(space::XS))
+                        .text_right()
+                        .text_size(px(24.0))
+                        .line_height(px(28.0))
                         .font_weight(FontWeight::BOLD)
+                        .font_features(super::stage::tabular_nums())
                         .text_color(rank_color)
-                        .child(format!("{rank:02}")),
+                        .child(rank.to_string()),
                 )
                 .child(
                     div()
@@ -601,23 +621,16 @@ pub fn render(
                 .gap(px(space::M))
                 .child(heading_row)
                 .child(
-                    // Line by line, so that the first places are the ones on screen.
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(space::XXXL))
-                        .children((0..columns).map(|column| {
-                            div().flex_1().min_w_0().child(
-                                rows().children(
-                                    tracks
-                                        .iter()
-                                        .enumerate()
-                                        .skip(column)
-                                        .step_by(columns)
-                                        .map(|(i, track)| place(i, track)),
-                                ),
-                            )
-                        })),
+                    div().flex().items_start().gap(px(space::XXXL)).children(
+                        chart_column_ranges(tracks.len(), columns)
+                            .into_iter()
+                            .map(|range| {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(rows().children(range.map(|i| place(i, &tracks[i]))))
+                            }),
+                    ),
                 ),
         );
     }
@@ -714,6 +727,22 @@ mod tests {
             start_mix(backend, click, mix()).await.unwrap();
             assert!(backend.get_queue().await.unwrap().items.len() > 1);
         });
+    }
+
+    #[test]
+    fn chart_columns_flow_top_to_bottom_per_column() {
+        assert_eq!(
+            chart_column_ranges(0, 2),
+            Vec::<std::ops::Range<usize>>::new()
+        );
+        assert_eq!(
+            chart_column_ranges(20, 0),
+            Vec::<std::ops::Range<usize>>::new()
+        );
+        assert_eq!(chart_column_ranges(20, 2), vec![0..10, 10..20]);
+        assert_eq!(chart_column_ranges(25, 2), vec![0..13, 13..25]);
+        assert_eq!(chart_column_ranges(25, 3), vec![0..9, 9..18, 18..25]);
+        assert_eq!(chart_column_ranges(2, 3), vec![0..1, 1..2]);
     }
 
     #[test]

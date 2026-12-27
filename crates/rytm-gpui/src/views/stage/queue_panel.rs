@@ -103,22 +103,18 @@ pub(crate) fn queue_heading(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> A
         .into_any_element()
 }
 
-/// What happens when the queue runs out, in one line.
-fn autoplay_note(store: &AppStore) -> &'static str {
-    let queue = &store.playback.queue;
-    match (queue.autoplay_radio, queue.repeat) {
-        (false, RepeatMode::Off) => {
-            store.t("Stops at the end of the queue", "キューの最後で止まります")
-        }
-        (true, RepeatMode::Off) => store.t(
-            "Similar songs follow when the queue ends",
-            "キューが終わると、似た曲が続きます",
-        ),
-        (_, RepeatMode::All | RepeatMode::One) => store.t(
+/// What happens when the queue runs out, only shown when repeat blocks autoplay.
+fn autoplay_note(store: &AppStore) -> Option<&'static str> {
+    matches!(
+        store.playback.queue.repeat,
+        RepeatMode::All | RepeatMode::One
+    )
+    .then(|| {
+        store.t(
             "Repeat is on, so nothing is added",
             "リピート中は曲を足しません",
-        ),
-    }
+        )
+    })
 }
 
 /// The switch for what follows the queue. It stays on screen while the queue is empty.
@@ -126,6 +122,7 @@ fn autoplay_switch(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> Div {
     let store = &app.store;
     let p = active_palette(app);
     let label = store.t("Autoplay", "自動再生");
+    let note = autoplay_note(store);
     div()
         .flex()
         .flex_none()
@@ -140,13 +137,15 @@ fn autoplay_switch(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> Div {
                 .flex()
                 .flex_col()
                 .child(div().text_sm().child(label))
-                .child(
-                    div()
-                        .text_xs()
-                        .line_height(px(15.0))
-                        .text_color(rgb(p.muted_text))
-                        .child(autoplay_note(store)),
-                ),
+                .when_some(note, |col, note| {
+                    col.child(
+                        div()
+                            .text_xs()
+                            .line_height(px(15.0))
+                            .text_color(rgb(p.muted_text))
+                            .child(note),
+                    )
+                }),
         )
         .child(
             Switch::new("queue-autoplay")

@@ -75,7 +75,7 @@ In a small native window, open Lyrics Stage with `L` to put lyrics first. Select
 ### Lyrics Stage, Discovery & Account
 
 - **Quick Picks** · Hover over a track and select the crossed-out eye to hide it from Music Home and Discover on this device. Select **Undo** immediately or restore tracks later under **Settings → Account & hidden songs**. Your likes, history, queue and playlists stay intact.
-- **Lyrics Stage** · Press `L` to open the player. Switch between Calm and Kinetic for synced lyrics. Adjust timing per song in 0.1-second steps, or hold `Shift` for 0.5-second steps.
+- **Lyrics Stage** · Press `L` to open the player. Switch between Scroll and Kinetic for synced lyrics. Adjust timing per song in 0.1-second steps, or hold `Shift` for 0.5-second steps.
 - **Chorus jumps** · Markers lead to the estimated start of a repeated section. If there’s no reachable chorus before the song or A–B loop ends, the player marks reachable drops. The waveform combines each visible interval’s energy so that sustained and brief sounds look different.
 - **Waveform & particles** · The cover stays still while particles around it follow the music. Choose Dynamic, Subtle, or Off in settings. On desktop, press `Ctrl+K` and search for “particles” to cycle through the modes.
 - **Queue** · Select a row to start at that position, even when the same song appears twice. Click the count in the header to scroll back to the current song.
