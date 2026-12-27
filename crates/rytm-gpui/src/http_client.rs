@@ -492,13 +492,13 @@ impl RytmHttpClient {
     ) -> Result<(StatusCode, http::Version, HeaderMap, Bytes)> {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
-        let mut permit = if !is_local_origin {
-            Some(
+        let permit = if !is_local_origin {
+            Some(Arc::new(
                 Arc::clone(&self.fetch_semaphore)
                     .acquire_owned()
                     .await
                     .map_err(|_| anyhow::anyhow!("GPUI HTTP fetch semaphore closed"))?,
-            )
+            ))
         } else {
             None
         };
@@ -506,17 +506,15 @@ impl RytmHttpClient {
         if cacheable && let Some(disk) = self.disk_cache.clone() {
             let url_key = url.to_string();
             let cancel_disk = Arc::clone(&cancel_flag);
-            let disk_permit = permit.take();
-            if let Ok((disk_hit, returned_permit)) = self
+            let disk_permit = permit.clone();
+            if let Ok(Some((hit_headers, shared_bytes))) = self
                 .runtime
                 .spawn_blocking(move || {
+                    let _permit = disk_permit;
                     if cancel_disk.load(Ordering::Acquire) {
-                        return (None, disk_permit);
+                        return None;
                     }
-                    let Some((seen_seq, content_type, raw_bytes)) = disk.get_with_seq(&url_key)
-                    else {
-                        return (None, disk_permit);
-                    };
+                    let (seen_seq, content_type, raw_bytes) = disk.get_with_seq(&url_key)?;
                     let mut hit_headers = HeaderMap::new();
                     let valid = HeaderValue::from_str(&content_type).ok().and_then(|ct| {
                         hit_headers.insert(header::CONTENT_TYPE, ct);
@@ -527,26 +525,23 @@ impl RytmHttpClient {
                     if valid.is_none() {
                         disk.invalidate_if_seq(&url_key, seen_seq);
                     }
-                    (valid, disk_permit)
+                    valid
                 })
                 .await
             {
-                permit = returned_permit;
-                if let Some((hit_headers, shared_bytes)) = disk_hit {
-                    self.cache.lock().insert(
-                        url.clone(),
-                        CachedImage {
-                            headers: hit_headers.clone(),
-                            bytes: shared_bytes.clone(),
-                        },
-                    );
-                    return Ok((
-                        StatusCode::OK,
-                        http::Version::HTTP_11,
-                        hit_headers,
-                        shared_bytes,
-                    ));
-                }
+                self.cache.lock().insert(
+                    url.clone(),
+                    CachedImage {
+                        headers: hit_headers.clone(),
+                        bytes: shared_bytes.clone(),
+                    },
+                );
+                return Ok((
+                    StatusCode::OK,
+                    http::Version::HTTP_11,
+                    hit_headers,
+                    shared_bytes,
+                ));
             }
         }
 
@@ -592,7 +587,7 @@ impl RytmHttpClient {
         let mut bytes = read_response(response, max_response_bytes).await?;
         if !is_local_origin && status.is_success() {
             let cancel_decode = Arc::clone(&cancel_flag);
-            let decode_permit = permit.take();
+            let decode_permit = permit.clone();
             let (sanitized, updated_headers) = tokio::task::spawn_blocking(move || {
                 let _permit = decode_permit;
                 if cancel_decode.load(Ordering::Acquire) {

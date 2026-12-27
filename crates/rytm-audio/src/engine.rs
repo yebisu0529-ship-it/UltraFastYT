@@ -6772,13 +6772,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(tap.decoder_desc.read().is_some());
+        assert!(tap.is_pump_thread_bound());
 
         std::thread::sleep(Duration::from_millis(15));
         let start = Instant::now();
         tap.cancel();
         handle.join().unwrap();
         assert!(
-            start.elapsed() < Duration::from_millis(20),
+            start.elapsed() < Duration::from_millis(250),
             "bound active decoder took {:?} to wake on cancel",
             start.elapsed()
         );

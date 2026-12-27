@@ -588,6 +588,11 @@ impl SourceTap {
         let _ = self.pump_thread.set(std::thread::current());
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_pump_thread_bound(&self) -> bool {
+        self.pump_thread.get().is_some()
+    }
+
     pub fn notify_pump(&self) {
         self.pump_wake.store(true, Ordering::Release);
         if let Some(thread) = self.pump_thread.get() {

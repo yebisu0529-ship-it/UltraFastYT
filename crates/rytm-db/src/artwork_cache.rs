@@ -26,6 +26,7 @@ static PART_SEQ: AtomicU64 = AtomicU64::new(0);
 struct IndexEntry {
     len: u64,
     seq: u64,
+    generation: u64,
     disk_touched: SystemTime,
 }
 
@@ -103,6 +104,7 @@ impl ArtworkIndex {
             IndexEntry {
                 len,
                 seq,
+                generation: seq,
                 disk_touched,
             },
         );
@@ -123,18 +125,23 @@ impl ArtworkIndex {
         }
     }
 
-    fn record_hit(
-        &mut self,
-        key: &[u8; 32],
-        expected_seq: u64,
-        now: SystemTime,
-    ) -> (Option<u64>, bool) {
+    fn remove_if_gen(&mut self, key: &[u8; 32], expected_gen: u64) {
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|e| e.generation == expected_gen)
+        {
+            self.remove(key);
+        }
+    }
+
+    fn record_hit(&mut self, key: &[u8; 32], expected_gen: u64, now: SystemTime) -> bool {
         if !self
             .entries
             .get(key)
-            .is_some_and(|entry| entry.seq == expected_seq)
+            .is_some_and(|entry| entry.generation == expected_gen)
         {
-            return (None, false);
+            return false;
         }
         let seq = self.alloc_seq();
         let entry = self.entries.get_mut(key).expect("entry checked above");
@@ -148,7 +155,7 @@ impl ArtworkIndex {
         if should_touch {
             entry.disk_touched = now;
         }
-        (Some(seq), should_touch)
+        should_touch
     }
 }
 
@@ -195,14 +202,14 @@ impl ArtworkCache {
             return None;
         }
         let digest = hash_url_digest(url);
-        let seen_seq = self.index.lock().entries.get(&digest)?.seq;
+        let seen_gen = self.index.lock().entries.get(&digest)?.generation;
         let hex = digest_to_hex(&digest);
         let path = self.entry_path_for_hex(hex_str(&hex));
         let mut file = match fs::File::open(&path) {
             Ok(file) => file,
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::NotFound {
-                    self.index.lock().remove_if_seq(&digest, seen_seq);
+                    self.index.lock().remove_if_gen(&digest, seen_gen);
                 }
                 return None;
             }
@@ -210,7 +217,7 @@ impl ArtworkCache {
         let meta = file.metadata().ok()?;
         if meta.len() > (MAX_ARTWORK_ENTRY_BYTES as u64).saturating_add(1024) {
             drop(file);
-            self.remove_entry_if_seq(&digest, seen_seq, &path);
+            self.remove_entry_if_seq(&digest, seen_gen, &path);
             return None;
         }
         let mut raw = Vec::with_capacity(meta.len() as usize);
@@ -218,14 +225,14 @@ impl ArtworkCache {
         drop(file);
 
         let (content_type, bytes) = decode_envelope(raw)?;
-        let (hit_seq, should_touch) =
-            self.index
-                .lock()
-                .record_hit(&digest, seen_seq, SystemTime::now());
+        let should_touch = self
+            .index
+            .lock()
+            .record_hit(&digest, seen_gen, SystemTime::now());
         if should_touch {
             let _ = touch_mtime(&path);
         }
-        Some((hit_seq.unwrap_or(seen_seq), content_type, bytes))
+        Some((seen_gen, content_type, bytes))
     }
 
     pub fn invalidate_if_seq(&self, url: &str, seen_seq: u64) {
@@ -351,14 +358,14 @@ impl ArtworkCache {
         }
     }
 
-    fn remove_entry_if_seq(&self, digest: &[u8; 32], seen_seq: u64, path: &Path) {
+    fn remove_entry_if_seq(&self, digest: &[u8; 32], seen_gen: u64, path: &Path) {
         let _guard = self.write_lock.lock();
         let still_same = self
             .index
             .lock()
             .entries
             .get(digest)
-            .is_some_and(|e| e.seq == seen_seq);
+            .is_some_and(|e| e.generation == seen_gen);
         if !still_same {
             return;
         }
@@ -368,7 +375,7 @@ impl ArtworkCache {
             Err(_) => false,
         };
         if removed {
-            self.index.lock().remove_if_seq(digest, seen_seq);
+            self.index.lock().remove_if_gen(digest, seen_gen);
         }
     }
 }
@@ -560,10 +567,10 @@ mod tests {
         cache.put(url, "image/png", b"initial");
         let path = cache.entry_path(url);
         let digest = hash_url_digest(url);
-        let old_seq = cache.index.lock().entries[&digest].seq;
+        let old_gen = cache.index.lock().entries[&digest].generation;
 
         cache.put(url, "image/webp", b"replacement");
-        cache.remove_entry_if_seq(&digest, old_seq, &path);
+        cache.remove_entry_if_seq(&digest, old_gen, &path);
         assert!(path.exists());
         assert_eq!(
             cache.get(url),
@@ -594,10 +601,16 @@ mod tests {
             Some(("image/png".to_string(), b"good-v2".to_vec()))
         );
 
-        let (seq_v2, _, _) = cache.get_with_seq(url).expect("seeded v2");
-        cache.invalidate_if_seq(url, seq_v2);
+        let (gen_v2, _, _) = cache.get_with_seq(url).expect("seeded v2");
+        assert_eq!(
+            cache.get(url),
+            Some(("image/png".to_string(), b"good-v2".to_vec()))
+        );
+        cache.invalidate_if_seq(url, gen_v2);
         assert_eq!(cache.get(url), None);
         assert!(!cache.entry_path(url).exists());
+        assert!(cache.index.lock().entries.is_empty());
+        assert_eq!(cache.index.lock().total_bytes, 0);
         Ok(())
     }
 }
