@@ -1323,10 +1323,8 @@ fn chat(
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(
-                                    app.store.t(
-                                        "Or ask AI in your own words",
-                                        "自由入力は AI に送信します",
-                                    ),
+                                    app.store
+                                        .t("Typed messages go to AI", "入力内容は AI に送信"),
                                 )
                                 .into_any_element()
                         } else {

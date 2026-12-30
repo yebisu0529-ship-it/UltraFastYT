@@ -765,16 +765,8 @@ pub fn render(
         _ => None,
     }
     .and_then(|list| rows::summary(list, app, &ui, cx));
-    let is_ja = app.store.t("", "1") == "1";
     let body = if loading {
-        let sub = loading::rotating_message(
-            app.store.anim_phase,
-            is_ja,
-            &[
-                ("Getting your songs…", "曲を読み込んでいます…"),
-                ("Almost there…", "もうすぐ表示します…"),
-            ],
-        );
+        let sub = app.store.t("Getting your songs…", "曲を読み込んでいます…");
         div()
             .flex_1()
             .flex()

@@ -16,7 +16,10 @@ use crate::{
         loading,
         names::artist_names,
         page::{PageFrame, PageHeader, page_button, space},
-        parts::{self, caption, chip, heading, main_button, picture, play_disc, segment, segments},
+        parts::{
+            self, caption, chip, corners, heading, main_button, picture, play_disc, segment,
+            segments,
+        },
         track_menu::{TrackMenuExt as _, TrackPlace},
     },
     glass::glass_mode,
@@ -407,7 +410,7 @@ pub fn render(
             div()
                 .px_2()
                 .py(px(2.0))
-                .rounded_full()
+                .rounded(px(corners(&palette).thumb))
                 .bg(rgb(palette.elevated))
                 .text_xs()
                 .text_color(rgb(palette.secondary_text))
@@ -504,17 +507,9 @@ pub fn render(
 
     if loading && feed.is_none() {
         let phase = app.store.anim_phase;
-        let is_ja = app.store.t("", "1") == "1";
-        let sub = loading::rotating_message(
-            phase,
-            is_ja,
-            &[
-                (
-                    "Looking for songs you haven't heard…",
-                    "まだ聴いていない曲を探しています…",
-                ),
-                ("Almost there…", "もうすぐ表示します…"),
-            ],
+        let sub = app.store.t(
+            "Looking for songs you haven't heard…",
+            "まだ聴いていない曲を探しています…",
         );
         return page
             .child(loading::music_loading_card(
@@ -558,7 +553,7 @@ pub fn render(
                 .flex_col()
                 .items_center()
                 .gap_3()
-                .child(icon(IconName::Sparkles).size(px(28.0)).text_color(accent))
+                .child(icon(IconName::DiscAlbum).size(px(28.0)).text_color(accent))
                 .child(
                     div()
                         .text_sm()
@@ -640,7 +635,7 @@ pub fn render(
                             .child(
                                 heading(
                                     app.store.t("Picked for you", "おすすめの曲"),
-                                    Some(IconName::Sparkles),
+                                    None,
                                     &palette,
                                 )
                                 .when(loading, |r| {

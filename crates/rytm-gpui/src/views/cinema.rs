@@ -1933,7 +1933,6 @@ fn loading_cards(app: &UltraFastApp, cards: Cards, headline: &'static str) -> Di
                 "Tuning the 4K Cinema feed…",
                 "4K シネマフィードを整えています…",
             ),
-            ("Almost ready…", "まもなく準備が整います…"),
         ],
     );
     let width = cards.width - 2.0 * parts::card_padding(glass_mode(app));

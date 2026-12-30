@@ -300,7 +300,6 @@ pub fn render(
                     "Loading genre highlights…",
                     "人気ジャンルのランキングを取得中…",
                 ),
-                ("Almost there", "まもなく表示されます"),
             ],
         );
         return page

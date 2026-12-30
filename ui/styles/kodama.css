@@ -1,5 +1,5 @@
 /* ==========================================================================
-   UltraFastYT Design System — YT & YTM UltraFast
+   UltraFastYT Design System · YT & YTM UltraFast
    Zero external CDN dependencies · 20 Curated Themes · Tactile & Crisp UI
    ========================================================================== */
 
@@ -1090,11 +1090,7 @@ html[data-has-wallpaper="on"] .app-shell {
 }
 
 @container (max-width: 300px) {
-  .brand-wordmark, .brand-alpha-badge { display: none; }
-}
-
-@container (max-width: 370px) {
-  .brand-mark:has(.brand-update-badge:not(.hidden)) .brand-alpha-badge { display: none; }
+  .brand-wordmark { display: none; }
 }
 
 @container (max-width: 215px) {
@@ -1126,19 +1122,6 @@ html[data-has-wallpaper="on"] .app-shell {
 .brand-wordmark {
   color: var(--text-primary);
   white-space: nowrap;
-}
-
-.brand-alpha-badge {
-  padding: 2px 4px;
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-pill);
-  background: var(--bg-well);
-  color: var(--warn);
-  font-family: var(--font-mono);
-  font-size: 9px;
-  font-weight: 700;
-  line-height: 1;
-  letter-spacing: 0.04em;
 }
 
 .brand-update-badge {
@@ -1369,7 +1352,7 @@ html[data-has-wallpaper="on"] .app-shell {
   color: var(--text-primary);
 }
 
-.copilot-sparkle-icon {
+.copilot-icon {
   color: var(--accent-luminous);
   flex-shrink: 0;
 }
@@ -5735,6 +5718,7 @@ input[type="range"]::-moz-range-thumb {
   position: absolute;
   top: 2px;
   left: 2px;
+  /* unslop-anything-ignore status-dot */
   width: 12px;
   height: 12px;
   border-radius: 50%;
@@ -6700,14 +6684,14 @@ body.adaptive-tint-on.theme-allows-tint .dock-art-wrap::before,
   border-radius: 1.5px;
   border: 1px solid color-mix(in srgb, #ffffff 42%, var(--border-strong));
   background: color-mix(in srgb, var(--text-secondary) 78%, var(--bg-elevated));
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.36);
   transform: translateX(-50%) rotate(45deg);
   transform-origin: center;
   pointer-events: auto;
   cursor: pointer;
   appearance: none;
   -webkit-appearance: none;
-  transition: transform 0.14s ease, box-shadow 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
+  transition: transform 0.14s ease, border-color 0.14s ease;
 }
 
 .wf-marker::before {
@@ -6732,9 +6716,6 @@ body.adaptive-tint-on.theme-allows-tint .dock-art-wrap::before,
 .wf-marker--chorus {
   background: var(--accent-luminous);
   border-color: color-mix(in srgb, #ffffff 48%, var(--accent-luminous));
-  box-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.34),
-    0 0 6px color-mix(in srgb, var(--accent-luminous) 38%, transparent);
 }
 
 .wf-marker--drop {
@@ -6742,33 +6723,19 @@ body.adaptive-tint-on.theme-allows-tint .dock-art-wrap::before,
   height: 7.5px;
   background: color-mix(in srgb, var(--gold-text, var(--accent-luminous)) 56%, var(--accent-secondary));
   border-color: color-mix(in srgb, #ffffff 58%, var(--accent-secondary));
-  box-shadow:
-    0 1px 3px rgba(0, 0, 0, 0.38),
-    0 0 8px color-mix(in srgb, var(--accent-secondary) 46%, transparent);
 }
 
-.wf-marker:hover {
+.wf-marker:hover,
+.wf-marker:focus-visible {
   z-index: 2;
-  transform: translate(-50%, -1.5px) rotate(45deg) scale(1.22);
-  box-shadow:
-    0 3px 7px rgba(0, 0, 0, 0.42),
-    0 0 10px color-mix(in srgb, var(--accent-luminous) 54%, transparent);
-}
-
-.wf-marker--drop:hover {
-  box-shadow:
-    0 3px 7px rgba(0, 0, 0, 0.44),
-    0 0 11px color-mix(in srgb, var(--accent-secondary) 60%, transparent);
+  border-color: var(--text-primary);
 }
 
 .wf-marker:focus-visible {
   z-index: 4;
+  transform: translate(-50%, -1.5px) rotate(45deg);
   outline: 2px solid var(--accent-luminous);
   outline-offset: 2px;
-  transform: translate(-50%, -1.5px) rotate(45deg) scale(1.22);
-  box-shadow:
-    0 0 0 3px color-mix(in srgb, var(--bg-elevated) 85%, transparent),
-    0 0 10px color-mix(in srgb, var(--accent-luminous) 56%, transparent);
 }
 
 .wf-marker--drop:focus-visible {
@@ -8188,7 +8155,6 @@ body.drag-file-active::after {
   .axis-switcher { justify-content: center; }
   .brand-mark { gap: 4px; }
   .brand-wordmark,
-  .brand-alpha-badge,
   .cmd-trigger > span,
   #aiCopilotBtn > span { display: none; }
   .brand-update-badge {
@@ -9195,22 +9161,8 @@ body.axis-youtube .rytm-ai-drawer {
 }
 
 .yt-talk-title-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
   font-size: 13px;
   font-weight: 600;
-}
-
-.yt-talk-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #9ca3af;
-}
-
-.yt-talk-dot.running {
-  background: #35c759;
 }
 
 .yt-talk-close {

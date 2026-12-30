@@ -79,7 +79,7 @@ const MUSIC_NAV: &[NavGroup] = &[
             NavEntry {
                 id: "nav-music-discover",
                 label: both(Text::Discover),
-                icon: IconName::Sparkles,
+                icon: IconName::DiscAlbum,
                 target: ControlAction::Music(MusicView::Discover),
             },
         ],
@@ -507,7 +507,6 @@ pub fn render(
     let palette = current_palette(app);
     let glass_mode = app.store.config.glass_mode;
     let accent = rgb(palette.accent);
-    let accent2 = rgb(palette.secondary_accent);
     let bg_elevated = rgb(palette.elevated);
     let (_, bg_well, bg_hover) = control_fills(&palette, glass_mode);
     let border = rgb(palette.border);
@@ -770,11 +769,9 @@ pub fn render(
                                         .flex_none()
                                         .justify_center()
                                         .child(
-                                            div().size(px(6.0)).rounded_full().bg(if is_playing {
-                                                accent2
-                                            } else {
-                                                fg_muted
-                                            }),
+                                            icon(IconName::AudioLines).size(px(14.0)).text_color(
+                                                if is_playing { accent } else { fg_muted },
+                                            ),
                                         ),
                                 )
                                 .child(
@@ -864,11 +861,15 @@ pub fn render(
                         .min_w_0()
                         .overflow_hidden()
                         .child(
-                            icon(IconName::Zap)
-                                .size(px(GLYPH))
-                                .mr(px(GLYPH_GAP - space::XS))
-                                .flex_shrink_0()
-                                .text_color(badge.accent_color),
+                            icon(if can_jump {
+                                IconName::FastForward
+                            } else {
+                                IconName::AudioWaveform
+                            })
+                            .size(px(GLYPH))
+                            .mr(px(GLYPH_GAP - space::XS))
+                            .flex_shrink_0()
+                            .text_color(badge.accent_color),
                         )
                         .when_some(badge.bpm_label, |row, bpm| {
                             row.child(

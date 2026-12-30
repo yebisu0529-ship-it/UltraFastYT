@@ -2,7 +2,7 @@ use super::{AiUiMessage, AppCx, Drawer, UltraFastApp, run_backend_result, send};
 use crate::{
     components::{
         page::space,
-        parts::{OUTSET, SLIM_COVER, corners},
+        parts::{OUTSET, corners},
     },
     icons::{IconName, icon},
     state::{AppStore, CopilotTab},
@@ -118,10 +118,10 @@ fn glyph(item: LocalizedSample) -> IconName {
             _ => IconName::ListMusic,
         },
         Group::Playback if item.id.starts_with("sleep_") => IconName::Timer,
-        Group::Playback if item.id.starts_with("rate_") => IconName::Zap,
+        Group::Playback if item.id.starts_with("rate_") => IconName::Gauge,
         Group::Playback => IconName::Repeat,
         Group::Insights => IconName::ChartBar,
-        Group::Discover => IconName::Compass,
+        Group::Discover => IconName::DiscAlbum,
         Group::Video => IconName::Clapperboard,
     }
 }
@@ -466,7 +466,6 @@ pub(super) fn edit_prompt(
 fn highlight(app: &UltraFastApp, item: LocalizedSample, cx: &AppCx<'_>) -> Div {
     let p = app.active_palette();
     let color = rgb(p.accent);
-    let secondary = rgb(p.secondary_accent);
     let snap = &app.store.playback;
     let track = snap
         .current_track
@@ -485,24 +484,6 @@ fn highlight(app: &UltraFastApp, item: LocalizedSample, cx: &AppCx<'_>) -> Div {
         },
         Clone::clone,
     );
-    let bars = div()
-        .flex()
-        .items_center()
-        .gap(px(3.))
-        .flex_shrink_0()
-        .children(
-            [10., 17., 30., 21., 44., 27., 37., 17., 25., 12.]
-                .into_iter()
-                .enumerate()
-                .map(|(i, h)| {
-                    div().rounded_full().w(px(4.)).h(px(h)).bg(if i < 5 {
-                        color
-                    } else {
-                        secondary
-                    }
-                    .alpha(0.88))
-                }),
-        );
     let disabled = busy(&app.store);
     div().flex_shrink_0().pb_2().child(
         div()
@@ -512,15 +493,11 @@ fn highlight(app: &UltraFastApp, item: LocalizedSample, cx: &AppCx<'_>) -> Div {
             .items_center()
             .gap_3()
             .rounded(px(corners(&p).panel))
-            .bg(linear_gradient(
-                118.,
-                linear_color_stop(color.alpha(0.16), 0.),
-                linear_color_stop(secondary.alpha(0.11), 1.),
-            ))
+            .bg(rgb(p.elevated))
+            .border_1()
+            .border_color(rgb(p.border_strong))
             .px_4()
             .py_3()
-            .border_1()
-            .border_color(color.alpha(0.38))
             .child(
                 div()
                     .flex_1()
@@ -540,16 +517,12 @@ fn highlight(app: &UltraFastApp, item: LocalizedSample, cx: &AppCx<'_>) -> Div {
                             ),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(p.secondary_text))
-                            .child(app.store.t(
-                                "Measure locally, then listen for 20 seconds.",
-                                "端末内で解析して、20秒間聴き比べられます。",
-                            )),
+                        div().text_xs().text_color(rgb(p.secondary_text)).child(
+                            app.store
+                                .t("20-second A/B preview", "20秒間 原音と聴き比べ"),
+                        ),
                     ),
             )
-            .child(bars)
             .child(icon(IconName::ChevronRight).small().text_color(color))
             .when(!disabled, |row| {
                 row.cursor_pointer()
@@ -565,8 +538,11 @@ fn busy(store: &AppStore) -> bool {
 
 fn row(app: &UltraFastApp, item: LocalizedSample, cx: &AppCx<'_>) -> Div {
     let p = app.active_palette();
-    let ai = item.prompt.is_some();
-    let hue = rgb(if ai { p.secondary_accent } else { p.accent });
+    let action = if item.prompt.is_some() {
+        IconName::Bot
+    } else {
+        IconName::ChevronRight
+    };
     div()
         .flex()
         .items_center()
@@ -584,15 +560,10 @@ fn row(app: &UltraFastApp, item: LocalizedSample, cx: &AppCx<'_>) -> Div {
                 .px(px(OUTSET))
                 .py(px(space::S))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(SLIM_COVER))
-                        .rounded(px(corners(&p).thumb))
-                        .bg(hue.alpha(0.11))
+                    icon(glyph(item))
+                        .size(px(16.0))
                         .flex_shrink_0()
-                        .child(icon(glyph(item)).small().text_color(hue)),
+                        .text_color(rgb(p.muted_text)),
                 )
                 .child(
                     div()
@@ -617,18 +588,10 @@ fn row(app: &UltraFastApp, item: LocalizedSample, cx: &AppCx<'_>) -> Div {
                                 .child(item.detail),
                         ),
                 )
-                .child(
-                    icon(if ai {
-                        IconName::Sparkles
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .small()
-                    .text_color(hue),
-                )
+                .child(icon(action).small().text_color(rgb(p.muted_text)))
                 .when(!busy(&app.store), |row| {
                     row.cursor_pointer()
-                        .hover(move |e| e.bg(hue.alpha(0.10)))
+                        .hover(move |e| e.bg(rgb(p.hover)))
                         .on_click(cx.listener(move |app, _, _, cx| choose(app, item, cx)))
                 }),
         )
@@ -722,33 +685,19 @@ pub(super) fn render(app: &UltraFastApp, drawer: &Entity<Drawer>, cx: &AppCx<'_>
     for item in rows.iter().copied() {
         let ai = item.prompt.is_some();
         if previous != Some(ai) {
-            let (color, label) = if ai {
-                (
-                    p.secondary_accent,
-                    app.store.t(
-                        "Ask AI  ·  Select to send, or edit first",
-                        "AI に依頼  ·  選んで送信、または先に編集",
-                    ),
-                )
+            let label = if ai {
+                app.store
+                    .t("Ask AI · sends on click", "AI に依頼 · 選ぶと送信")
             } else {
-                (
-                    p.accent,
-                    app.store.t(
-                        "On this device  ·  No AI connection needed",
-                        "端末内  ·  AI 接続なしで使えます",
-                    ),
-                )
+                app.store.t("On this device", "端末内で実行")
             };
             list = list.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
                     .pt(px(space::S))
                     .pb(px(space::XS))
                     .text_xs()
-                    .text_color(rgb(p.secondary_text))
-                    .child(div().rounded_full().size(px(6.)).bg(rgb(color)))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.muted_text))
                     .child(label),
             );
             previous = Some(ai);

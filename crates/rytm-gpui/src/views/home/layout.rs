@@ -6,8 +6,7 @@ use crate::components::page::PageFrame;
 pub(super) const PICKS_WIDTH: f32 = 380.0;
 /// Quick Picks fill their columns from top to bottom.
 pub(super) const PICKS_PER_COLUMN: usize = 4;
-/// Room on every side of the hero cover. The particles around the cover reach this far, so it
-/// stays the same in every window.
+/// The hero keeps the same inset at every window width.
 pub(super) const HERO_PADDING: f32 = 20.0;
 pub(super) const HERO_GAP: f32 = 20.0;
 
