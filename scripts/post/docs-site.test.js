@@ -407,16 +407,17 @@ test('both navigations lead to the same four sections in page order', () => {
   }
 });
 
-test('memory bars match the figures beside them, and playback is not sold as under half of Chrome', () => {
+test('memory bars match the figures beside them, and playback is not sold as half of Chrome', () => {
   const bars = [...html.matchAll(/<div class="bar[^>]*style="--mb: ([\d.]+)(?:; --up-to: ([\d.]+))?">[\s\S]*?<strong[^>]*>([^<]+)</g)];
   assert.equal(bars.length, 3);
   for (const [, from, to, shown] of bars) {
     assert.deepEqual(shown.match(/[\d.]+/g).map(Number), [from, to].filter(Boolean).map(Number));
   }
   const [idle, playing, chrome] = bars.map(([, from]) => Number(from));
-  assert.ok(idle < chrome * 0.4 && playing > chrome * 0.5 && playing < chrome * 0.55);
+  assert.ok(idle < chrome * 0.4 && playing > chrome * 0.5 && playing < chrome * 0.65);
   for (const text of [html, ...Object.values(words.ja), ...Object.values(words.en)]) {
     assert.doesNotMatch(text, /半分(?:以下|未満)|(?:under|below|less than) half/i);
+    assert.doesNotMatch(text, /約半分|roughly half/i);
   }
 });
 
@@ -500,5 +501,5 @@ test('URL parameters select allowlisted axis and screen and reject untrusted val
   const rejected = boot('?axis=evil&shot=__proto__');
   assert.equal(rejected.root.dataset.mode, 'music');
   assert.equal(rejected.galleryImage.src, 'assets/screen-stage.png');
-  assert.equal(boot('').galleryImage.src, 'assets/screen-eq.png');
+  assert.equal(boot('').galleryImage.src, 'assets/screen-copilot.png');
 });

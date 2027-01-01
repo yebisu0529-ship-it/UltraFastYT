@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -20,19 +21,31 @@ FILM_ROOT = Path('M:/ufyt-film')
 sys.path.insert(0, str(FILM_ROOT / 'stage'))
 import film  # noqa: E402
 
-EN_DEMO_LRC = """[00:00.00]Postmarked after midnight on a blue line train
-[00:08.50]Ink still wet beneath the station awning rain
-[00:17.00]Every corner lantern hums a slower tune
-[00:25.50]Folding paper shadows down by Paper Moon
-[00:34.00]Keep the tape rolling past the harbor bend
-[00:41.00]Where the quiet chorus opens up again
-[00:49.50]No neon static, no crowded browser tab
-[00:58.00]Just wood and wire glowing in the listening lab
-[01:06.50]Turn the dial gently till the low end breathes
-[01:15.00]Letters drift like headlights through the autumn leaves
-[01:23.50]Hold the frame a second, watch the skyline clear
-[01:32.00]Same beat, wider window, everything is here
+EN_DEMO_LRC = """[00:00.00]Postmarked after midnight on a northbound train
+[00:07.50]Ink still wet beneath the station awning rain
+[00:15.00]Every corner lantern keeps a slower pace
+[00:22.50]Folding paper shadows down by Paper Moon
+[00:30.00]Ticket stubs and coffee in the window light
+[00:37.50]Counting passing bridges through the harbor night
+[00:41.50]Keep the tape rolling past the harbor bend
+[00:49.00]Let the streetlights blur until the morning comes
+[00:56.50]Coins beside the doorway, static on the dial
+[01:04.00]Footsteps down the alley quiet for a while
+[01:11.50]Letters drift like headlights through the autumn trees
+[01:19.00]Fold the map away and listen to the breeze
 """
+
+EN_VIDEO_OVERRIDES = {
+    'tsuzukikara': ('Todaimoto - Tsuzukikara (Official Video)', '2.1M views', '3 weeks ago'),
+    'vLive000001': ('Todaimoto - Last Train Window (Live)', '310K views', '1 month ago'),
+    'vRain000001': ('Rain on the Window 3 Hours | Ambient', '960K views', '5 months ago'),
+    'vEgg0000001': ('Late-Night Egg Sandwich in a Small Kitchen', '1.8M views', '2 weeks ago'),
+    'vTrain00001': ('First Train by the Sea, 90 Minutes [4K]', '120K views', '4 days ago'),
+    'vCode000001': ('Tiny Music Player in Rust #12: Lyrics', '8.2K views', '1 day ago'),
+    'vFire000001': ('Solo Camp, Just the Campfire', '470K views', '8 months ago'),
+    'vRecord0001': ('Bringing a Dead Turntable Back to Life', '730K views', '3 months ago'),
+    'vLoud000001': ('Loudness Explained in 10 Minutes', '220K views', '6 days ago'),
+}
 
 JA_QUEUE_IDS = [
     'paperMoon00',
@@ -140,8 +153,11 @@ def start_temp_server(tmp_dir):
     src = src.replace(
         'self.pages = {x["id"]:x for x in self.items if "seconds" not in x}',
         'self.pages = {x["id"]:x for x in self.items if "seconds" not in x}\n'
-        '        self.tracks["paperMoon00"].update(seconds=139, video="tsuzukikara", plays="48K views", likes="3.2K", age="3 weeks ago")\n'
-        '        self.channels["UCfilmMarblepost00000003"]["subscribers"] = "129K subscribers"',
+        '        self.tracks["paperMoon00"].update(seconds=139, audio="tsuzukikara", video="tsuzukikara", plays="48K views", likes="3.2K", age="3 weeks ago")\n'
+        '        self.channels["UCfilmMarblepost00000003"]["subscribers"] = "129K subscribers"\n'
+        f'        for _vid, (_t, _vw, _ag) in {EN_VIDEO_OVERRIDES!r}.items():\n'
+        '            if _vid in self.videos:\n'
+        '                self.videos[_vid].update(title=_t, views=_vw, age=_ag)',
     )
     src = src.replace(
         'CACHE = HERE / "cache"',
@@ -276,11 +292,105 @@ def capture_locale(tag, locale, main_id, queue_ids, seek_s, save_stage, save_cin
         p.stop()
 
 
+def dedupe_home_db(db_path):
+    """Remove duplicate-album tracks from the TEMP copy of library.db so Home shows 6 distinct covers."""
+    dupes = ('shudenMado0', 'rokujoUmi00', 'tadaimaRen0', 'hanbunYoru0', 'kageOkuri00', 'nijiRecipe0', 'butter00000', 'vLive000001')
+    con = sqlite3.connect(db_path)
+    try:
+        con.executemany('DELETE FROM play_history WHERE track_id = ?', [(t,) for t in dupes])
+        con.commit()
+    finally:
+        con.close()
+
+
+def capture_ja_studio():
+    w, h, scale = 1536, 864, 2.0
+    p = film.Player('docs-r3-ja', scale=scale, args=('--no-tray',))
+    p.data.mkdir(parents=True, exist_ok=True)
+    for f in p.data.glob('library.db*'):
+        f.unlink()
+    for f in Path('M:/ufyt-film/stage/base/rytm-portable').glob('library.db*'):
+        shutil.copy2(f, p.data / f.name)
+    dedupe_home_db(p.data / 'library.db')
+    base_cfg = film.CONFIG
+    film.CONFIG = (
+        base_cfg
+        .replace('auto_headroom = false', 'auto_headroom = true')
+        .replace('waveform_fx_mode = "dynamic"', 'waveform_fx_mode = "off"')
+        .replace('\n[eq]\n', '\nalbum_art_adaptive_tint = false\n\n[eq]\n')
+        + 'enabled = true\n'
+        + 'preset = "Bass Boost"\n'
+        + 'bands_db = [6.0, 5.0, 3.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]\n'
+        + 'loudness_norm = true\n'
+        + 'true_peak_limiter = true\n'
+        + '\n[stage]\nvisualizer = "off"\n'
+    )
+    try:
+        p.prepare('')
+    finally:
+        film.CONFIG = base_cfg
+
+    rect = (film.SCREEN[0], film.SCREEN[1], round(w * scale), round(h * scale))
+    p.start(rect=rect)
+    try:
+        ds = p.api('GET', '/api/audio/devices')['devices']
+        dev = next((d['id'] for d in ds if d['name'].startswith('CABLE Input')), ds[0]['id'])
+        p.api('POST', '/api/audio/output', {'device_id': dev, 'exclusive': False})
+        p.api('POST', '/api/player/volume', {'volume': 0.8, 'muted': False})
+        p.api('PUT', '/api/player/autoplay', {'on': False})
+        tracks = find_tracks_map(p)
+        p.api('DELETE', '/api/player/queue')
+        queue_tracks = [tracks['tsuzukikara']] + [tracks[qid] for qid in JA_QUEUE_IDS]
+        p.api('POST', '/api/player/queue', {
+            'tracks': queue_tracks,
+            'play_now': True,
+            'start_index': 0,
+            'shuffle': False,
+        })
+        wait_playing(p)
+        p.api('POST', '/api/player/seek', {'position_ms': 43000})
+
+        # Home (distinct covers)
+        p.api('POST', '/api/ui/command', {'type': 'navigate', 'view': 'home', 'axis': 'music'})
+        time.sleep(2.2)
+        home = clean_chrome(p.picture().resize((w, h), Image.Resampling.LANCZOS))
+        home.save(OUT / 'screen-home.png', 'PNG', optimize=True)
+        print(f'Saved {OUT / "screen-home.png"} ({(OUT / "screen-home.png").stat().st_size} bytes)')
+
+        # Copilot drawer over Home
+        p.key('J', mods='ctrl')
+        time.sleep(1.5)
+        cop = clean_chrome(p.picture().resize((w, h), Image.Resampling.LANCZOS))
+        cop.save(OUT / 'screen-copilot.png', 'PNG', optimize=True)
+        print(f'Saved {OUT / "screen-copilot.png"} ({(OUT / "screen-copilot.png").stat().st_size} bytes)')
+
+        # Close Copilot, open EQ Studio with auto_headroom ON (no warning)
+        p.key('Escape')
+        time.sleep(0.6)
+        p.api('POST', '/api/player/eq', {
+            'enabled': True,
+            'preset': 'Bass Boost',
+            'bands_db': [6.0, 5.0, 3.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            'loudness_norm': True,
+            'crossfade_secs': 0.0,
+            'bass_boost': 0.0,
+            'true_peak_limiter': True,
+            'auto_headroom': True,
+        })
+        p.key('E')
+        time.sleep(1.6)
+        eq = clean_chrome(p.picture().resize((w, h), Image.Resampling.LANCZOS))
+        eq.save(OUT / 'screen-eq.png', 'PNG', optimize=True)
+        print(f'Saved {OUT / "screen-eq.png"} ({(OUT / "screen-eq.png").stat().st_size} bytes)')
+    finally:
+        p.stop()
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else 'all'
     if mode in ('all', 'ja_cinema'):
         build_ja_cinema()
-    if mode in ('all', 'capture', 'en_capture'):
+    if mode in ('all', 'capture', 'en_capture', 'r3_capture'):
         tmp_dir = Path(tempfile.mkdtemp(prefix='ufyt-shot-server-'))
         srv_proc = None
         try:
@@ -292,6 +402,8 @@ def main():
                     'docs-r2-ja', 'ja', 'tsuzukikara', JA_QUEUE_IDS, 43.0,
                     OUT / 'screen-stage.png',
                 )
+            if mode == 'r3_capture':
+                capture_ja_studio()
             capture_locale(
                 'docs-r2-en', 'en', 'paperMoon00', EN_QUEUE_IDS, 43.0,
                 OUT / 'screen-stage-en.webp',
@@ -302,7 +414,7 @@ def main():
                 srv_proc.kill()
                 srv_proc.wait(10)
             shutil.rmtree(tmp_dir, ignore_errors=True)
-            for tag in ('docs-r2-ja', 'docs-r2-en'):
+            for tag in ('docs-r2-ja', 'docs-r2-en', 'docs-r3-ja'):
                 d = FILM_ROOT / 'stage' / tag
                 if d.exists():
                     shutil.rmtree(d, ignore_errors=True)

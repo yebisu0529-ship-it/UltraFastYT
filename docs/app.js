@@ -27,7 +27,7 @@
     },
   });
 
-  const STORAGE = Object.freeze({ lang: 'ultrafastyt_docs_lang', keys: 'ultrafastyt_docs_keys' });
+  const LANG_KEY = 'ultrafastyt_docs_lang';
 
   const PLATFORMS = Object.freeze({
     'win-x64': { os: 'Windows', name: 'Windows x64', triple: 'windows-x86_64', altArch: 'x86_64-pc-windows-msvc', ext: 'zip', install: 'powershell' },
@@ -66,12 +66,12 @@
     home: { src: 'assets/screen-home.png', alt: 'galHomeAlt', text: 'galHomeDesc' },
   });
 
-  // The hero and the V demo show the player already. EQ Studio is the real screen behind the demo above.
-  const OPENING_SCREEN = 'eq';
+  // The hero and the V demo show the player, and the EQ demo sits right above. Copilot is the screen not seen yet.
+  const OPENING_SCREEN = 'copilot';
 
   const SNIPPETS = Object.freeze({
     claude: {
-      file: 'claude_desktop_config.json / .cursor/mcp.json',
+      file: 'claude_desktop_config.json /\u00a0.cursor/mcp.json',
       proto: 'MCP stdio · JSON-RPC 2.0',
       note: 'snippetNoteClaude',
       code: `{
@@ -160,32 +160,36 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
       navLabel: 'ページ内の移動',
       langLabel: '言語を切り替える（日本語 / English）',
       navMemory: '軽さ',
-      navHandoff: '4K 切替',
+      navHandoff: '映像切替',
       navSound: '音と EQ',
       navDownload: 'ダウンロード',
       navFeedback: '不具合・要望',
-      heroPlatforms: 'Windows · macOS · Linux 対応ネイティブアプリ · 日本語 / English UI',
+      heroPlatforms: 'Windows · macOS · Linux · 日本語 / English',
       heroTitle: 'YouTube Music を、軽く、いい音で。',
-      heroLead: 'Chrome の約3分の1のメモリで動き、再生中も約半分。10バンド EQ で音を整え、V キーひとつで聴いていた続きから 4K 映像へ切り替わります。',
+      heroLead: '停止時のメモリは Chrome の約3分の1。10バンド EQ で音を整え、V キーで続きから映像へ。非公式のデスクトップアプリです。',
       copyPageUrl: 'PC で開く URL をコピー',
       downloadFor: '{os} 版をダウンロード',
       getFor: '{os} 版を入手',
       platformLabel: '対象の OS を選ぶ',
       portable: 'ポータブル {kind}',
-      allFiles: '全 OS・Music 専用版・SHA-256',
-      trustStart: '解凍してすぐ再生（自動起動の登録なし）。Google ログインも Premium も不要で、ブラウザの Cookie には触れません。',
-      trustVideo: '音楽・歌詞・EQ は単体で動作。映像切替（V）のみ mpv（4K）または FFmpeg（1440p まで）が必要',
-      trustTerms: '無料 · MIT 公開 · 非公式クライアント · 未署名初期アルファ版（初回のみ SmartScreen / Gatekeeper 確認あり）',
-      modeKeyLabel: '4K 映像モード（V キー）',
+      trustStart: '解凍してすぐ再生',
+      trustLogin: 'ログイン / Premium 不要',
+      trustAds: 'アプリ内広告枠なし',
+      trustAccount: '任意の Google ログインで高評価・プレイリスト・履歴が加わります。ブラウザの Cookie には触れません。',
+      trustFree: '無料',
+      trustSource: 'MIT 公開（GitHub Actions ビルド）',
+      trustAlpha: '初期アルファ版',
+      allFiles: '全 OS・映像エンジン・初回起動 ↓',
+      modeKeyLabel: '映像モード（V キー）',
       modeMusic: '音楽',
-      modeCinema: '4K 映像',
+      modeCinema: '映像',
       coverLabel: '紹介動画を音つきで最初から再生',
       demoTitle: '67秒で見る UltraFastYT',
       promoSoundBtn: '音を出して最初から再生',
       promoDisclosure: 'v0.2.4 の実機画面を収録（待ち時間や速度は一部編集）。デモ曲・ジャケット・MV は AI制作、再生数などは架空です。',
       proofLabel: 'v0.2.5 の実測値と音の仕様',
       idleRange: '106〜124 MB',
-      proofMemory: '停止時メモリ（再生中 172 MB / Chrome 停止時 325 MB）',
+      proofMemory: '停止時メモリ（実再生 194 MB / Chrome 停止時 325 MB）',
       startTime: '0.59 秒',
       proofStart: 'v0.2.5 起動中央値（10回・7950X3D）',
       proofSound: '音割れ防止リミッター・排他出力対応',
@@ -194,30 +198,29 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
       methodPc: '測定環境',
       methodPcText: 'Ryzen 9 7950X3D・Windows 11、Working Set の値。Chrome は同じ PC の全プロセス合計（2026年12月）。',
       methodPlaying: '再生中',
-      methodPlayingText: 'PC 内の 48 kHz 音源を再生し、ベースブーストと歌詞画面をオン。',
+      methodPlayingText: 'Nujabes - Feather を HTTPS 再生し、ベースブーストと歌詞画面をオン（194.3 MB）。ローカル 48 kHz 音源時は 172.1 MB。Chrome の同曲ストリーミングは自動再生制限のため未計測。',
       methodStart: '起動',
       methodStartText: 'ウィンドウが見えるまで 0.59 秒。一度起動したあとに10回測った中央値（0.34〜0.86 秒）。',
       meterTitle: 'メモリ使用量（v0.2.5 実測）',
       meterPickLabel: '停止時のライブラリ',
       meterFresh: '入れたばかり',
       meterLibrary: '再生履歴 1,808件',
-      meterAlt: 'メモリの比較。UltraFastYT は停止時 106.4 から 124.0 MB、再生中 172.1 MB。Chrome の YouTube Music は停止時 325 から 352 MB',
-      meterHalf: 'Chrome 停止時の半分（162.5 MB）',
+      meterAlt: 'メモリの比較。UltraFastYT は停止時 106.4 から 124.0 MB、YouTube Music の実再生中 194.3 MB。Chrome の YouTube Music は停止時 325 から 352 MB',
       meterIdle: 'UltraFastYT 停止時',
       meterIdleNote: 'v0.2.5・ホーム画面',
       meterPlaying: 'UltraFastYT 再生中',
-      meterPlayingNote: '48 kHz + 10バンド EQ + 歌詞',
+      meterPlayingNote: '実 YouTube Music 再生 + 10バンド EQ + 歌詞',
       meterChrome: 'Chrome の YouTube Music',
       meterChromeNote: '停止時・1タブ・拡張機能なし',
       chromeRange: '325〜352 MB',
-      handoffTitle: 'どこで押しても、そこから映像。',
+      handoffTitle: '聴いている途中で V。続きから映像へ。',
       handoffBody: '曲の好きなところで V を押すと、同じ曲の映像に切り替わります。波形を動かして、切り替える場所を選んでみてください。',
       carryState: '再生位置、キュー、A-B リピートを引き継ぎ',
       carryBack: 'Shift+M で、いつでも音楽の画面へ',
       carryShorts: 'Shorts は既定で非表示',
-      carryEngine: '映像には FFmpeg か mpv が必要（1行で導入）',
+      carryEngine: '映像には mpv（4K）か FFmpeg（1440p）を追加',
       handoffNote: 'アプリの画面写真を使った再現です。引き継ぎは、ネイティブ音声のまま映像へ切り替わったときに働きます。曲と MV は AI で作ったデモです。',
-      tapeKeyLabel: '音楽と 4K 映像を切り替える（V キー）',
+      tapeKeyLabel: '音楽と映像を切り替える（V キー）',
       tapeLabel: 'V を押す位置',
       tapeValue: '{time} から映像',
       soundTitle: '低音を上げても、音が割れない。',
@@ -289,29 +292,34 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
       keyPalette: '曲や操作を検索',
       keyLyrics: '歌詞の画面',
       keyEq: 'EQ スタジオ',
-      keysSwitch: 'このページでも V・L・E が使えます',
       downloadSectionTitle: 'ダウンロード',
-      releaseStatus: '{date} 公開 · 初期アルファ版',
-      filesTitle: '解凍してすぐ使えるポータブル版 · 推奨',
+      releaseStatus: '{date} 公開',
+      filesTitle: '解凍してすぐ使えるポータブル版',
       colPlatform: 'OS',
-      colFullArchive: 'Full（音楽 + 4K 映像）',
-      colMusicOnly: 'Music 専用（映像の機能なし）',
-      fileFull: '{name} (.{ext})',
-      fileMusicOnly: 'Music 専用 (.{ext})',
+      colFullArchive: '推奨ダウンロード（Full: 音楽 + 映像）',
+      otherBuilds: 'Music 専用版・SHA-256 検証コマンド',
+      musicOnlyTitle: 'Music 専用版（映像の機能なし）',
       verifyTitle: 'SHA-256 で確かめる',
       viewAllReleases: '過去のリリース',
-      openTitle: '開き方と、初回の確認画面',
-      openText: '解凍して、次のファイルを開くだけ。未署名のため、初回のみ SmartScreen / Gatekeeper の確認が出ます。',
-      videoTitle: '4K 映像を使うなら、1行だけ追加',
-      videoText: 'mpv なら 4K、FFmpeg なら 1440p まで再生できます。入れたらアプリを開き直してください。音楽だけなら不要です。',
-      signInTitle: 'ログインも Premium も不要',
-      signInText: 'Google ログインは任意です。使うと、高評価・プレイリスト・履歴が加わります。',
+      openTitle: '初回の開き方',
+      openText: '解凍したフォルダーから開きます。未署名のため、初回だけ OS の確認が出ます。',
+      openWin: 'SmartScreen の「詳細情報」→「実行」',
+      openMac: '「プライバシーとセキュリティ」→「このまま開く」',
+      openLinux: '実行権限を付けてから開く',
+      videoTitle: '映像切替（V）の追加エンジン',
+      videoText: '音楽・歌詞・EQ だけなら不要。入れたあとはアプリを開き直してください。',
+      video1440: '最大 1440p',
+      video2160: '最大 4K',
+      videoWinNote: '4K は libmpv-2.dll を exe 横に配置',
+      privacyTitle: '公開ビルドとプライバシー',
+      buildText: 'MIT のソースを公開の GitHub Actions でビルドし、SHA256SUMS.txt を添えています。',
+      buildLink: 'ビルド手順を見る',
       adsTitle: '広告',
-      adsText: 'アプリに広告枠はありません',
+      adsText: 'アプリ独自の広告枠なし（SponsorBlock 対応）',
       cookieTitle: 'Cookie',
       cookieText: 'ブラウザの Cookie には触れません',
-      buildTitle: 'ビルド',
-      buildText: 'MIT の公開ソースから GitHub Actions で作成',
+      signInTitle: 'ログイン',
+      signInText: '任意。高評価・プレイリスト・履歴が加わります',
       quickInstallTitle: 'コマンドラインで入れる（PowerShell / curl / Cargo）',
       installTabsLabel: 'インストール方法',
       installMusicOnly: 'Music 専用版にする',
@@ -341,17 +349,17 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
       alphaSectionTitle: 'アルファ版の状態',
       alphaSectionLead: '動くところと、まだのところを、そのまま書いておきます。',
       alphaNowTitle: 'いま使える',
-      alphaNow1: 'YouTube Music のネイティブ再生と、似た曲の自動再生',
-      alphaNow2: '4K 同期の YouTube Cinema。V で映像、Shift+M で音楽',
+      alphaNow1: 'ネイティブ再生と、似た曲の自動再生',
+      alphaNow2: 'V で映像、Shift+M で音楽。続きから切り替え',
       alphaNow3: 'SHA-256 を確かめてからの自己更新',
       alphaWipTitle: '直している途中',
       alphaWip1: 'OS、DAC、出力デバイスごとの細かな不具合',
-      alphaWip2: '画面の配置、ショートカット、日本語と英語の表現',
-      alphaReviewed: '外部レビューで届いた報告（#1〜#4）は対応済み',
+      alphaWip2: '画面の配置、ショートカット、日英の表現',
       alphaCaveatTitle: '先に知っておいてほしいこと',
-      alphaCaveat1: '更新で、設定や CLI、MCP の仕様が変わることがあります',
-      alphaCaveat2: '配布ファイルは未署名です。初回に OS の確認画面が出ます',
+      alphaCaveat1: '設定や CLI、MCP の仕様は変わることがあります',
+      alphaCaveat2: '未署名のため、初回に OS の確認が出ます',
       feedbackTitle: '不具合の報告と要望',
+      feedbackDrawer: 'GitHub アカウントなしで不具合・要望を送る（公開 Issues に登録）',
       feedbackPrivacyNote: 'GitHub アカウントなしで送れます。内容は公開の GitHub Issues に登録され、修正時に AI も参照します。本名や連絡先などの個人情報は書かないでください。',
       feedbackKind: '種類',
       feedbackBug: '不具合',
@@ -371,7 +379,7 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
       feedbackFull: '現在、受付上限に達しています。時間をおいて再度お試しください。',
       feedbackTooShort: '内容は空白を除いて5文字以上で入力してください。',
       feedbackError: '送信を確認できませんでした。GitHub Issues に掲載されていなければ、再度お試しください。',
-      closingTitle: '今すぐ無料で試す',
+      closingTitle: 'いつもの曲を、軽いデスクトップで。',
       closingBody: '解凍して開くだけ。ログインも、インストールもいりません。',
       closingSource: 'MIT のソースと全リリースを GitHub で見る',
       footerLabel: 'フッターのリンク',
@@ -379,38 +387,42 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
       footerContributors: '外部レビュー・不具合報告',
     },
     en: {
-      pageTitle: 'UltraFastYT · YouTube Music, native and featherweight',
+      pageTitle: 'UltraFastYT · YouTube Music, light and hi-fi',
       skipToMain: 'Skip to main content',
       homeLabel: 'UltraFastYT home',
       navLabel: 'On this page',
       langLabel: 'Switch language (日本語 / English)',
       navMemory: 'Memory',
-      navHandoff: '4K switch',
+      navHandoff: 'Video switch',
       navSound: 'Sound & EQ',
       navDownload: 'Download',
       navFeedback: 'Feedback',
-      heroPlatforms: 'Native desktop app · Windows · macOS · Linux · English and Japanese UI',
-      heroTitle: 'YouTube Music, native and featherweight.',
-      heroLead: 'Runs on about a third of Chrome\'s idle memory, and roughly half while playing. Shape sound with a 10-band EQ, then press V to carry the same song straight into 4K video.',
+      heroPlatforms: 'Windows · macOS · Linux · English / 日本語',
+      heroTitle: 'YouTube Music, light and hi-fi.',
+      heroLead: 'Idle memory is about a third of Chrome\'s. Shape the sound with a 10-band EQ, then press V to carry on in the video. An unofficial desktop app for YouTube Music.',
       copyPageUrl: 'Copy link for your PC',
       downloadFor: 'Download for {os}',
       getFor: 'Get for {os}',
       platformLabel: 'Choose an operating system',
       portable: 'Portable {kind}',
-      allFiles: 'All systems, Music-Only edition, SHA-256',
-      trustStart: 'Unzip and play right away (no autostart added). No Google sign-in or Premium needed, and browser cookies stay untouched.',
-      trustVideo: 'Music, lyrics, and EQ work out of the box. Video switch (V) needs mpv (4K) or FFmpeg (up to 1440p)',
-      trustTerms: 'Free · MIT open source · Unofficial client · Unsigned early alpha (SmartScreen / Gatekeeper prompt on first run)',
-      modeKeyLabel: '4K video mode (V key)',
+      trustStart: 'Unzip and play',
+      trustLogin: 'No sign-in or Premium',
+      trustAds: 'No app ad slots',
+      trustAccount: 'Optional Google sign-in adds your likes, playlists and history. Browser cookies stay untouched.',
+      trustFree: 'Free',
+      trustSource: 'MIT source, built by GitHub Actions',
+      trustAlpha: 'Early alpha',
+      allFiles: 'All systems, video engine, first launch ↓',
+      modeKeyLabel: 'Video mode (V key)',
       modeMusic: 'Music',
-      modeCinema: '4K video',
+      modeCinema: 'Video',
       coverLabel: 'Play the film from the start with sound',
       demoTitle: 'UltraFastYT in 67 seconds',
       promoSoundBtn: 'Play from start with sound',
       promoDisclosure: 'Recorded on the v0.2.4 desktop app with edited waits and speeds. Demo songs, cover art and MV are AI-made, and play counts are fictional.',
       proofLabel: 'v0.2.5 measurements and audio specs',
       idleRange: '106 to 124 MB',
-      proofMemory: 'Idle RAM (172 MB playing vs Chrome 325 MB idle)',
+      proofMemory: 'Idle memory (194 MB streaming / Chrome 325 MB idle)',
       startTime: '0.59 s',
       proofStart: 'v0.2.5 startup median (10 runs, 7950X3D)',
       proofSound: 'True-Peak limiter & exclusive output',
@@ -419,30 +431,29 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
       methodPc: 'Test PC',
       methodPcText: 'Ryzen 9 7950X3D, Windows 11, working set. Chrome on the same PC, all processes added up (December 2026).',
       methodPlaying: 'Playing',
-      methodPlayingText: 'A local 48 kHz track with Bass Boost and the lyrics screen on.',
+      methodPlayingText: 'Nujabes - Feather over HTTPS, with Bass Boost and the lyrics screen on (194.3 MB). A local 48 kHz file: 172.1 MB. Not measured in Chrome, where autoplay limits kept the song paused.',
       methodStart: 'Startup',
       methodStartText: '0.59 s until the window is visible. Median of 10 runs after one warm-up (0.34 to 0.86 s).',
       meterTitle: 'Memory in use (v0.2.5, measured)',
       meterPickLabel: 'Library while idle',
       meterFresh: 'Fresh install',
       meterLibrary: '1,808 plays in history',
-      meterAlt: 'Memory compared. UltraFastYT uses 106.4 to 124.0 MB idle and 172.1 MB playing. YouTube Music in Chrome uses 325 to 352 MB idle',
-      meterHalf: 'Half of idle Chrome (162.5 MB)',
+      meterAlt: 'Memory compared. UltraFastYT uses 106.4 to 124.0 MB idle and 194.3 MB while streaming YouTube Music. YouTube Music in Chrome uses 325 to 352 MB idle',
       meterIdle: 'UltraFastYT, idle',
       meterIdleNote: 'v0.2.5, Home screen',
       meterPlaying: 'UltraFastYT, playing',
-      meterPlayingNote: '48 kHz + 10-band EQ + lyrics',
+      meterPlayingNote: 'Real YouTube Music stream + 10-band EQ + lyrics',
       meterChrome: 'YouTube Music in Chrome',
       meterChromeNote: 'Idle, one tab, no extensions',
       chromeRange: '325 to 352 MB',
-      handoffTitle: 'Press V anywhere. Video starts there.',
+      handoffTitle: 'Press V mid-song. Video picks up right there.',
       handoffBody: 'Press V at any point in a song, and the app carries on in its video. Drag the waveform to pick the moment.',
       carryState: 'Position, queue and A-B repeat carry over',
       carryBack: 'Shift+M takes you back to music anytime',
       carryShorts: 'Shorts stay hidden by default',
-      carryEngine: 'Video needs FFmpeg or mpv (one line to install)',
+      carryEngine: 'Video needs mpv (up to 4K) or FFmpeg (up to 1440p)',
       handoffNote: 'Re-created with real app screenshots. Carry-over works when the native audio stream continues. Songs and video are AI-made.',
-      tapeKeyLabel: 'Switch between music and 4K video (V key)',
+      tapeKeyLabel: 'Switch between music and video (V key)',
       tapeLabel: 'Where to press V',
       tapeValue: 'Video from {time}',
       soundTitle: 'Turn up the bass without clipping.',
@@ -514,29 +525,34 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
       keyPalette: 'Search everything',
       keyLyrics: 'Lyrics screen',
       keyEq: 'EQ Studio',
-      keysSwitch: 'V, L and E work on this page too',
       downloadSectionTitle: 'Download',
-      releaseStatus: 'released {date} · early alpha',
-      filesTitle: 'Portable, ready once unzipped · recommended',
+      releaseStatus: 'Released {date}',
+      filesTitle: 'Portable, ready once unzipped',
       colPlatform: 'System',
-      colFullArchive: 'Full (music + 4K video)',
-      colMusicOnly: 'Music-Only (no video features)',
-      fileFull: '{name} (.{ext})',
-      fileMusicOnly: 'Music-Only (.{ext})',
+      colFullArchive: 'Recommended download (Full: music + video)',
+      otherBuilds: 'Music-Only edition & SHA-256 verification',
+      musicOnlyTitle: 'Music-Only edition (no video features)',
       verifyTitle: 'Check the SHA-256',
       viewAllReleases: 'Earlier releases',
       openTitle: 'Opening it the first time',
-      openText: 'Unzip, then open this file. It is unsigned, so SmartScreen / Gatekeeper asks on the first run.',
-      videoTitle: 'One extra line for 4K video',
-      videoText: 'mpv plays up to 4K; FFmpeg plays up to 1440p. Restart the app after installing. Music needs neither.',
-      signInTitle: 'No sign-in, no Premium',
-      signInText: 'Google sign-in is optional. It adds your likes, playlists and history.',
+      openText: 'Open it from the unzipped folder. It is unsigned, so your OS asks once.',
+      openWin: 'On SmartScreen: More info, then Run anyway',
+      openMac: 'Privacy & Security, then Open Anyway',
+      openLinux: 'Make it executable, then open it',
+      videoTitle: 'Optional video engine (V key)',
+      videoText: 'Not needed for music, lyrics, or EQ. Restart the app after installing.',
+      video1440: 'Max 1440p',
+      video2160: 'Max 4K',
+      videoWinNote: 'For 4K, put libmpv-2.dll next to the exe',
+      privacyTitle: 'Verifiable build & privacy',
+      buildText: 'MIT source, built by public GitHub Actions and shipped with SHA256SUMS.txt.',
+      buildLink: 'See the build steps',
       adsTitle: 'Ads',
-      adsText: 'The app has no ad slots',
+      adsText: 'No app ad slots (SponsorBlock supported)',
       cookieTitle: 'Cookies',
       cookieText: 'Your browser cookies stay untouched',
-      buildTitle: 'Build',
-      buildText: 'Public MIT source, built by GitHub Actions',
+      signInTitle: 'Sign-in',
+      signInText: 'Optional. Adds likes, playlists and history',
       quickInstallTitle: 'Install from the command line (PowerShell / curl / Cargo)',
       installTabsLabel: 'Install method',
       installMusicOnly: 'Music-Only edition',
@@ -566,17 +582,17 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
       alphaSectionTitle: 'State of the alpha',
       alphaSectionLead: 'Here is what works, and what does not yet.',
       alphaNowTitle: 'Works today',
-      alphaNow1: 'Native YouTube Music playback, with similar songs to follow',
-      alphaNow2: '4K synced YouTube Cinema. V for video, Shift+M for music',
+      alphaNow1: 'Native playback, with similar songs to follow',
+      alphaNow2: 'V for video, Shift+M back to the music',
       alphaNow3: 'Self-update that checks SHA-256 first',
       alphaWipTitle: 'Being fixed',
       alphaWip1: 'Small faults tied to one OS, DAC or output device',
-      alphaWip2: 'Page layout, shortcuts, and wording in both languages',
-      alphaReviewed: 'Reports from an outside review (#1 to #4) are resolved',
+      alphaWip2: 'Layout, shortcuts, wording in both languages',
       alphaCaveatTitle: 'Good to know first',
-      alphaCaveat1: 'Settings, CLI flags and MCP tools may change between builds',
-      alphaCaveat2: 'Files are unsigned, so your OS asks on the first run',
+      alphaCaveat1: 'Settings, CLI flags and MCP tools may change',
+      alphaCaveat2: 'Files are unsigned, so your OS asks on first run',
       feedbackTitle: 'Bugs and requests',
+      feedbackDrawer: 'Send a bug or request without a GitHub account (posted to public Issues)',
       feedbackPrivacyNote: 'No GitHub account required. Submissions are posted publicly to GitHub Issues and read with AI assistance during fixes. Do not include names, emails or contact details.',
       feedbackKind: 'Type',
       feedbackBug: 'Bug',
@@ -596,7 +612,7 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
       feedbackFull: 'The submission limit has been reached. Please try again later.',
       feedbackTooShort: 'Please enter at least 5 non-space characters.',
       feedbackError: 'We could not confirm your submission. Check GitHub Issues before trying again.',
-      closingTitle: 'Try it now, free',
+      closingTitle: 'Your music, out of the browser.',
       closingBody: 'Unzip and open. No sign-in, no installer.',
       closingSource: 'MIT source and every release on GitHub',
       footerLabel: 'Footer links',
@@ -624,7 +640,6 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
     screen: initialScreen(),
     snippet: 'claude',
     headless: false,
-    keys: recall(STORAGE.keys) !== 'off',
     feedback: null,
     release: shippedRelease(),
   };
@@ -646,7 +661,7 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
   }
 
   function initialLang() {
-    const asked = [new URLSearchParams(window.location.search).get('lang'), recall(STORAGE.lang)];
+    const asked = [new URLSearchParams(window.location.search).get('lang'), recall(LANG_KEY)];
     return asked.find(lang => lang === 'ja' || lang === 'en') || 'ja';
   }
 
@@ -674,7 +689,8 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
   }
 
   // Every space in Japanese text is a place to break the line, and so is every hyphen in English.
-  // This keeps a number with its unit, a Latin word with its particle or noun, and "10-band" whole.
+  // This keeps a number with its unit, a Latin word with its particle or noun, and "10-band" whole,
+  // and no line ends on the mark between two items or on the first word of an English sentence.
   function glue(text) {
     return text
       .replace(/(\d) (?=(?:[kM]?Hz|MB|dB|dBTP|s|秒|項目)(?![a-z]))/g, '$1\u00a0')
@@ -682,7 +698,11 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
       .replace(/([\w)]) (?=[ぁ-ん])/g, '$1\u00a0')
       .replace(/\b(\w{1,3}) (?=[ァ-ヶ一-龠])/g, '$1\u00a0')
       .replace(/（V）/g, '\u2060$&\u2060')
-      .replace(/\b(\w)・(?=\w\b)/g, '$1\u2060・\u2060')
+      .replace(/[・→]/g, '\u2060$&\u2060')
+      .replace(/ \/ /g, '\u00a0/\u00a0')
+      .replace(/ \+ /g, ' +\u00a0')
+      .replace(/([.!?]) ([A-Z]\w*) (?=\w)/g, '$1 $2\u00a0')
+      .replace(/（[^（）]{1,24}）/g, group => group.replace(/ /g, '\u00a0'))
       .replace(/(\d|\b(?:A|SHA|Music|True|sign))-(?=\w)/g, '$1-\u2060');
   }
 
@@ -718,7 +738,7 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
 
   function switchLang() {
     state.lang = state.lang === 'ja' ? 'en' : 'ja';
-    remember(STORAGE.lang, state.lang);
+    remember(LANG_KEY, state.lang);
     syncUrl();
     renderLocale();
   }
@@ -752,20 +772,12 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
     const typing = target => target.closest?.('textarea, select, video, [contenteditable], input:not([type="range"], [type="checkbox"], [type="radio"])');
     const release = () => delete root.dataset.down;
     document.addEventListener('keydown', event => {
-      if (!state.keys || event.repeat || event.ctrlKey || event.metaKey || event.altKey || typing(event.target)) return;
+      if (event.repeat || event.ctrlKey || event.metaKey || event.altKey || typing(event.target)) return;
       if (event.key === 'v') root.dataset.down = '';
       if (Object.hasOwn(shortcuts, event.key)) shortcuts[event.key]();
     });
     document.addEventListener('keyup', release);
     window.addEventListener('blur', release);
-
-    const keys = byId('keysSwitch');
-    if (!keys) return;
-    keys.checked = state.keys;
-    keys.addEventListener('change', () => {
-      state.keys = keys.checked;
-      remember(STORAGE.keys, state.keys ? 'on' : 'off');
-    });
   }
 
   function initTabs(id, onPick) {
@@ -892,12 +904,13 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
 
     for (const row of all('[data-dl-platform]')) {
       const { dlPlatform, dlEdition } = row.dataset;
+      const { name, ext } = PLATFORMS[dlPlatform];
       const listed = resolveDownload(dlPlatform, dlEdition);
       const size = document.createElement('span');
       size.textContent = listed.size;
       row.href = listed.url;
       row.title = listed.name;
-      row.textContent = t(dlEdition === 'musiconly' ? 'fileMusicOnly' : 'fileFull', PLATFORMS[dlPlatform]);
+      row.textContent = `${name} (.${ext})`;
       row.append(' ', size);
     }
     for (const row of all('[data-row-platform]')) row.dataset.on = String(row.dataset.rowPlatform === state.platform);
@@ -1017,10 +1030,10 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
     if (!box) return;
     const range = byId('tapeRange');
     const key = byId('tapeKey');
-    byId('tapeWave').setAttribute('d', [...TAPE.levels].map((level, index) => {
-      const half = 1 + parseInt(level, 36) / 35 * 47;
-      return `M${index + 0.2} ${(50 - half).toFixed(1)}h.6v${(half * 2).toFixed(1)}h-.6z`;
-    }).join(''));
+    // One outline of the song. The stylesheet cuts it into bars that sit on whole pixels at any width.
+    const half = [...TAPE.levels].map(level => 1 + parseInt(level, 36) / 35 * 47);
+    const side = sign => half.map((size, index) => `${index + 0.5} ${(50 + sign * size).toFixed(1)}`);
+    byId('tapeWave').setAttribute('d', `M${[...side(-1), ...side(1).reverse()].join('L')}Z`);
 
     const show = mode => {
       box.dataset.mode = mode;
