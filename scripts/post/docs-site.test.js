@@ -13,14 +13,18 @@ const keys = [...html.matchAll(/data-i18n="([^"]+)"/g)].map(match => match[1]);
 const issues = 'https://github.com/yebisu0529-ship-it/UltraFastYT/issues';
 const downloads = 'https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/';
 const relay = 'https://ultrafastyt-post.studioyebisu.workers.dev/';
+const decode = text => text.replaceAll('&gt;', '>').replaceAll('&lt;', '<').replaceAll('&amp;', '&');
 
 test('site uses current fallbacks and local video assets', () => {
   const version = fs.readFileSync(path.join(root, 'Cargo.toml'), 'utf8').match(/^version = "([^"]+)"/m)[1];
   const dotted = version.replaceAll('.', ',');
   const forbiddenDashes = /[\u2012-\u2015\u2e3a\u2e3b\ufe58]/;
-  assert.doesNotMatch(fs.readFileSync(__filename, 'utf8'), forbiddenDashes);
-  for (const source of [html, app, read('styles.css')]) {
+  const curlyQuotes = /[\u2018\u2019\u201c\u201d]/;
+  for (const source of [fs.readFileSync(__filename, 'utf8'), html, app, read('styles.css')]) {
     assert.doesNotMatch(source, forbiddenDashes);
+    assert.doesNotMatch(source, curlyQuotes);
+  }
+  for (const source of [html, app, read('styles.css')]) {
     assert.doesNotMatch(source, /releaseStatusDot|status-dot|led-indicator|galleryAxisDot|stage-axis-dot/);
   }
   for (const file of ['docs/index.html', 'docs/app.js', 'README.md', 'README.ja.md', 'docs/API_CONTRACT.md', 'scripts/package.ps1']) {
@@ -71,10 +75,10 @@ function element(tagName) {
   };
 }
 
-function mount(status, data, latest = async () => ({ ok: false, status: 403 })) {
+function mount(status, data, latest = async () => ({ ok: false, status: 403 }), extra = {}) {
   const copy = Object.fromEntries(keys.map(key => [key, element('span')]));
   for (const [key, node] of Object.entries(copy)) node.dataset.i18n = key;
-  const nodes = {};
+  const nodes = { ...extra };
   for (const id of ['langToggle', 'promoVideo', 'promoSoundBtn', 'feedbackForm', 'feedbackText',
     'feedbackSetup', 'feedbackSetupGroup', 'feedbackSubmitBtn', 'feedbackStatus', 'platformSelect',
     'primaryDownloadBtn', 'primaryDownloadMeta', 'headerDownloadBtn', 'footerDownloadBtn']) {
@@ -288,7 +292,6 @@ const constant = name => vm.runInNewContext(app.match(new RegExp('const ' + name
 const words = constant('I18N');
 
 test('the page ships the Japanese dictionary as its text and labels', () => {
-  const decode = text => text.replaceAll('&gt;', '>').replaceAll('&lt;', '<').replaceAll('&amp;', '&');
   assert.deepEqual(Object.keys(words.ja), Object.keys(words.en));
   for (const [, key, text] of html.matchAll(/data-i18n="([^"]+)"[^>]*>([^<]*)</g)) {
     assert.equal(decode(text), words.ja[key], key);
@@ -347,6 +350,42 @@ test('installer options exist in the installers', () => {
   }
 });
 
+test('the install command adds no autostart until someone turns the switch off', () => {
+  const tabs = ['powershell', 'unix', 'source'].map(name => Object.assign(element('button'), {
+    id: 'install-' + name, dataset: { tab: name }, getAttribute: () => 'installPanel', setAttribute() {},
+  }));
+  const page = mount(undefined, undefined, undefined, {
+    installTabs: Object.assign(element('div'), { querySelectorAll: () => tabs }),
+    installPanel: Object.assign(element('div'), { setAttribute() {} }),
+    installCommandCode: element('code'),
+    optNoStartup: element('input'),
+    optMusicOnly: element('input'),
+  });
+  const command = () => page.installCommandCode.textContent;
+  const turn = (input, checked) => {
+    input.checked = checked;
+    input.fire('change');
+  };
+  const choose = platform => {
+    page.platformSelect.value = platform;
+    page.platformSelect.fire('change');
+  };
+  assert.match(html, /id="optNoStartup" checked>/);
+  assert.equal(page.optNoStartup.checked, true);
+  assert.match(command(), /install\.ps1'\)\)\) -NoStartup$/);
+  assert.equal(command(), decode(html.match(/<code id="installCommandCode">([^<]+)</)[1]));
+  choose('linux-x64');
+  assert.match(command(), /install\.sh \| bash -s -- --no-startup$/);
+  turn(page.optMusicOnly, true);
+  assert.match(command(), / -s -- --musiconly --no-startup$/);
+  turn(page.optNoStartup, false);
+  assert.match(command(), / -s -- --musiconly$/);
+  turn(page.optMusicOnly, false);
+  assert.match(command(), /install\.sh \| bash$/);
+  choose('win-x64');
+  assert.match(command(), /install\.ps1'\)\)\)$/);
+});
+
 test('the file table links straight to the files of this version without the script', () => {
   const version = repo('Cargo.toml').match(/^version = "([^"]+)"/m)[1];
   const links = [...html.matchAll(/data-dl-edition="(\w+)" title="([^"]+)" href="([^"]+)"/g)];
@@ -356,6 +395,49 @@ test('the file table links straight to the files of this version without the scr
     assert.equal(name.includes('-musiconly.'), edition === 'musiconly', name);
     assert.equal(href, downloads + 'v' + version + '/' + name);
   }
+});
+
+test('both navigations lead to the same four sections in page order', () => {
+  const sections = [...html.matchAll(/<section[^>]* id="([\w-]+)"/g)].map(match => match[1]);
+  for (const name of ['top-nav', 'mob-nav']) {
+    const nav = html.match(new RegExp(`<nav class="${name}"[\\s\\S]*?</nav>`))[0];
+    const targets = [...nav.matchAll(/href="#([\w-]+)"/g)].map(match => match[1]);
+    assert.deepEqual(targets, ['memory', 'handoff', 'sound', 'download'], name);
+    assert.deepEqual(sections.filter(id => targets.includes(id)), targets, name);
+  }
+});
+
+test('memory bars match the figures beside them, and playback is not sold as under half of Chrome', () => {
+  const bars = [...html.matchAll(/<div class="bar[^>]*style="--mb: ([\d.]+)(?:; --up-to: ([\d.]+))?">[\s\S]*?<strong[^>]*>([^<]+)</g)];
+  assert.equal(bars.length, 3);
+  for (const [, from, to, shown] of bars) {
+    assert.deepEqual(shown.match(/[\d.]+/g).map(Number), [from, to].filter(Boolean).map(Number));
+  }
+  const [idle, playing, chrome] = bars.map(([, from]) => Number(from));
+  assert.ok(idle < chrome * 0.4 && playing > chrome * 0.5 && playing < chrome * 0.55);
+  for (const text of [html, ...Object.values(words.ja), ...Object.values(words.en)]) {
+    assert.doesNotMatch(text, /半分(?:以下|未満)|(?:under|below|less than) half/i);
+  }
+});
+
+test('the V demo switches its screen, and dragging the waveform opens the video there', () => {
+  const part = (tagName, dataset = {}) => Object.assign(element(tagName), {
+    dataset, style: { setProperty() {} }, setAttribute(name, value) { this[name] = value; },
+  });
+  const page = mount(undefined, undefined, undefined, {
+    tape: part('div', { mode: 'cinema' }), tapeKey: part('button'), tapeRange: part('input'),
+    tapeWave: part('path'), tapeFrame: part('i'), tapeTime: part('b'),
+  });
+  assert.equal(page.tapeTime.textContent, '0:43');
+  page.tapeKey.fire('click');
+  assert.equal(page.tape.dataset.mode, 'music');
+  assert.equal(page.tapeKey['aria-pressed'], 'false');
+  page.tapeRange.value = 86;
+  page.tapeRange.fire('input');
+  assert.equal(page.tape.dataset.mode, 'cinema');
+  assert.equal(page.tapeTime.textContent, '1:26');
+  page.toggle();
+  assert.equal(page.tapeTime.textContent, '1:26');
 });
 
 test('every asset the page names is in the repository', () => {
@@ -418,4 +500,5 @@ test('URL parameters select allowlisted axis and screen and reject untrusted val
   const rejected = boot('?axis=evil&shot=__proto__');
   assert.equal(rejected.root.dataset.mode, 'music');
   assert.equal(rejected.galleryImage.src, 'assets/screen-stage.png');
+  assert.equal(boot('').galleryImage.src, 'assets/screen-eq.png');
 });

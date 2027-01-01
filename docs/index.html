@@ -4,14 +4,14 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#090a0d">
-  <title>UltraFastYT · YouTube Music を、Chrome の半分以下のメモリで</title>
-  <meta name="description" content="純 Rust と GPU 直接描画で動く、Windows・macOS・Linux 対応の非公式デスクトッププレイヤー。64-bit 10バンド EQ、WASAPI 排他出力、同期歌詞。V キーで、聴いていた続きから 4K 映像へ。無料・MIT の初期アルファ版です。">
+  <meta name="theme-color" content="#08090c">
+  <title>UltraFastYT · YouTube Music を、軽く、いい音で</title>
+  <meta name="description" content="YouTube Music の非公式デスクトップアプリ。停止時のメモリは Chrome の約3分の1（v0.2.5 実測 106〜124 MB）。10バンド EQ で音を整え、V キーひとつで聴いていた続きから 4K 映像へ。Windows・macOS・Linux 対応、無料・MIT 公開の初期アルファ版です。">
   <link rel="canonical" href="https://yebisu0529-ship-it.github.io/UltraFastYT/">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://yebisu0529-ship-it.github.io/UltraFastYT/">
-  <meta property="og:title" content="UltraFastYT · YouTube Music を、Chrome の半分以下のメモリで">
-  <meta property="og:description" content="純 Rust と GPU 直接描画の高音質デスクトッププレイヤー。V キーで、聴いていた続きから 4K 映像へ。Windows・macOS・Linux 対応、無料・MIT（初期アルファ版）。">
+  <meta property="og:title" content="UltraFastYT · YouTube Music を、軽く、いい音で">
+  <meta property="og:description" content="停止時のメモリは Chrome の約3分の1。10バンド EQ で音を整え、V キーひとつで続きから 4K 映像へ。Windows・macOS・Linux 対応、無料・MIT 公開の非公式デスクトップアプリ（初期アルファ版）。">
   <meta property="og:image" content="https://yebisu0529-ship-it.github.io/UltraFastYT/assets/cover.png">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
@@ -40,19 +40,16 @@
 <body>
   <a class="skip" href="#main" data-i18n="skipToMain">メインコンテンツへスキップ</a>
 
-  <header class="top" id="siteHeader">
+  <header class="top">
     <a class="brand" href="#top" aria-label="UltraFastYT ホーム" data-i18n-label="homeLabel">
-      <img src="assets/icon-256.png" alt="" width="28" height="28">
+      <span class="mark"><img src="assets/icon-256.png" alt="" width="28" height="28"></span>
       <span translate="no">UltraFastYT</span>
     </a>
     <nav class="top-nav" aria-label="ページ内の移動" data-i18n-label="navLabel">
       <a href="#memory" data-i18n="navMemory">軽さ</a>
-      <a href="#sound" data-i18n="navSound">音</a>
-      <a href="#handoff" data-i18n="navHandoff">映像切替</a>
-      <a href="#gallery" data-i18n="navGallery">画面</a>
+      <a href="#handoff" data-i18n="navHandoff">4K 切替</a>
+      <a href="#sound" data-i18n="navSound">音と EQ</a>
       <a href="#download" data-i18n="navDownload">ダウンロード</a>
-      <a href="#mcp-cli" data-i18n="navMcpCli">MCP・CLI</a>
-      <a href="#feedback" data-i18n="navFeedback">不具合・要望</a>
     </nav>
     <div class="top-tools">
       <button type="button" class="lang" id="langToggle" aria-label="言語を切り替える（日本語 / English）" data-i18n-label="langLabel">
@@ -70,39 +67,28 @@
 
   <nav class="mob-nav" aria-label="ページ内の移動" data-i18n-label="navLabel">
     <a href="#memory" data-i18n="navMemory">軽さ</a>
-    <a href="#sound" data-i18n="navSound">音</a>
-    <a href="#handoff" data-i18n="navHandoff">映像切替</a>
-    <a href="#gallery" data-i18n="navGallery">画面</a>
+    <a href="#handoff" data-i18n="navHandoff">4K 切替</a>
+    <a href="#sound" data-i18n="navSound">音と EQ</a>
     <a href="#download" data-i18n="navDownload">ダウンロード</a>
-    <a href="#mcp-cli" data-i18n="navMcpCli">MCP・CLI</a>
-    <a href="#feedback" data-i18n="navFeedback">不具合・要望</a>
   </nav>
 
   <main id="main">
     <section class="hero" id="top" aria-labelledby="heroHeading">
       <div class="wrap hero-grid">
         <div class="pitch">
-          <p class="platforms" data-i18n="heroPlatforms">Windows · macOS · Linux 対応ネイティブアプリ</p>
-          <h1 id="heroHeading" data-i18n="heroTitle">YouTube Music を、Chrome の半分以下のメモリで。</h1>
-          <div class="lead">
-            <p data-side="music" data-i18n="leadMusic">純 Rust と GPU 直接描画で軽快に動く高音質デスクトッププレイヤー。64-bit 10バンド EQ と WASAPI 排他出力を備え、V キーひとつで聴いていた続きから 4K 映像へ切り替わります。</p>
-            <p data-side="cinema" data-i18n="leadCinema" hidden>映像モードでは、最大 4K の MV や動画をネイティブ 48 kHz 音声と同期して再生。Shorts は既定で非表示になり、Shift+M でいつでも音楽画面へ戻れます。</p>
-          </div>
+          <p class="platforms" data-i18n="heroPlatforms">Windows · macOS · Linux 対応ネイティブアプリ · 日本語 / English UI</p>
+          <h1 id="heroHeading" data-i18n="heroTitle">YouTube Music を、軽く、いい音で。</h1>
+          <p class="lead" data-i18n="heroLead">Chrome の約3分の1のメモリで動き、再生中も約半分。10バンド EQ で音を整え、V キーひとつで聴いていた続きから 4K 映像へ切り替わります。</p>
 
           <div class="get">
-            <button type="button" class="act get-copy" id="copyPageUrlBtn">
-              <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M8.5 11.5a3 3 0 0 0 4.2 0l3-3a3 3 0 0 0-4.2-4.2l-1 1M11.5 8.5a3 3 0 0 0-4.2 0l-3 3a3 3 0 0 0 4.2 4.2l1-1"/></svg>
-              <span data-i18n="copyPageUrl">PCで開く用にURLをコピー</span>
-            </button>
-            <a class="act get-main" id="primaryDownloadBtn" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/UltraFastYT-v0.2.5-windows-x86_64.zip">
-              <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v9.5M6 9l4 4 4-4M3.5 16.5h13"/></svg>
-              <span class="get-label" id="primaryDownloadLabel">Windows 版をダウンロード</span>
-              <span class="get-meta" id="primaryDownloadMeta">v0.2.5 · zip · 19.9 MB</span>
-            </a>
-            <div class="get-more">
+            <div class="get-split">
+              <a class="act get-main" id="primaryDownloadBtn" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/UltraFastYT-v0.2.5-windows-x86_64.zip">
+                <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v9.5M6 9l4 4 4-4M3.5 16.5h13"/></svg>
+                <span class="get-label" id="primaryDownloadLabel">Windows 版をダウンロード</span>
+                <span class="get-meta" id="primaryDownloadMeta">v0.2.5 · ポータブル ZIP · 19.9 MB</span>
+              </a>
               <label class="get-os">
                 <span class="sr-only" data-i18n="platformLabel">対象の OS を選ぶ</span>
-                <span id="platformName" aria-hidden="true">Windows x64</span>
                 <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 8l4.5 4.5L14.5 8"/></svg>
                 <select id="platformSelect">
                   <option value="win-x64">Windows x64</option>
@@ -111,35 +97,42 @@
                   <option value="linux-x64">Linux x64</option>
                 </select>
               </label>
-              <details class="dl-more" id="dlMore">
-                <summary><span data-i18n="dlMore">Music 専用版・他の OS・SHA-256</span><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 8l4.5 4.5L14.5 8"/></svg></summary>
-                <div class="dl-more-body">
-                  <fieldset class="seg">
-                    <legend class="sr-only" data-i18n="editionLabel">ビルドの種類</legend>
-                    <label><input type="radio" name="edition" value="full" checked><span data-i18n="editionFull">Full（音楽と映像）</span></label>
-                    <label><input type="radio" name="edition" value="musiconly"><span data-i18n="editionMusicOnly">Music 専用（映像なし）</span></label>
-                  </fieldset>
-                  <p data-i18n="editionNote">Music 専用版は、映像エンジンと動画の画面を省いた、音楽だけを聴く方向けの版です。</p>
-                  <a href="#download" data-i18n="otherPlatforms">全 OS のファイルと SHA-256 を見る</a>
-                </div>
-              </details>
+            </div>
+            <div class="get-more">
+              <button type="button" class="act act-quiet get-copy" id="copyPageUrlBtn">
+                <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M8.5 11.5a3 3 0 0 0 4.2 0l3-3a3 3 0 0 0-4.2-4.2l-1 1M11.5 8.5a3 3 0 0 0-4.2 0l-3 3a3 3 0 0 0 4.2 4.2l1-1"/></svg>
+                <span data-i18n="copyPageUrl">PC で開く URL をコピー</span>
+              </button>
+              <a class="get-all" href="#download" data-i18n="allFiles">全 OS・Music 専用版・SHA-256</a>
             </div>
           </div>
 
-          <div class="trust">
-            <p data-i18n="trustStart">Google ログイン不要ですぐ再生。解凍して動くポータブル版（ブラウザの Cookie には触れません）。</p>
-            <p data-i18n="trustTerms">無料 · MIT · 非公式クライアント · 未署名初期アルファ版（初回のみ SmartScreen / Gatekeeper 確認あり）</p>
-          </div>
+          <ul class="trust">
+            <li>
+              <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10.5l4 4 8-9"/></svg>
+              <span data-i18n="trustStart">解凍してすぐ再生（自動起動の登録なし）。Google ログインも Premium も不要で、ブラウザの Cookie には触れません。</span>
+            </li>
+            <li>
+              <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14v10H3zM8.5 8l3.5 2-3.5 2z"/></svg>
+              <span><span data-i18n="trustVideo">音楽・歌詞・EQ は単体で動作。映像切替（V）のみ mpv（4K）または FFmpeg（1440p まで）が必要</span> <span class="commands">(<code>winget install Gyan.FFmpeg</code> / <code>brew install mpv</code>)</span></span>
+            </li>
+            <li>
+              <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.8l6 2.2v4.6c0 3.6-2.4 6.2-6 7.6-3.6-1.4-6-4-6-7.6V5z"/></svg>
+              <span data-i18n="trustTerms">無料 · MIT 公開 · 非公式クライアント · 未署名初期アルファ版（初回のみ SmartScreen / Gatekeeper 確認あり）</span>
+            </li>
+          </ul>
         </div>
 
         <figure class="film" id="demo">
-          <div class="film-top">
-            <button type="button" class="mode" id="modeKey" aria-pressed="false" aria-label="映像モード（V キー）" data-i18n-label="modeKeyLabel">
-              <span class="mode-side" data-i18n="modeMusic">音楽</span>
-              <span class="mode-side"><span data-i18n="modeCinema">4K 映像</span> <kbd>V</kbd></span>
-            </button>
-            <p class="film-langs" data-i18n="uiLangs">日本語 / English UI 対応</p>
-          </div>
+          <button type="button" class="mode" id="modeKey" aria-pressed="false" aria-label="4K 映像モード（V キー）" data-i18n-label="modeKeyLabel">
+            <span class="mode-side" data-i18n="modeMusic">音楽</span>
+            <span class="mode-side"><span data-i18n="modeCinema">4K 映像</span> <kbd>V</kbd></span>
+          </button>
+          <h2 id="demoHeading" data-i18n="demoTitle">67秒で見る UltraFastYT</h2>
+          <button type="button" class="act act-quiet" id="promoSoundBtn">
+            <svg class="play" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 3.8v12.4l10-6.2z"/></svg>
+            <span data-i18n="promoSoundBtn">音を出して最初から再生</span>
+          </button>
           <div class="bay">
             <video
               id="promoVideo"
@@ -155,44 +148,36 @@
               <track kind="captions" src="assets/promo-en.vtt" srclang="en" label="English">
             </video>
             <button type="button" class="cover" id="filmCover" aria-label="紹介動画を音つきで最初から再生" data-i18n-label="coverLabel">
-              <span class="shot">
+              <span class="still still-music">
                 <img data-ui="ja" src="assets/screen-stage.png" alt="" width="1536" height="864" loading="lazy">
-                <img data-ui="en" src="assets/screen-stage-en.webp" alt="" width="1280" height="820" loading="lazy">
+                <img data-ui="en" src="assets/screen-stage-en.webp" alt="" width="1536" height="864" loading="lazy">
               </span>
-              <span class="shot shot-cinema">
+              <span class="still still-cinema">
                 <img data-ui="ja" src="assets/screen-cinema-ja.webp" alt="" width="1536" height="864" loading="lazy">
-                <img data-ui="en" src="assets/screen-cinema-en.webp" alt="" width="1280" height="820" loading="lazy">
+                <img data-ui="en" src="assets/screen-cinema-en.webp" alt="" width="1536" height="864" loading="lazy">
               </span>
             </button>
           </div>
-          <div class="film-foot">
-            <h2 id="demoHeading" data-i18n="demoTitle">67秒で見る UltraFastYT</h2>
-            <button type="button" class="act act-quiet" id="promoSoundBtn">
-              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 3.8v12.4l10-6.2z"/></svg>
-              <span data-i18n="promoSoundBtn">音を出して最初から再生</span>
-            </button>
-          </div>
-          <figcaption data-i18n="promoDisclosure">v0.2.4 の実機画面を収録（待ち時間や速度は一部編集）。デモ曲・ジャケット・MVはAI制作、再生数等は架空です。</figcaption>
+          <figcaption data-i18n="promoDisclosure">v0.2.4 の実機画面を収録（待ち時間や速度は一部編集）。デモ曲・ジャケット・MV は AI制作、再生数などは架空です。</figcaption>
         </figure>
 
-        <ul class="proof" aria-label="実測値と音の仕様" data-i18n-label="proofLabel">
+        <ul class="proof" aria-label="v0.2.5 の実測値と音の仕様" data-i18n-label="proofLabel">
           <li>
             <a href="#memory">
-              <b>51~135 MB</b>
-              <span class="proof-bars" aria-hidden="true"><i></i><small>UltraFastYT</small><i></i><small>Chrome</small></span>
-              <span data-i18n="proofMemory">停止時メモリ（同じ PC の Chrome は 325 MB）</span>
+              <b data-i18n="idleRange">106〜124 MB</b>
+              <span data-i18n="proofMemory">停止時メモリ（再生中 172 MB / Chrome 停止時 325 MB）</span>
             </a>
           </li>
           <li>
             <a href="#memory">
-              <b data-i18n="startTime">0.60 秒</b>
-              <span data-i18n="proofStart">起動時間の中央値（7950X3D・v0.2.0 実測）</span>
+              <b data-i18n="startTime">0.59 秒</b>
+              <span data-i18n="proofStart">v0.2.5 起動中央値（10回・7950X3D）</span>
             </a>
           </li>
           <li>
             <a href="#sound">
-              <b>64-bit EQ</b>
-              <span data-i18n="proofSound">True-Peak 防歪・WASAPI 排他出力</span>
+              <b data-i18n="eqGroupLabel">10バンド EQ</b>
+              <span data-i18n="proofSound">音割れ防止リミッター・排他出力対応</span>
             </a>
           </li>
         </ul>
@@ -202,100 +187,39 @@
     <section id="memory" aria-labelledby="memoryHeading">
       <div class="wrap memory-grid">
         <div class="say">
-          <h2 id="memoryHeading" data-i18n="memoryTitle">曲が多くても、Chrome の半分以下。</h2>
-          <p data-i18n="memoryBody">画面は Web ページではありません。DirectX 11、Metal、Vulkan で GPU に直接描くネイティブアプリです。ライブラリとキャッシュは SQLite（WAL）に保存します。</p>
+          <h2 id="memoryHeading" data-i18n="memoryTitle">Web ページではないから、軽い。</h2>
+          <p data-i18n="memoryBody">純 Rust のネイティブアプリです。画面は DirectX 11 / Metal / Vulkan で GPU に直接描きます。</p>
           <dl class="method">
-            <div><dt data-i18n="methodMemory">メモリの条件</dt><dd data-i18n="methodMemoryText">ホーム画面を開き、再生を止めた状態。Chrome は1タブ・拡張機能なし、全プロセスの合計。同じ Windows PC で 2026年12月に測定。</dd></div>
-            <div><dt data-i18n="methodStart">起動の条件</dt><dd data-i18n="methodStartText">v0.2.0 を 10 回起動した中央値。Ryzen 9 7950X3D で測定。</dd></div>
+            <div><dt data-i18n="methodPc">測定環境</dt><dd data-i18n="methodPcText">Ryzen 9 7950X3D・Windows 11、Working Set の値。Chrome は同じ PC の全プロセス合計（2026年12月）。</dd></div>
+            <div><dt data-i18n="methodPlaying">再生中</dt><dd data-i18n="methodPlayingText">PC 内の 48 kHz 音源を再生し、ベースブーストと歌詞画面をオン。</dd></div>
+            <div><dt data-i18n="methodStart">起動</dt><dd data-i18n="methodStartText">ウィンドウが見えるまで 0.59 秒。一度起動したあとに10回測った中央値（0.34〜0.86 秒）。</dd></div>
           </dl>
         </div>
         <figure class="panel meter" id="meter">
-          <div class="meter-head">
-            <p data-i18n="meterTitle">停止時のメモリ</p>
-            <div class="seg" role="group" aria-label="ライブラリの大きさ" data-i18n-label="meterPickLabel">
-              <button type="button" aria-pressed="false" data-meter="fresh"><span data-i18n="meterFresh">入れたばかり</span> <b>51 MB</b></button>
-              <button type="button" aria-pressed="true" data-meter="library"><span data-i18n="meterLibrary">曲の多いライブラリ</span> <b>135 MB</b></button>
+          <figcaption class="meter-head">
+            <h3 data-i18n="meterTitle">メモリ使用量（v0.2.5 実測）</h3>
+            <div class="seg" role="group" aria-label="停止時のライブラリ" data-i18n-label="meterPickLabel">
+              <button type="button" aria-pressed="false" data-meter="fresh" data-i18n="meterFresh">入れたばかり</button>
+              <button type="button" aria-pressed="true" data-meter="library" data-i18n="meterLibrary">再生履歴 1,808件</button>
             </div>
-          </div>
-          <div class="bars" role="img" aria-label="メモリの比較。UltraFastYT は 51 から 135 MB、Chrome の YouTube Music は 325 から 352 MB" data-i18n-label="meterAlt">
-            <p class="bar bar-ours"><span translate="no">UltraFastYT</span><b id="meterValue">135 MB</b><i></i><small data-i18n="meterHalf">Chrome の半分</small></p>
-            <p class="bar bar-chrome"><span data-i18n="meterChrome">Chrome の YouTube Music</span><b>325~352 MB</b><i></i></p>
-            <p class="bar-scale"><span>0</span><span>100</span><span>200</span><span>300</span><span>400 MB</span></p>
-          </div>
-          <figcaption class="meter-foot">
-            <p><b id="meterShare">Chrome の約 42%</b> <span data-i18n="meterShareNote">325 MB と比べた割合</span></p>
-            <p><b data-i18n="meterStart">起動 0.60 秒</b> <span data-i18n="meterStartNote">中央値</span></p>
           </figcaption>
+          <div class="bars" role="img" aria-label="メモリの比較。UltraFastYT は停止時 106.4 から 124.0 MB、再生中 172.1 MB。Chrome の YouTube Music は停止時 325 から 352 MB" data-i18n-label="meterAlt">
+            <p class="bars-half" data-i18n="meterHalf">Chrome 停止時の半分（162.5 MB）</p>
+            <div class="bar" id="meterIdle" style="--mb: 124">
+              <p><b data-i18n="meterIdle">UltraFastYT 停止時</b><small data-i18n="meterIdleNote">v0.2.5・ホーム画面</small></p>
+              <i></i><strong id="meterIdleValue">124.0 MB</strong>
+            </div>
+            <div class="bar" style="--mb: 172.1">
+              <p><b data-i18n="meterPlaying">UltraFastYT 再生中</b><small data-i18n="meterPlayingNote">48 kHz + 10バンド EQ + 歌詞</small></p>
+              <i></i><strong>172.1 MB</strong>
+            </div>
+            <div class="bar bar-chrome" style="--mb: 325; --up-to: 352">
+              <p><b data-i18n="meterChrome">Chrome の YouTube Music</b><small data-i18n="meterChromeNote">停止時・1タブ・拡張機能なし</small></p>
+              <i></i><strong data-i18n="chromeRange">325〜352 MB</strong>
+            </div>
+            <p class="bars-scale"><span>0</span><span>100</span><span>200</span><span>300</span><span>400 MB</span></p>
+          </div>
         </figure>
-      </div>
-    </section>
-
-    <section id="sound" aria-labelledby="soundHeading">
-      <div class="wrap">
-        <div class="sound-grid">
-          <div class="say">
-            <h2 id="soundHeading" data-i18n="soundTitle">低音を上げても、音が割れない。</h2>
-            <p data-i18n="soundBody">アプリの 10バンド EQ を、ここで試せます。再生して点を上下に動かすと、紹介動画の音声がその場で変わります。</p>
-            <div class="sound-run">
-              <button type="button" class="act" id="eqPlay" aria-pressed="false">
-                <svg viewBox="0 0 20 20" aria-hidden="true"><path class="ico-play" d="M6 3.8v12.4l10-6.2z"/><path class="ico-pause" d="M5.5 4h3v12h-3zM11.5 4h3v12h-3z"/></svg>
-                <span id="eqPlayLabel" data-i18n="eqPlay">EQ を通して再生</span>
-              </button>
-              <label class="flip"><input type="checkbox" role="switch" class="switch" id="eqOn" checked><span data-i18n="eqOn">EQ を効かせる</span></label>
-            </div>
-            <dl class="gains">
-              <div><dt data-i18n="gainBass">音割れしない重低音</dt><dd data-i18n="gainBassText">True-Peak リミッターが -1 dBTP で抑えます。</dd></div>
-              <div><dt data-i18n="gainPhones">ヘッドホンで聴き疲れしにくい</dt><dd data-i18n="gainPhonesText">BS2B クロスフィードが左右の音をなじませます。</dd></div>
-              <div><dt data-i18n="gainMixer">OS のミキサーを回避</dt><dd data-i18n="gainMixerText">設定で WASAPI 排他出力に切り替えられます（Windows）。</dd></div>
-            </dl>
-          </div>
-          <div class="panel eq">
-            <div class="presets" role="group" aria-label="プリセット" data-i18n-label="eqPresetsLabel">
-              <button type="button" data-preset="flat" data-i18n="eqFlat">フラット</button>
-              <button type="button" data-preset="bass" data-i18n="eqBass">ベースブースト</button>
-              <button type="button" data-preset="vocal" data-i18n="eqVocal">ボーカル</button>
-              <button type="button" data-preset="acoustic" data-i18n="eqAcoustic">アコースティック</button>
-              <button type="button" data-preset="electronic" data-i18n="eqElectronic">エレクトロニック</button>
-              <button type="button" data-preset="night" data-i18n="eqNight">ナイトモード</button>
-            </div>
-            <div class="graph" id="eqGraph" role="group" aria-label="10バンド EQ" data-i18n-label="eqGroupLabel">
-              <div class="graph-db" aria-hidden="true"><span>+12</span><span>+6</span><span>0</span><span>-6</span><span>-12 dB</span></div>
-              <canvas id="eqSpectrum" aria-hidden="true"></canvas>
-              <svg class="graph-curve" viewBox="0 0 1000 400" preserveAspectRatio="none" aria-hidden="true">
-                <path class="graph-fill" id="eqFill"/>
-                <path class="graph-line" id="eqLine"/>
-              </svg>
-              <div class="graph-bands" id="eqBands"></div>
-            </div>
-            <p class="eq-note" data-i18n="eqNote">線は実際の周波数特性です。プリセットの値も計算式（RBJ ピーキング、Q 1.1）もアプリと同じです。</p>
-          </div>
-        </div>
-
-        <div class="path" id="features">
-          <div class="path-head">
-            <h3 data-i18n="pathTitle">音の通り道</h3>
-            <p data-i18n="pathBody">48 kHz の曲はリサンプリングをせず、ビット一致で次の段へ渡します。いま何を通っているかは、アプリの中でいつでも確かめられます。</p>
-          </div>
-          <ol class="route">
-            <li><h4>48 kHz Opus</h4><p data-i18n="route1">symphonia と rusty-opus（SIMD）で、その場でデコード</p></li>
-            <li class="route-eq"><h4>64-bit Rubato · 10-Band PEQ</h4><p data-i18n="route2">必要なときだけ変換。EQ には 5 Hz の DC ブロッカー付き</p></li>
-            <li><h4>BS2B · EBU R128</h4><p data-i18n="route3">ヘッドホンの左右をなじませ、音の大きさを LUFS で測る</p></li>
-            <li><h4>-1.0 dBTP FIR</h4><p data-i18n="route4">48 タップ、4 倍で見張る True-Peak リミッターが音割れを防ぐ</p></li>
-            <li><h4>WASAPI Exclusive</h4><p data-i18n="route5">設定で選べる Windows の排他出力。使えないときは Shared に自動で切替</p></li>
-          </ol>
-          <dl class="spec">
-            <div><dt data-i18n="specSpeed">再生速度</dt><dd data-i18n="specSpeedVal">WSOLA。音程はそのまま</dd></div>
-            <div><dt data-i18n="specLoud">音量</dt><dd data-i18n="specLoudVal">LUFS と True-Peak を常時計測</dd></div>
-            <div><dt data-i18n="specVideo">映像</dt><dd data-i18n="specVideoVal">最大 2160p、H.264 / VP9 / AV1。音声と同期（SyncedNative）</dd></div>
-            <div><dt data-i18n="specLyrics">歌詞</dt><dd data-i18n="specLyricsVal">LRCLIB と YouTube Music。0.1 秒ずつ調整、Shift で 0.5 秒</dd></div>
-            <div><dt data-i18n="specChords">コード譜</dt><dd data-i18n="specChordsVal">歌詞のない曲に表示（PC 内で動く解析エンジンを別途導入）</dd></div>
-            <div><dt data-i18n="specSkip">スキップ</dt><dd data-i18n="specSkipVal">SponsorBlock 対応。Shorts は既定で非表示</dd></div>
-            <div><dt data-i18n="specDraw">描画</dt><dd data-i18n="specDrawVal">DirectX 11 / Metal / Vulkan で GPU に直接</dd></div>
-            <div><dt data-i18n="specStore">保存</dt><dd data-i18n="specStoreVal">SQLite WAL とオフラインキャッシュ</dd></div>
-            <div><dt data-i18n="specDesk">OS 連携</dt><dd data-i18n="specDeskVal">メディアキー（SMTC）、トレイ、ミニプレイヤー</dd></div>
-            <div><dt data-i18n="specTheme">見た目</dt><dd data-i18n="specThemeVal">20 テーマ、壁紙、公式 MV のミュート再生</dd></div>
-          </dl>
-        </div>
       </div>
     </section>
 
@@ -303,57 +227,124 @@
       <div class="wrap handoff-grid">
         <div class="say">
           <h2 id="handoffHeading" data-i18n="handoffTitle">どこで押しても、そこから映像。</h2>
-          <p data-i18n="handoffBody">V を曲の好きなところへ動かしてみてください。線の左が音楽の画面、右が同じ曲の映像の画面です。</p>
+          <p data-i18n="handoffBody">曲の好きなところで V を押すと、同じ曲の映像に切り替わります。波形を動かして、切り替える場所を選んでみてください。</p>
           <ul class="carry">
-            <li data-i18n="carryState">再生位置、キュー、A-B リピートをそのまま引き継ぎ</li>
-            <li data-i18n="carryShorts">Shorts は既定で非表示。設定でいつでも戻せます</li>
-            <li data-i18n="carrySponsor">SponsorBlock の区間は自動でスキップ</li>
-            <li data-i18n="carryEngine">映像の再生には libmpv か FFmpeg が別途必要です</li>
+            <li data-i18n="carryState">再生位置、キュー、A-B リピートを引き継ぎ</li>
+            <li data-i18n="carryBack">Shift+M で、いつでも音楽の画面へ</li>
+            <li data-i18n="carryShorts">Shorts は既定で非表示</li>
+            <li><a href="#download" data-i18n="carryEngine">映像には FFmpeg か mpv が必要（1行で導入）</a></li>
           </ul>
-          <p class="tape-time"><b id="tapeTime">0:43</b> <span data-i18n="tapeFrom">から映像</span></p>
+          <p class="fine" data-i18n="handoffNote">アプリの画面写真を使った再現です。引き継ぎは、ネイティブ音声のまま映像へ切り替わったときに働きます。曲と MV は AI で作ったデモです。</p>
         </div>
-        <figure class="tape" id="tape">
-          <div class="tape-stage">
-            <div class="tape-window" aria-hidden="true">
-              <div class="shot">
-                <img data-ui="ja" src="assets/screen-stage.png" alt="" width="1536" height="864" loading="lazy">
-                <img data-ui="en" src="assets/screen-stage-en.webp" alt="" width="1280" height="820" loading="lazy">
-              </div>
-              <div class="shot shot-cinema">
-                <img data-ui="ja" src="assets/screen-cinema-ja.webp" alt="" width="1536" height="864" loading="lazy">
-                <img data-ui="en" src="assets/screen-cinema-en.webp" alt="" width="1280" height="820" loading="lazy">
-                <div class="tape-live"><i class="tape-frame" id="tapeFrame"></i><i class="tape-bar"></i><span class="tape-clock" id="tapeClock"></span></div>
-              </div>
+        <div class="tape" id="tape" data-mode="cinema">
+          <div class="tape-window" aria-hidden="true">
+            <div class="still still-music">
+              <img data-ui="ja" src="assets/screen-stage.png" alt="" width="1536" height="864" loading="lazy">
+              <img data-ui="en" src="assets/screen-stage-en.webp" alt="" width="1536" height="864" loading="lazy">
             </div>
-            <div class="tape-track" aria-hidden="true">
-              <svg viewBox="0 0 278 100" preserveAspectRatio="none"><path id="tapeWave"/></svg>
-              <svg class="tape-heard" viewBox="0 0 278 100" preserveAspectRatio="none"><use href="#tapeWave"/></svg>
+            <div class="still still-cinema">
+              <img data-ui="ja" src="assets/screen-cinema-ja.webp" alt="" width="1536" height="864" loading="lazy">
+              <img data-ui="en" src="assets/screen-cinema-en.webp" alt="" width="1536" height="864" loading="lazy">
+              <i class="tape-frame" id="tapeFrame"></i><i class="tape-bar"></i><span class="tape-clock" id="tapeClock"></span>
             </div>
-            <input type="range" id="tapeRange" min="0" max="138" step="1" value="43" aria-label="V を押す位置" data-i18n-label="tapeLabel">
-            <span class="tape-line" aria-hidden="true"><kbd>V</kbd></span>
           </div>
-          <ol class="tape-ruler" aria-hidden="true">
-            <li style="--t:0">0:00</li><li style="--t:30">0:30</li><li style="--t:60">1:00</li><li style="--t:90">1:30</li><li style="--t:120">2:00</li>
-          </ol>
-          <figcaption data-i18n="handoffNote">アプリの画面写真を使った再現です。位置などを引き継ぐのは、ネイティブ音声のまま映像へ切り替わったときです。曲と MV は AI 制作のデモ素材です。</figcaption>
-        </figure>
+          <div class="tape-deck">
+            <button type="button" class="vkey" id="tapeKey" aria-pressed="true" aria-label="音楽と 4K 映像を切り替える（V キー）" data-i18n-label="tapeKeyLabel">
+              <kbd>V</kbd>
+              <span data-i18n="modeMusic">音楽</span>
+              <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 7.5h12M13 4.5l3 3-3 3M16 12.5H4M7 9.5l-3 3 3 3"/></svg>
+              <span data-i18n="modeCinema">4K 映像</span>
+            </button>
+            <div class="tape-track">
+              <svg viewBox="0 0 278 100" preserveAspectRatio="none" aria-hidden="true"><path id="tapeWave"/></svg>
+              <svg class="tape-heard" viewBox="0 0 278 100" preserveAspectRatio="none" aria-hidden="true"><use href="#tapeWave"/></svg>
+              <input type="range" id="tapeRange" min="0" max="138" step="1" value="43" aria-label="V を押す位置" data-i18n-label="tapeLabel">
+              <i class="tape-line"></i>
+            </div>
+            <p class="tape-time"><b id="tapeTime">0:43</b> / 2:19</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="sound" aria-labelledby="soundHeading">
+      <div class="wrap">
+        <div class="head">
+          <div class="say">
+            <h2 id="soundHeading" data-i18n="soundTitle">低音を上げても、音が割れない。</h2>
+            <p data-i18n="soundBody">アプリの 10バンド EQ を、ここで試せます。再生して点を上下に動かすと、紹介動画の音がその場で変わります。</p>
+          </div>
+          <button type="button" class="act act-quiet" id="eqPlay" aria-pressed="false">
+            <svg class="play" viewBox="0 0 20 20" aria-hidden="true"><path class="play-go" d="M6 3.8v12.4l10-6.2z"/><path class="play-hold" d="M5.5 4h3v12h-3zM11.5 4h3v12h-3z"/></svg>
+            <span id="eqPlayLabel" data-i18n="eqPlay">EQ を通して再生</span>
+          </button>
+        </div>
+        <div class="panel eq">
+          <div class="eq-bar">
+            <div class="seg presets" role="group" aria-label="プリセット" data-i18n-label="eqPresetsLabel">
+              <button type="button" aria-pressed="false" data-preset="flat" data-i18n="eqFlat">フラット</button>
+              <button type="button" aria-pressed="true" data-preset="bass" data-i18n="eqBass">ベースブースト</button>
+              <button type="button" aria-pressed="false" data-preset="vocal" data-i18n="eqVocal">ボーカル</button>
+              <button type="button" aria-pressed="false" data-preset="acoustic" data-i18n="eqAcoustic">アコースティック</button>
+              <button type="button" aria-pressed="false" data-preset="electronic" data-i18n="eqElectronic">エレクトロニック</button>
+              <button type="button" aria-pressed="false" data-preset="night" data-i18n="eqNight">ナイトモード</button>
+            </div>
+            <label class="flip"><input type="checkbox" role="switch" class="switch" id="eqOn" checked><span data-i18n="eqOn">EQ を効かせる</span></label>
+          </div>
+          <div class="graph" id="eqGraph" role="group" aria-label="10バンド EQ" data-i18n-label="eqGroupLabel">
+            <div class="graph-db" aria-hidden="true"><span>+12 dB</span><span>+6</span><span>0</span><span>-6</span><span>-12</span></div>
+            <canvas id="eqSpectrum" aria-hidden="true"></canvas>
+            <svg class="graph-curve" viewBox="0 0 1000 400" preserveAspectRatio="none" aria-hidden="true">
+              <path class="graph-fill" id="eqFill"/>
+              <path class="graph-line" id="eqLine"/>
+            </svg>
+            <div class="graph-bands" id="eqBands"></div>
+          </div>
+          <p class="eq-note" data-i18n="eqNote">プリセットの値、計算式（RBJ ピーキング、Q 1.1）、曲線の描き方は、アプリの EQ スタジオと同じです。</p>
+        </div>
+        <dl class="gains">
+          <div><dt data-i18n="gainBass">音割れしない重低音</dt><dd data-i18n="gainBassText">True-Peak リミッターが -1 dBTP で抑えます。</dd></div>
+          <div><dt data-i18n="gainPhones">ヘッドホンで聴き疲れしにくい</dt><dd data-i18n="gainPhonesText">BS2B クロスフィードが左右の音をなじませます。</dd></div>
+          <div><dt data-i18n="gainMixer">OS のミキサーを回避</dt><dd data-i18n="gainMixerText">設定で WASAPI 排他出力に切り替えられます（Windows）。</dd></div>
+        </dl>
+        <details class="drawer tech-drawer">
+          <summary><span data-i18n="techTitle">オーディオエンジンと GPU 描画の技術仕様（48 kHz パススルー・True-Peak FIR・WASAPI 排他）</span><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 8l4.5 4.5L14.5 8"/></svg></summary>
+          <div class="drawer-body" id="features">
+            <p data-i18n="pathBody">48 kHz の曲はリサンプリングをせず、ビット一致で次の段へ渡します。いま何を通っているかは、アプリの中でいつでも確かめられます。</p>
+            <ol class="route">
+              <li><h3>48 kHz Opus</h3><p data-i18n="route1">symphonia と rusty-opus（SIMD）で、その場でデコード</p></li>
+              <li><h3>64-bit Rubato · 10-Band PEQ</h3><p data-i18n="route2">必要なときだけ変換。EQ には 5 Hz の DC ブロッカー付き</p></li>
+              <li><h3>BS2B · EBU R128</h3><p data-i18n="route3">ヘッドホンの左右をなじませ、音の大きさを LUFS で測る</p></li>
+              <li><h3>-1.0 dBTP FIR</h3><p data-i18n="route4">48 タップ、4 倍で見張る True-Peak リミッターが音割れを防ぐ</p></li>
+              <li><h3>WASAPI Exclusive</h3><p data-i18n="route5">設定で選べる Windows の排他出力。使えないときは Shared に自動で切替</p></li>
+            </ol>
+            <dl class="spec">
+              <div><dt data-i18n="specSpeed">再生速度</dt><dd data-i18n="specSpeedVal">WSOLA。音程はそのまま</dd></div>
+              <div><dt data-i18n="specLoud">音量</dt><dd data-i18n="specLoudVal">LUFS と True-Peak を常時計測</dd></div>
+              <div><dt data-i18n="specVideo">映像</dt><dd data-i18n="specVideoVal">最大 2160p、H.264 / VP9 / AV1。FFmpeg での表示は最大 1440p</dd></div>
+              <div><dt data-i18n="specLyrics">歌詞</dt><dd data-i18n="specLyricsVal">LRCLIB と YouTube Music。0.1 秒ずつ調整、Shift で 0.5 秒</dd></div>
+              <div><dt data-i18n="specChords">コード譜</dt><dd data-i18n="specChordsVal">歌詞のない曲に表示（PC 内で動く解析エンジンを別途導入）</dd></div>
+              <div><dt data-i18n="specSkip">スキップ</dt><dd data-i18n="specSkipVal">SponsorBlock 対応。Shorts は既定で非表示</dd></div>
+              <div><dt data-i18n="specDraw">描画</dt><dd data-i18n="specDrawVal">純 Rust。DirectX 11 / Metal / Vulkan で GPU に直接</dd></div>
+              <div><dt data-i18n="specStore">保存</dt><dd data-i18n="specStoreVal">SQLite WAL とオフラインキャッシュ</dd></div>
+              <div><dt data-i18n="specDesk">OS 連携</dt><dd data-i18n="specDeskVal">メディアキー（SMTC）、トレイ、ミニプレイヤー</dd></div>
+              <div><dt data-i18n="specTheme">見た目</dt><dd data-i18n="specThemeVal">20 テーマ、壁紙、公式 MV のミュート再生</dd></div>
+            </dl>
+          </div>
+        </details>
       </div>
     </section>
 
     <section id="gallery" aria-labelledby="galleryHeading">
       <div class="wrap">
-        <div class="head-row">
+        <div class="head">
           <h2 id="galleryHeading" data-i18n="gallerySectionTitle">実際の画面</h2>
-          <p data-i18n="gallerySectionLead">デスクトップ版をそのまま撮影しました。曲と歌詞は架空です。</p>
-        </div>
-        <div class="deck-bar">
           <div class="seg deck-tabs" id="deckTabs" role="tablist" aria-label="画面を選ぶ" data-i18n-label="galleryTabsLabel">
-            <button type="button" role="tab" id="deck-stage" aria-controls="deckPanel" aria-selected="true" data-tab="stage"><span data-i18n="galStageTab">プレイヤーと同期歌詞</span> <kbd>L</kbd></button>
-            <button type="button" role="tab" id="deck-eq" aria-controls="deckPanel" aria-selected="false" tabindex="-1" data-tab="eq"><span data-i18n="galEqTab">10バンド EQ</span> <kbd>E</kbd></button>
-            <button type="button" role="tab" id="deck-copilot" aria-controls="deckPanel" aria-selected="false" tabindex="-1" data-tab="copilot"><span data-i18n="galCopilotTab">AI Copilot</span> <kbd>Ctrl+J</kbd></button>
-            <button type="button" role="tab" id="deck-home" aria-controls="deckPanel" aria-selected="false" tabindex="-1" data-tab="home"><span data-i18n="galHomeTab">ホーム</span> <kbd>Shift+M</kbd></button>
+            <button type="button" role="tab" id="deck-stage" aria-controls="deckPanel" aria-selected="true" data-tab="stage" data-i18n="galStageTab">プレイヤーと歌詞</button>
+            <button type="button" role="tab" id="deck-eq" aria-controls="deckPanel" aria-selected="false" tabindex="-1" data-tab="eq" data-i18n="galEqTab">EQ スタジオ</button>
+            <button type="button" role="tab" id="deck-copilot" aria-controls="deckPanel" aria-selected="false" tabindex="-1" data-tab="copilot" data-i18n="galCopilotTab">AI Copilot</button>
+            <button type="button" role="tab" id="deck-home" aria-controls="deckPanel" aria-selected="false" tabindex="-1" data-tab="home" data-i18n="galHomeTab">ホーム</button>
           </div>
-          <label class="flip keys-switch"><input type="checkbox" role="switch" class="switch" id="keysSwitch" checked><span data-i18n="keysSwitch">このページでも V・L・E キーを使う</span></label>
         </div>
         <div class="deck-body">
           <div class="window" id="deckPanel" role="tabpanel" aria-labelledby="deck-stage" tabindex="0">
@@ -370,18 +361,16 @@
             <p id="galleryDesc">歌詞を追いながら、タイミングを調整したり好きな区間を繰り返したりできます。右のキューでは曲の検索や並べ替えができます。</p>
             <a id="galleryFull" href="assets/screen-stage.png" target="_blank" rel="noopener" data-i18n="galFull">原寸で見る（1536 × 864）</a>
             <div class="keys">
-              <h3 data-i18n="keysTitle">ほかのショートカット</h3>
+              <h3 data-i18n="keysTitle">よく使うキー</h3>
               <dl>
                 <div><dt><kbd>Space</kbd></dt><dd data-i18n="keyPlay">再生 / 一時停止</dd></div>
                 <div><dt><kbd>Ctrl+K</kbd></dt><dd data-i18n="keyPalette">曲や操作を検索</dd></div>
-                <div><dt><kbd>Ctrl+F</kbd></dt><dd data-i18n="keyFind">キューの中を検索</dd></div>
-                <div><dt><kbd>Q</kbd></dt><dd data-i18n="keyQueue">再生キューを開閉</dd></div>
-                <div><dt><kbd>F</kbd></dt><dd data-i18n="keyFull">全画面</dd></div>
-                <div><dt><kbd>Ctrl+Alt+Space</kbd></dt><dd data-i18n="keyGlobal">どの画面でも再生 / 停止</dd></div>
-                <div><dt><kbd>Ctrl+Alt+M</kbd></dt><dd data-i18n="keyMini">ミニプレイヤー</dd></div>
-                <div><dt><kbd>?</kbd></dt><dd data-i18n="keyHelp">キーの一覧</dd></div>
+                <div><dt><kbd>L</kbd></dt><dd data-i18n="keyLyrics">歌詞の画面</dd></div>
+                <div><dt><kbd>E</kbd></dt><dd data-i18n="keyEq">EQ スタジオ</dd></div>
               </dl>
+              <label class="flip"><input type="checkbox" role="switch" class="switch" id="keysSwitch" checked><span data-i18n="keysSwitch">このページでも V・L・E が使えます</span></label>
             </div>
+            <p class="fine" data-i18n="gallerySectionLead">デスクトップ版の実機画面です。曲と歌詞は架空です。</p>
           </div>
         </div>
       </div>
@@ -389,109 +378,141 @@
 
     <section id="download" aria-labelledby="downloadHeading">
       <div class="wrap">
-        <div class="head-row">
+        <div class="head">
           <h2 id="downloadHeading" data-i18n="downloadSectionTitle">ダウンロード</h2>
           <p><b id="matrixVersionTag">v0.2.5</b> <span id="matrixReleaseStatus">初期アルファ版</span></p>
         </div>
 
-        <div class="panel line" role="group" aria-labelledby="lineHeading">
-          <div class="line-head">
-            <h3 id="lineHeading" data-i18n="quickInstallTitle">1行で入れる</h3>
-            <div class="tabs" id="installTabs" role="tablist" aria-label="インストール方法" data-i18n-label="installTabsLabel">
-              <button type="button" role="tab" id="install-powershell" aria-controls="installPanel" aria-selected="true" data-tab="powershell">Windows PowerShell</button>
-              <button type="button" role="tab" id="install-unix" aria-controls="installPanel" aria-selected="false" tabindex="-1" data-tab="unix">macOS / Linux</button>
-              <button type="button" role="tab" id="install-source" aria-controls="installPanel" aria-selected="false" tabindex="-1" data-tab="source">Cargo</button>
-            </div>
-          </div>
-          <div class="line-panel" id="installPanel" role="tabpanel" aria-labelledby="install-powershell" tabindex="0">
-            <pre><code id="installCommandCode">&amp; ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1')))</code></pre>
-            <button type="button" class="copy" data-copy-target="installCommandCode" data-i18n="copy">コピー</button>
-          </div>
-          <div class="line-foot">
-            <label class="flip"><input type="checkbox" role="switch" class="switch" id="optMusicOnly"><span data-i18n="installMusicOnly">Music 専用版にする</span> <code id="optMusicOnlyFlag">-MusicOnly</code></label>
-            <label class="flip" id="optNoStartupRow"><input type="checkbox" role="switch" class="switch" id="optNoStartup"><span data-i18n="installNoStartup">自動で起動しない</span> <code id="optNoStartupFlag">-NoStartup</code></label>
-            <p id="installHint">SHA256SUMS.txt を自動で検証します。何も選ばないと、サインイン時に自動で起動するよう Run レジストリに登録します。</p>
-          </div>
-        </div>
-
-        <div class="files">
-          <h3 data-i18n="filesTitle">ファイルで入れる</h3>
+        <div class="panel files">
           <table>
+            <caption data-i18n="filesTitle">解凍してすぐ使えるポータブル版 · 推奨</caption>
             <thead>
               <tr>
                 <th scope="col" data-i18n="colPlatform">OS</th>
                 <th scope="col" data-i18n="colFullArchive">Full（音楽 + 4K 映像）</th>
-                <th scope="col" data-i18n="colMusicOnly">Music 専用</th>
+                <th scope="col" data-i18n="colMusicOnly">Music 専用（映像の機能なし）</th>
               </tr>
             </thead>
             <tbody>
               <tr data-row-platform="win-x64">
                 <th scope="row"><b>Windows</b> 10 / 11</th>
                 <td><a data-dl-platform="win-x64" data-dl-edition="full" title="UltraFastYT-v0.2.5-windows-x86_64.zip" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/UltraFastYT-v0.2.5-windows-x86_64.zip">Windows x64 (.zip) <span>19.9 MB</span></a></td>
-                <td><a data-dl-platform="win-x64" data-dl-edition="musiconly" title="UltraFastYT-v0.2.5-windows-x86_64-musiconly.zip" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/UltraFastYT-v0.2.5-windows-x86_64-musiconly.zip">Windows x64 Music 専用 (.zip) <span>19.8 MB</span></a></td>
+                <td><a data-dl-platform="win-x64" data-dl-edition="musiconly" title="UltraFastYT-v0.2.5-windows-x86_64-musiconly.zip" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/UltraFastYT-v0.2.5-windows-x86_64-musiconly.zip">Music 専用 (.zip) <span>19.8 MB</span></a></td>
               </tr>
               <tr data-row-platform="mac-arm64">
                 <th scope="row"><b>macOS</b> Apple Silicon</th>
                 <td><a data-dl-platform="mac-arm64" data-dl-edition="full" title="UltraFastYT-v0.2.5-aarch64-apple-darwin.tar.gz" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/UltraFastYT-v0.2.5-aarch64-apple-darwin.tar.gz">macOS Apple Silicon (.tar.gz) <span>19.5 MB</span></a></td>
-                <td><a data-dl-platform="mac-arm64" data-dl-edition="musiconly" title="UltraFastYT-v0.2.5-aarch64-apple-darwin-musiconly.tar.gz" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/UltraFastYT-v0.2.5-aarch64-apple-darwin-musiconly.tar.gz">macOS Apple Silicon Music 専用 (.tar.gz) <span>19.4 MB</span></a></td>
+                <td><a data-dl-platform="mac-arm64" data-dl-edition="musiconly" title="UltraFastYT-v0.2.5-aarch64-apple-darwin-musiconly.tar.gz" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/UltraFastYT-v0.2.5-aarch64-apple-darwin-musiconly.tar.gz">Music 専用 (.tar.gz) <span>19.4 MB</span></a></td>
               </tr>
               <tr data-row-platform="mac-x64">
                 <th scope="row"><b>macOS</b> Intel</th>
                 <td><a data-dl-platform="mac-x64" data-dl-edition="full" title="UltraFastYT-v0.2.5-x86_64-apple-darwin.tar.gz" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/UltraFastYT-v0.2.5-x86_64-apple-darwin.tar.gz">macOS Intel (.tar.gz) <span>21.0 MB</span></a></td>
-                <td><a data-dl-platform="mac-x64" data-dl-edition="musiconly" title="UltraFastYT-v0.2.5-x86_64-apple-darwin-musiconly.tar.gz" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/UltraFastYT-v0.2.5-x86_64-apple-darwin-musiconly.tar.gz">macOS Intel Music 専用 (.tar.gz) <span>20.9 MB</span></a></td>
+                <td><a data-dl-platform="mac-x64" data-dl-edition="musiconly" title="UltraFastYT-v0.2.5-x86_64-apple-darwin-musiconly.tar.gz" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/UltraFastYT-v0.2.5-x86_64-apple-darwin-musiconly.tar.gz">Music 専用 (.tar.gz) <span>20.9 MB</span></a></td>
               </tr>
               <tr data-row-platform="linux-x64">
                 <th scope="row"><b>Linux</b> glibc 2.35+</th>
                 <td><a data-dl-platform="linux-x64" data-dl-edition="full" title="UltraFastYT-v0.2.5-x86_64-unknown-linux-gnu.tar.gz" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/UltraFastYT-v0.2.5-x86_64-unknown-linux-gnu.tar.gz">Linux x64 (.tar.gz) <span>25.6 MB</span></a></td>
-                <td><a data-dl-platform="linux-x64" data-dl-edition="musiconly" title="UltraFastYT-v0.2.5-x86_64-unknown-linux-gnu-musiconly.tar.gz" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/UltraFastYT-v0.2.5-x86_64-unknown-linux-gnu-musiconly.tar.gz">Linux x64 Music 専用 (.tar.gz) <span>25.5 MB</span></a></td>
+                <td><a data-dl-platform="linux-x64" data-dl-edition="musiconly" title="UltraFastYT-v0.2.5-x86_64-unknown-linux-gnu-musiconly.tar.gz" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/UltraFastYT-v0.2.5-x86_64-unknown-linux-gnu-musiconly.tar.gz">Music 専用 (.tar.gz) <span>25.5 MB</span></a></td>
               </tr>
             </tbody>
           </table>
-          <dl class="first-run">
-            <div><dt data-i18n="openTitle">開き方</dt><dd data-i18n="openText">解凍して、Windows は bin フォルダーの UltraFastYT.exe、macOS は UltraFastYT.app、Linux は bin/UltraFastYT を開きます。</dd></div>
-            <div><dt data-i18n="videoTitle">映像</dt><dd data-i18n="videoText">Full 版の映像には libmpv か FFmpeg が必要です。なくても音楽は聴けます。</dd></div>
-            <div><dt data-i18n="signInTitle">ログイン</dt><dd data-i18n="signInText">任意です。Google にログインすると、高評価・プレイリスト・履歴も使えます。</dd></div>
-          </dl>
-          <p class="files-links">
-            <a id="sha256Link" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>
-            <a id="allReleasesLink" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases" target="_blank" rel="noopener noreferrer" data-i18n="viewAllReleases">過去のリリース</a>
-          </p>
-          <details class="verify">
-            <summary><span data-i18n="verifyTitle">SHA-256 で確かめる</span><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 8l4.5 4.5L14.5 8"/></svg></summary>
-            <dl>
-              <div><dt>Windows</dt><dd><code id="verifyWinCode">Get-FileHash .\UltraFastYT-v0.2.5-windows-x86_64.zip -Algorithm SHA256</code><button type="button" class="copy" data-copy-target="verifyWinCode" data-i18n="copy">コピー</button></dd></div>
-              <div><dt>macOS</dt><dd><code id="verifyMacCode">shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code><button type="button" class="copy" data-copy-target="verifyMacCode" data-i18n="copy">コピー</button></dd></div>
-              <div><dt>Linux</dt><dd><code id="verifyLinuxCode">sha256sum --ignore-missing -c SHA256SUMS.txt</code><button type="button" class="copy" data-copy-target="verifyLinuxCode" data-i18n="copy">コピー</button></dd></div>
-            </dl>
-          </details>
+          <div class="files-foot">
+            <details class="verify">
+              <summary><span data-i18n="verifyTitle">SHA-256 で確かめる</span><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 8l4.5 4.5L14.5 8"/></svg></summary>
+              <dl class="cmds">
+                <div><dt>Windows</dt><dd><code id="verifyWinCode">Get-FileHash .\UltraFastYT-v0.2.5-windows-x86_64.zip -Algorithm SHA256</code><button type="button" class="copy" data-copy-target="verifyWinCode" data-i18n="copy">コピー</button></dd></div>
+                <div><dt>macOS</dt><dd><code id="verifyMacCode">shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code><button type="button" class="copy" data-copy-target="verifyMacCode" data-i18n="copy">コピー</button></dd></div>
+                <div><dt>Linux</dt><dd><code id="verifyLinuxCode">sha256sum --ignore-missing -c SHA256SUMS.txt</code><button type="button" class="copy" data-copy-target="verifyLinuxCode" data-i18n="copy">コピー</button></dd></div>
+              </dl>
+            </details>
+            <p class="files-links">
+              <a id="sha256Link" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>
+              <a id="allReleasesLink" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases" target="_blank" rel="noopener noreferrer" data-i18n="viewAllReleases">過去のリリース</a>
+            </p>
+          </div>
         </div>
+
+        <div class="notes">
+          <div class="panel">
+            <h3 data-i18n="openTitle">開き方と、初回の確認画面</h3>
+            <p data-i18n="openText">解凍して、次のファイルを開くだけ。未署名のため、初回のみ SmartScreen / Gatekeeper の確認が出ます。</p>
+            <dl class="cmds">
+              <div><dt>Windows</dt><dd><code>bin/UltraFastYT.exe</code></dd></div>
+              <div><dt>macOS</dt><dd><code>UltraFastYT.app</code></dd></div>
+              <div><dt>Linux</dt><dd><code>bin/UltraFastYT</code></dd></div>
+            </dl>
+          </div>
+          <div class="panel">
+            <h3 data-i18n="videoTitle">4K 映像を使うなら、1行だけ追加</h3>
+            <p data-i18n="videoText">mpv なら 4K、FFmpeg なら 1440p まで再生できます。入れたらアプリを開き直してください。音楽だけなら不要です。</p>
+            <dl class="cmds">
+              <div><dt>Windows</dt><dd><code id="videoWinCode">winget install Gyan.FFmpeg</code><button type="button" class="copy" data-copy-target="videoWinCode" data-i18n="copy">コピー</button></dd></div>
+              <div><dt>macOS</dt><dd><code id="videoMacCode">brew install mpv</code><button type="button" class="copy" data-copy-target="videoMacCode" data-i18n="copy">コピー</button></dd></div>
+              <div><dt>Linux</dt><dd><code id="videoLinuxCode">sudo apt install ffmpeg</code><button type="button" class="copy" data-copy-target="videoLinuxCode" data-i18n="copy">コピー</button></dd></div>
+            </dl>
+          </div>
+          <div class="panel">
+            <h3 data-i18n="signInTitle">ログインも Premium も不要</h3>
+            <p data-i18n="signInText">Google ログインは任意です。使うと、高評価・プレイリスト・履歴が加わります。</p>
+            <dl class="cmds">
+              <div><dt data-i18n="adsTitle">広告</dt><dd data-i18n="adsText">アプリに広告枠はありません</dd></div>
+              <div><dt data-i18n="cookieTitle">Cookie</dt><dd data-i18n="cookieText">ブラウザの Cookie には触れません</dd></div>
+              <div><dt data-i18n="buildTitle">ビルド</dt><dd data-i18n="buildText">MIT の公開ソースから GitHub Actions で作成</dd></div>
+            </dl>
+          </div>
+        </div>
+
+        <details class="drawer cli-drawer">
+          <summary><span id="lineHeading" data-i18n="quickInstallTitle">コマンドラインで入れる（PowerShell / curl / Cargo）</span><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 8l4.5 4.5L14.5 8"/></svg></summary>
+          <div class="drawer-body" role="group" aria-labelledby="lineHeading">
+            <div class="seg" id="installTabs" role="tablist" aria-label="インストール方法" data-i18n-label="installTabsLabel">
+              <button type="button" role="tab" id="install-powershell" aria-controls="installPanel" aria-selected="true" data-tab="powershell">PowerShell</button>
+              <button type="button" role="tab" id="install-unix" aria-controls="installPanel" aria-selected="false" tabindex="-1" data-tab="unix">macOS / Linux</button>
+              <button type="button" role="tab" id="install-source" aria-controls="installPanel" aria-selected="false" tabindex="-1" data-tab="source">Cargo</button>
+            </div>
+            <div class="line-panel" id="installPanel" role="tabpanel" aria-labelledby="install-powershell" tabindex="0">
+              <pre><code id="installCommandCode">&amp; ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -NoStartup</code></pre>
+              <button type="button" class="copy" data-copy-target="installCommandCode" data-i18n="copy">コピー</button>
+            </div>
+            <div class="line-foot">
+              <label class="flip" id="optNoStartupRow"><input type="checkbox" role="switch" class="switch" id="optNoStartup" checked><span data-i18n="installNoStartup">自動起動を登録しない</span> <code id="optNoStartupFlag">-NoStartup</code></label>
+              <label class="flip"><input type="checkbox" role="switch" class="switch" id="optMusicOnly"><span data-i18n="installMusicOnly">Music 専用版にする</span> <code id="optMusicOnlyFlag">-MusicOnly</code></label>
+              <p id="installHint">SHA256SUMS.txt を自動で検証します。自動起動は、スイッチを切ったときだけ Run レジストリに登録します。</p>
+            </div>
+          </div>
+        </details>
       </div>
     </section>
 
     <section id="mcp-cli" aria-labelledby="mcpHeading">
       <div class="wrap control-grid">
-        <div class="tools" id="tools">
+        <div class="say">
           <h2 id="mcpHeading" data-i18n="mcpSectionTitle">AI とコマンドで操作する。</h2>
-          <p data-i18n="mcpSectionLead">Claude Desktop、Cursor、VS Code、Codex CLI から、再生も選曲も EQ も操作できます。UltraFastYT 側に AI の API キーは要りません。内蔵 Copilot の 44 項目は、AI につながなくても動きます。</p>
-          <div class="tools-head">
-            <p class="tools-count"><b id="toolsCount">21</b> <span data-i18n="toolsUnit">ツール</span> · <b id="resourcesCount">4</b> <span data-i18n="resourcesUnit">リソース</span></p>
-            <label class="flip"><input type="checkbox" role="switch" class="switch" id="noUiTools"><code>--no-ui-tools</code> <span data-i18n="noUiTools">画面を触る操作を外す</span></label>
-          </div>
-          <dl>
-            <div><dt data-i18n="toolsPlay">再生とキュー</dt><dd><code>get_player_state</code> <code>control_playback</code> <code>play_music</code> <code>enqueue_tracks</code></dd></div>
-            <div><dt data-i18n="toolsFind">検索と発見</dt><dd><code>search_music</code> <code>search_youtube</code> <code>play_youtube_video</code> <code>get_charts</code> <code>get_lyrics</code></dd></div>
-            <div><dt data-i18n="toolsLists">プレイリスト</dt><dd><code>list_playlists</code> <code>propose_playlist</code> <code>create_playlist</code> <code>add_to_playlist</code> <code>remove_from_playlist</code> <code>delete_playlist</code></dd></div>
-            <div><dt data-i18n="toolsSet">設定</dt><dd><code>set_eq</code> <code>set_theme</code></dd></div>
-            <div><dt data-i18n="toolsUi">画面と AI</dt><dd><code data-ui-tool>ui_snapshot</code> <code data-ui-tool>ui_act</code> <code>copilot_action</code> <code>run_ai_task</code></dd></div>
-            <div><dt data-i18n="toolsRes">リソース</dt><dd><code>ultrafastyt://state</code> <code>queue</code> <code>playlists</code> <code data-ui-tool>ui/tree</code></dd></div>
-          </dl>
+          <p data-i18n="mcpSectionLead">Claude、Cursor、VS Code、Codex CLI から、再生も選曲も EQ も操作できます。UltraFastYT 側に AI の API キーは要りません。内蔵 Copilot にある44種の端末内操作は、AI 接続なしで動きます。</p>
+          <label class="flip"><input type="checkbox" role="switch" class="switch" id="noUiTools"><span data-i18n="noUiTools">画面を触る操作を外す</span> <code>--no-ui-tools</code></label>
+          <details class="drawer tools-drawer">
+            <summary><span data-i18n="toolsTitle">全 21 ツール・4 リソースの一覧</span><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 8l4.5 4.5L14.5 8"/></svg></summary>
+            <div class="tools" id="tools">
+              <dl>
+                <div><dt data-i18n="toolsPlay">再生とキュー</dt><dd><code>get_player_state</code> <code>control_playback</code> <code>play_music</code> <code>enqueue_tracks</code></dd></div>
+                <div><dt data-i18n="toolsFind">検索と発見</dt><dd><code>search_music</code> <code>search_youtube</code> <code>play_youtube_video</code> <code>get_charts</code> <code>get_lyrics</code></dd></div>
+                <div><dt data-i18n="toolsLists">プレイリスト</dt><dd><code>list_playlists</code> <code>propose_playlist</code> <code>create_playlist</code> <code>add_to_playlist</code> <code>remove_from_playlist</code> <code>delete_playlist</code></dd></div>
+                <div><dt data-i18n="toolsSet">設定</dt><dd><code>set_eq</code> <code>set_theme</code></dd></div>
+                <div><dt data-i18n="toolsUi">画面と AI</dt><dd><code data-ui-tool>ui_snapshot</code> <code data-ui-tool>ui_act</code> <code>copilot_action</code> <code>run_ai_task</code></dd></div>
+                <div><dt data-i18n="toolsRes">リソース</dt><dd><code>ultrafastyt://state</code> <code>queue</code> <code>playlists</code> <code data-ui-tool>ui/tree</code></dd></div>
+              </dl>
+            </div>
+          </details>
         </div>
-        <div class="panel term" id="snippets">
-          <div class="tabs" id="snippetTabs" role="tablist" aria-label="つなぎ方の例" data-i18n-label="snippetTabsLabel">
-            <button type="button" role="tab" id="snip-claude" aria-controls="snippetPanel" aria-selected="true" data-tab="claude">Claude / Cursor</button>
-            <button type="button" role="tab" id="snip-vscode" aria-controls="snippetPanel" aria-selected="false" tabindex="-1" data-tab="vscode">VS Code</button>
-            <button type="button" role="tab" id="snip-codex" aria-controls="snippetPanel" aria-selected="false" tabindex="-1" data-tab="codex">Codex CLI</button>
-            <button type="button" role="tab" id="snip-cli" aria-controls="snippetPanel" aria-selected="false" tabindex="-1" data-tab="cli">rytm / ryt</button>
+        <div class="panel term">
+          <div class="term-top">
+            <div class="seg" id="snippetTabs" role="tablist" aria-label="つなぎ方の例" data-i18n-label="snippetTabsLabel">
+              <button type="button" role="tab" id="snip-claude" aria-controls="snippetPanel" aria-selected="true" data-tab="claude">Claude / Cursor</button>
+              <button type="button" role="tab" id="snip-vscode" aria-controls="snippetPanel" aria-selected="false" tabindex="-1" data-tab="vscode">VS Code</button>
+              <button type="button" role="tab" id="snip-codex" aria-controls="snippetPanel" aria-selected="false" tabindex="-1" data-tab="codex">Codex CLI</button>
+              <button type="button" role="tab" id="snip-cli" aria-controls="snippetPanel" aria-selected="false" tabindex="-1" data-tab="cli">rytm / ryt</button>
+            </div>
+            <button type="button" class="copy" data-copy-target="snippetCodeBlock" data-i18n="copy">コピー</button>
           </div>
           <div class="term-panel" id="snippetPanel" role="tabpanel" aria-labelledby="snip-claude" tabindex="0">
             <p class="term-file"><span id="snippetFileLabel">claude_desktop_config.json / .cursor/mcp.json</span><span id="snippetProtoLabel">MCP stdio · JSON-RPC 2.0</span></p>
@@ -503,12 +524,8 @@
     }
   }
 }</code></pre>
-            <p id="snippetNote">起動中のアプリは instance.json から自動で見つかります。"--no-ui-tools" を足すと、再生とライブラリの操作だけに絞れます。</p>
+            <p class="term-note"><span id="snippetNote">起動中のアプリは instance.json から自動で見つかります。</span> <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/blob/main/docs/API_CONTRACT.md" target="_blank" rel="noopener noreferrer" data-i18n="readApiContract">API と MCP の仕様書</a></p>
           </div>
-          <p class="term-foot">
-            <button type="button" class="copy" data-copy-target="snippetCodeBlock" data-i18n="copy">コピー</button>
-            <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/blob/main/docs/API_CONTRACT.md" target="_blank" rel="noopener noreferrer" data-i18n="readApiContract">API と MCP の仕様書</a>
-          </p>
         </div>
       </div>
     </section>
@@ -519,28 +536,27 @@
       <div class="ledger">
         <h3 data-i18n="alphaNowTitle">いま使える</h3>
         <ul>
-          <li data-i18n="alphaNow1">YouTube Music のネイティブ再生。聴き終えると似た曲が続き、アーティストやアルバムのページも開けます</li>
-          <li data-i18n="alphaNow2">4K 同期の YouTube Cinema。V で映像、Shift+M で音楽、M でミュート</li>
-          <li data-i18n="alphaNow3">AI Copilot と、21 ツールの MCP サーバー</li>
-          <li data-i18n="alphaNow4">SHA-256 を確かめてからの自己更新（設定の「アップデート確認」か rytm update）</li>
+          <li data-i18n="alphaNow1">YouTube Music のネイティブ再生と、似た曲の自動再生</li>
+          <li data-i18n="alphaNow2">4K 同期の YouTube Cinema。V で映像、Shift+M で音楽</li>
+          <li data-i18n="alphaNow3">SHA-256 を確かめてからの自己更新</li>
         </ul>
         <h3 data-i18n="alphaWipTitle">直している途中</h3>
         <ul>
           <li data-i18n="alphaWip1">OS、DAC、出力デバイスごとの細かな不具合</li>
           <li data-i18n="alphaWip2">画面の配置、ショートカット、日本語と英語の表現</li>
-          <li data-i18n="alphaWip3">インストーラーと、古い設定の引き継ぎ</li>
+          <li><a href="https://github.com/yebisu0529-ship-it/UltraFastYT/issues?q=is%3Aissue+author%3AMaryCache" target="_blank" rel="noopener noreferrer" data-i18n="alphaReviewed">外部レビューで届いた報告（#1〜#4）は対応済み</a></li>
         </ul>
         <h3 data-i18n="alphaCaveatTitle">先に知っておいてほしいこと</h3>
         <ul>
           <li data-i18n="alphaCaveat1">更新で、設定や CLI、MCP の仕様が変わることがあります</li>
-          <li data-i18n="alphaCaveat2">配布ファイルは未署名です。SmartScreen や Gatekeeper の確認が出ます</li>
+          <li data-i18n="alphaCaveat2">配布ファイルは未署名です。初回に OS の確認画面が出ます</li>
         </ul>
       </div>
     </section>
 
     <section class="calm" id="feedback" aria-labelledby="feedbackHeading">
       <h2 id="feedbackHeading" data-i18n="feedbackTitle">不具合の報告と要望</h2>
-      <p class="calm-lead" id="feedbackPrivacy" data-i18n="feedbackPrivacyNote">GitHubアカウントなしで送れます。送信内容は公開の GitHub Issues に登録され、修正時にAIも参照します。本名・メールアドレス・連絡先などの個人情報は書かないでください。</p>
+      <p class="calm-lead" id="feedbackPrivacy" data-i18n="feedbackPrivacyNote">GitHub アカウントなしで送れます。内容は公開の GitHub Issues に登録され、修正時に AI も参照します。本名や連絡先などの個人情報は書かないでください。</p>
       <form id="feedbackForm" class="form">
         <fieldset class="seg">
           <legend class="sr-only" data-i18n="feedbackKind">種類</legend>
@@ -550,7 +566,7 @@
         </fieldset>
         <div class="field">
           <label for="feedbackText" data-i18n="feedbackBody">内容（5〜4000文字）</label>
-          <textarea name="text" id="feedbackText" rows="4" required minlength="5" maxlength="4000"></textarea>
+          <textarea name="text" id="feedbackText" rows="3" required minlength="5" maxlength="4000"></textarea>
         </div>
         <div class="field" id="feedbackSetupGroup">
           <label for="feedbackSetup" data-i18n="feedbackSetupLabel">動作環境（任意）</label>
@@ -558,7 +574,7 @@
         </div>
         <label class="sr-only" aria-hidden="true" inert>Leave empty<input type="text" name="site" tabindex="-1" autocomplete="off"></label>
         <div class="form-send">
-          <button type="submit" class="act" id="feedbackSubmitBtn" aria-describedby="feedbackPrivacy" disabled><span data-i18n="feedbackSubmit">公開して送信</span></button>
+          <button type="submit" class="act act-quiet" id="feedbackSubmitBtn" aria-describedby="feedbackPrivacy" disabled><span data-i18n="feedbackSubmit">公開して送信</span></button>
           <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/issues" target="_blank" rel="noopener noreferrer" data-i18n="alphaReportIssueBtn">GitHub Issues に直接書く</a>
           <p id="feedbackStatus" role="status" aria-live="polite"></p>
         </div>
@@ -566,19 +582,19 @@
     </section>
 
     <section id="start" aria-labelledby="closingHeading">
-      <div class="wrap">
-        <div class="closing-band">
-          <img src="assets/still-cinema.jpg" alt="" width="1600" height="900" loading="lazy">
-          <h2 id="closingHeading" data-i18n="closingTitle">今すぐ試す</h2>
-          <p data-i18n="closingBody">無料で、ログインもいりません。解凍して開けば、そのまま聴けます。</p>
-          <div class="closing-act">
-            <a class="act get-main" id="footerDownloadBtn" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/UltraFastYT-v0.2.5-windows-x86_64.zip">
-              <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v9.5M6 9l4 4 4-4M3.5 16.5h13"/></svg>
-              <span class="get-label" id="footerDownloadLabel">Windows 版をダウンロード</span>
-              <span class="get-meta" id="footerDownloadMeta">v0.2.5 · zip · 19.9 MB</span>
-            </a>
-            <a class="act act-quiet" href="https://github.com/yebisu0529-ship-it/UltraFastYT" target="_blank" rel="noopener noreferrer" data-i18n="closingSource">GitHub でソースを見る</a>
-          </div>
+      <div class="wrap closing">
+        <span class="mark"><img src="assets/icon-256.png" alt="" width="88" height="88" loading="lazy"></span>
+        <div class="closing-say">
+          <h2 id="closingHeading" data-i18n="closingTitle">今すぐ無料で試す</h2>
+          <p data-i18n="closingBody">解凍して開くだけ。ログインも、インストールもいりません。</p>
+        </div>
+        <div class="closing-act">
+          <a class="act get-main" id="footerDownloadBtn" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/v0.2.5/UltraFastYT-v0.2.5-windows-x86_64.zip">
+            <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v9.5M6 9l4 4 4-4M3.5 16.5h13"/></svg>
+            <span class="get-label" id="footerDownloadLabel">Windows 版をダウンロード</span>
+            <span class="get-meta" id="footerDownloadMeta">v0.2.5 · ポータブル ZIP · 19.9 MB</span>
+          </a>
+          <a class="closing-source" href="https://github.com/yebisu0529-ship-it/UltraFastYT" target="_blank" rel="noopener noreferrer" data-i18n="closingSource">MIT のソースと全リリースを GitHub で見る</a>
         </div>
       </div>
     </section>
@@ -586,25 +602,20 @@
 
   <footer class="foot">
     <div class="wrap foot-grid">
-      <p class="foot-brand"><img src="assets/icon-256.png" alt="" width="24" height="24" loading="lazy"><span translate="no">UltraFastYT</span></p>
+      <p class="foot-brand"><span class="mark"><img src="assets/icon-256.png" alt="" width="24" height="24" loading="lazy"></span><span translate="no">UltraFastYT</span></p>
       <nav class="foot-nav" aria-label="フッターのリンク" data-i18n-label="footerLabel">
         <a href="https://github.com/yebisu0529-ship-it/UltraFastYT" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases" target="_blank" rel="noopener noreferrer">Releases</a>
-        <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+        <a href="#feedback" data-i18n="navFeedback">不具合・要望</a>
         <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/blob/main/README.ja.md" target="_blank" rel="noopener noreferrer">README 日本語</a>
         <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/blob/main/README.md" target="_blank" rel="noopener noreferrer">README English</a>
         <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
       </nav>
-      <div class="foot-legal">
-        <p data-i18n="footerDisclaimer">本プロジェクトは非公式クライアントです。YouTube、YouTube Music および Google LLC とは一切関係ありません。</p>
-        <p>Copyright © 2026 yebisu0529-ship-it / UltraFastYT Contributors · MIT License</p>
-        <p><span data-i18n="footerContributors">レビューと不具合の報告</span>
-          <a href="https://github.com/MaryCache" target="_blank" rel="noopener noreferrer">@MaryCache</a>
-          <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/issues/1" target="_blank" rel="noopener noreferrer">#1</a>
-          <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/issues/2" target="_blank" rel="noopener noreferrer">#2</a>
-          <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/issues/3" target="_blank" rel="noopener noreferrer">#3</a>
-        </p>
-      </div>
+      <p class="foot-legal" data-i18n="footerDisclaimer">非公式クライアントです。YouTube、YouTube Music、Google LLC とは関係ありません。</p>
+      <p class="foot-legal">
+        <span>© 2026 yebisu0529-ship-it / UltraFastYT Contributors</span>
+        <span><span data-i18n="footerContributors">外部レビュー・不具合報告</span> <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/issues?q=is%3Aissue+author%3AMaryCache" target="_blank" rel="noopener noreferrer">@MaryCache</a></span>
+      </p>
     </div>
   </footer>
 
