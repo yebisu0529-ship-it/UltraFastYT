@@ -69,13 +69,13 @@ function element(tagName) {
     addEventListener(type, listener) {
       listeners[type] = listener;
     },
-    fire(type) {
-      return listeners[type]({ currentTarget: this, preventDefault() {} });
+    fire(type, event) {
+      return listeners[type]({ currentTarget: this, preventDefault() {}, ...event });
     },
   };
 }
 
-function mount(status, data, latest = async () => ({ ok: false, status: 403 }), extra = {}) {
+function mount(status, data, latest = async () => ({ ok: false, status: 403 }), extra = {}, groups = {}) {
   const copy = Object.fromEntries(keys.map(key => [key, element('span')]));
   for (const [key, node] of Object.entries(copy)) node.dataset.i18n = key;
   const nodes = { ...extra };
@@ -105,7 +105,7 @@ function mount(status, data, latest = async () => ({ ok: false, status: 403 }), 
   const document = {
     documentElement: element('html'),
     getElementById: id => nodes[id] || null,
-    querySelectorAll: selector => selector === '[data-i18n]' ? Object.values(copy) : [],
+    querySelectorAll: selector => selector === '[data-i18n]' ? Object.values(copy) : groups[selector] ?? [],
     createElement: element,
   };
   const requests = [];
@@ -386,6 +386,53 @@ test('the install command adds no autostart until someone turns the switch off',
   assert.match(command(), /install\.ps1'\)\)\)$/);
 });
 
+test('choosing a system anywhere changes the button, the setup steps and the install command together', () => {
+  const tab = (id, name, panel) => Object.assign(element('button'), {
+    id, dataset: { tab: name }, getAttribute: () => panel, setAttribute(key, value) { this[key] = value; },
+    closest() { return this; },
+  });
+  const systems = ['Windows', 'Mac', 'Linux'];
+  const setup = systems.map(os => tab('setup-' + os, os, 'setupPanel'));
+  const steps = systems.map(setup => Object.assign(element('dl'), { dataset: { setup } }));
+  const installers = ['powershell', 'unix', 'source'].map(name => tab('install-' + name, name, 'installPanel'));
+  const list = tabs => Object.assign(element('div'), { querySelectorAll: () => tabs });
+  const page = mount(undefined, undefined, undefined, {
+    setupTabs: list(setup), setupPanel: tab('setupPanel'), installTabs: list(installers), installPanel: tab('installPanel'),
+    installCommandCode: element('code'), optNoStartup: element('input'), optMusicOnly: element('input'),
+  }, { '[data-setup]': steps });
+  const shown = () => ({
+    steps: steps.filter(node => !node.hidden).map(node => node.dataset.setup),
+    tab: setup.find(node => node['aria-selected'] === 'true').dataset.tab,
+    file: page.primaryDownloadBtn.href.split('UltraFastYT-v0.2.5-')[1],
+    select: page.platformSelect.value,
+    script: page.installCommandCode.textContent.match(/install\.\w+/)[0],
+  });
+  const windows = { steps: ['Windows'], tab: 'Windows', file: 'windows-x86_64.zip', select: 'win-x64', script: 'install.ps1' };
+  assert.deepEqual(shown(), windows);
+  page.platformSelect.value = 'mac-x64';
+  page.platformSelect.fire('change');
+  const intel = { steps: ['Mac'], tab: 'Mac', file: 'x86_64-apple-darwin.tar.gz', select: 'mac-x64', script: 'install.sh' };
+  assert.deepEqual(shown(), intel);
+  page.setupTabs.fire('click', { target: setup[1] });
+  assert.deepEqual(shown(), intel, 'the tab of the same system keeps the Intel build');
+  page.setupTabs.fire('click', { target: setup[2] });
+  assert.deepEqual(shown(), { steps: ['Linux'], tab: 'Linux', file: 'x86_64-unknown-linux-gnu.tar.gz', select: 'linux-x64', script: 'install.sh' });
+  page.setupTabs.fire('click', { target: setup[0] });
+  assert.deepEqual(shown(), windows);
+});
+
+test('the setup steps and the trust links are in the page without the script', () => {
+  for (const [os, command] of [['Windows', 'winget install Gyan.FFmpeg'], ['Mac', 'brew install mpv'], ['Linux', 'sudo apt install mpv ffmpeg']]) {
+    const steps = html.match(new RegExp(`<dl class="facts" data-setup="${os}">[\\s\\S]*?</dl>`))[0];
+    assert.ok(steps.includes(command), os);
+    assert.doesNotMatch(steps, / hidden/, os);
+  }
+  const repository = issues.replace('/issues', '');
+  for (const target of ['/actions/runs/53101402888', '/blob/main/.github/workflows/release.yml', '/releases/download/v0.2.5/SHA256SUMS.txt', '/blob/main/LICENSE']) {
+    assert.ok(html.includes(`href="${repository}${target}"`), target);
+  }
+});
+
 test('the file table links straight to the files of this version without the script', () => {
   const version = repo('Cargo.toml').match(/^version = "([^"]+)"/m)[1];
   const links = [...html.matchAll(/data-dl-edition="(\w+)" title="([^"]+)" href="([^"]+)"/g)];
@@ -414,7 +461,7 @@ test('memory bars match the figures beside them, and playback is not sold as hal
     assert.deepEqual(shown.match(/[\d.]+/g).map(Number), [from, to].filter(Boolean).map(Number));
   }
   const [idle, playing, chrome] = bars.map(([, from]) => Number(from));
-  assert.ok(idle < chrome * 0.4 && playing > chrome * 0.5 && playing < chrome * 0.65);
+  assert.ok(idle < chrome * 0.2 && playing < chrome * 0.25);
   for (const text of [html, ...Object.values(words.ja), ...Object.values(words.en)]) {
     assert.doesNotMatch(text, /半分(?:以下|未満)|(?:under|below|less than) half/i);
     assert.doesNotMatch(text, /約半分|roughly half/i);
@@ -427,7 +474,7 @@ test('the V demo switches its screen, and dragging the waveform opens the video 
   });
   const page = mount(undefined, undefined, undefined, {
     tape: part('div', { mode: 'cinema' }), tapeKey: part('button'), tapeRange: part('input'),
-    tapeWave: part('path'), tapeFrame: part('i'), tapeTime: part('b'),
+    tapeWave: part('path'), tapeFrame: part('i'), tapeTime: part('b'), tapeClock: part('span'), dockClock: part('span'),
   });
   assert.equal(page.tapeTime.textContent, '0:43');
   page.tapeKey.fire('click');
@@ -436,7 +483,7 @@ test('the V demo switches its screen, and dragging the waveform opens the video 
   page.tapeRange.value = 86;
   page.tapeRange.fire('input');
   assert.equal(page.tape.dataset.mode, 'cinema');
-  assert.equal(page.tapeTime.textContent, '1:26');
+  for (const shown of [page.tapeTime, page.tapeClock, page.dockClock]) assert.equal(shown.textContent, '1:26');
   page.toggle();
   assert.equal(page.tapeTime.textContent, '1:26');
 });
@@ -501,5 +548,5 @@ test('URL parameters select allowlisted axis and screen and reject untrusted val
   const rejected = boot('?axis=evil&shot=__proto__');
   assert.equal(rejected.root.dataset.mode, 'music');
   assert.equal(rejected.galleryImage.src, 'assets/screen-stage.png');
-  assert.equal(boot('').galleryImage.src, 'assets/screen-copilot.png');
+  assert.equal(boot('').galleryImage.src, 'assets/screen-home.png');
 });

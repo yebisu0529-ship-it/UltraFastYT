@@ -139,8 +139,8 @@ def port_open(host, port):
         return False
 
 
-def start_temp_server(tmp_dir):
-    srv_dir = tmp_dir / 'server'
+def start_temp_server(tmp_dir, port_en=False):
+    srv_dir = tmp_dir / ('server-en' if port_en else 'server-ja')
     srv_dir.mkdir(parents=True, exist_ok=True)
     lrc_path = tmp_dir / 'paperMoon00.lrc'
     lrc_path.write_text(EN_DEMO_LRC, encoding='utf-8')
@@ -150,14 +150,18 @@ def start_temp_server(tmp_dir):
         'file = ROOT/"music/final"/t.get("lyrics",t.get("audio",t["id"])+".lrc")',
         f'file = Path({str(lrc_path)!r}) if t["id"] == "paperMoon00" else ROOT/"music/final"/t.get("lyrics",t.get("audio",t["id"])+".lrc")',
     )
+    en_patch = (
+        f'        for _vid, (_t, _vw, _ag) in {EN_VIDEO_OVERRIDES!r}.items():\n'
+        '            if _vid in self.videos:\n'
+        '                self.videos[_vid].update(title=_t, views=_vw, age=_ag)\n'
+        if port_en else ''
+    )
     src = src.replace(
         'self.pages = {x["id"]:x for x in self.items if "seconds" not in x}',
         'self.pages = {x["id"]:x for x in self.items if "seconds" not in x}\n'
         '        self.tracks["paperMoon00"].update(seconds=139, audio="tsuzukikara", video="tsuzukikara", plays="48K views", likes="3.2K", age="3 weeks ago")\n'
         '        self.channels["UCfilmMarblepost00000003"]["subscribers"] = "129K subscribers"\n'
-        f'        for _vid, (_t, _vw, _ag) in {EN_VIDEO_OVERRIDES!r}.items():\n'
-        '            if _vid in self.videos:\n'
-        '                self.videos[_vid].update(title=_t, views=_vw, age=_ag)',
+        + en_patch,
     )
     src = src.replace(
         'CACHE = HERE / "cache"',
@@ -386,10 +390,140 @@ def capture_ja_studio():
         p.stop()
 
 
+def clean_compact_chrome(img):
+    """Remove obsolete ALPHA text strictly right of 'UltraFastYT' in 940x529->1536x864 captures, keeping the full wordmark intact."""
+    im = img.convert('RGB')
+    w, h = im.size
+    tb_bg = im.getpixel((int(w * 0.22), int(h * 0.04)))
+    # In 940x529 scaled to 1536x864, UltraFastYT ends ~x=200 (0.13*w); ALPHA sits around x=212..282 (0.138..0.190*w).
+    erase_box(im, (int(w * 0.135), int(h * 0.02), int(w * 0.195), int(h * 0.068)), tb_bg)
+    # Remove tiny left-bottom status dot next to sound details if present
+    sb_bg = im.getpixel((int(w * 0.012), int(h * 0.85)))
+    for y in range(int(h * 0.80), int(h * 0.89)):
+        for x in range(int(w * 0.012), int(w * 0.045)):
+            r, g, b = im.getpixel((x, y))
+            if (g > r + 20 and g > 90) or (b > r + 35 and b > 140):
+                erase_box(im, (x - 4, y - 4, x + 5, y + 5), sb_bg)
+    return im
+
+
+def capture_compact_locale(tag, locale, main_id, queue_ids, seek_s, save_stage, save_cinema=None, save_mobile=None):
+    """Capture uncropped 16:9 native app window at 940x529 logical so stage enters HeroDensity::Compact with matte studio-noir."""
+    w, h, scale = 940, 529, 2.0
+    out_w, out_h = 1536, 864
+    p = film.Player(tag, scale=scale, args=('--no-tray',))
+    p.data.mkdir(parents=True, exist_ok=True)
+    for f in p.data.glob('library.db*'):
+        f.unlink()
+    for f in Path('M:/ufyt-film/stage/base/rytm-portable').glob('library.db*'):
+        shutil.copy2(f, p.data / f.name)
+    base_cfg = film.CONFIG
+    film.CONFIG = (
+        base_cfg
+        .replace('locale = "ja"', f'locale = "{locale}"')
+        .replace('waveform_fx_mode = "dynamic"', 'waveform_fx_mode = "off"')
+        .replace('\n[eq]\n', '\nalbum_art_adaptive_tint = false\nglass_mode = "off"\n\n[eq]\n')
+        + '\n[stage]\nvisualizer = "off"\n'
+    )
+    try:
+        p.prepare('')
+    finally:
+        film.CONFIG = base_cfg
+
+    rect = (film.SCREEN[0], film.SCREEN[1], round(w * scale), round(h * scale))
+    p.start(rect=rect)
+    try:
+        ds = p.api('GET', '/api/audio/devices')['devices']
+        dev = next((d['id'] for d in ds if d['name'].startswith('CABLE Input')), ds[0]['id'])
+        p.api('POST', '/api/audio/output', {'device_id': dev, 'exclusive': False})
+        p.api('POST', '/api/player/volume', {'volume': 0.8, 'muted': False})
+        p.api('PUT', '/api/player/autoplay', {'on': False})
+        tracks = find_tracks_map(p)
+        p.api('DELETE', '/api/player/queue')
+        queue_tracks = [tracks[main_id]] + [tracks[qid] for qid in queue_ids]
+        p.api('POST', '/api/player/queue', {
+            'tracks': queue_tracks,
+            'play_now': True,
+            'start_index': 0,
+            'shuffle': False,
+        })
+        wait_playing(p)
+        p.api('POST', '/api/ui/command', {'type': 'navigate', 'view': 'stage', 'axis': 'music'})
+        p.api('POST', '/api/player/seek', {'position_ms': round(seek_s * 1000)})
+        time.sleep(0.9)
+        p.api('POST', '/api/player/pause')
+        time.sleep(0.5)
+        st2 = p.state()
+        print(f'[compact {locale}] state={st2.get("status")} pos={st2.get("position_ms")}')
+        shot = clean_compact_chrome(p.picture().resize((out_w, out_h), Image.Resampling.LANCZOS))
+        if save_stage.suffix == '.webp':
+            shot.save(save_stage, 'WEBP', quality=92, method=6)
+        else:
+            shot.save(save_stage, 'PNG', optimize=True)
+        print(f'Saved {save_stage} ({save_stage.stat().st_size} bytes)')
+
+        if save_mobile is not None:
+            # Crisp content crop of the compact Stage panel (album + title + large lyrics + progress) without sidebar or edge collision
+            mob = shot.crop((364, 72, 1536, 756))
+            mob.save(save_mobile, 'WEBP', quality=92, method=6)
+            print(f'Saved {save_mobile} ({save_mobile.stat().st_size} bytes)')
+
+        if save_cinema is not None:
+            p.api('POST', '/api/player/resume')
+            time.sleep(0.2)
+            p.api('POST', '/api/player/seek', {'position_ms': 43000})
+            p.api('POST', '/api/ui/command', {'type': 'navigate', 'view': 'home', 'axis': 'music'})
+            time.sleep(0.4)
+            p.key('V')
+            time.sleep(3.2)
+            cin = clean_compact_chrome(p.picture().resize((out_w, out_h), Image.Resampling.LANCZOS))
+            cin.save(save_cinema, 'WEBP', quality=92, method=6)
+            print(f'Saved {save_cinema} ({save_cinema.stat().st_size} bytes)')
+    finally:
+        p.stop()
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else 'all'
     if mode in ('all', 'ja_cinema'):
         build_ja_cinema()
+    if mode == 'r4_capture':
+        tmp_dir = Path(tempfile.mkdtemp(prefix='ufyt-shot-server-'))
+        try:
+            # JA capture with native Japanese video titles
+            srv_ja = start_temp_server(tmp_dir, port_en=False)
+            print('Started JA temp loopback server on https://127.0.0.77:443')
+            try:
+                capture_compact_locale(
+                    'docs-r4-ja', 'ja', 'tsuzukikara', JA_QUEUE_IDS, 43.0,
+                    OUT / 'screen-stage.png',
+                    save_cinema=OUT / 'screen-cinema-ja.webp',
+                    save_mobile=OUT / 'screen-stage-mobile.webp',
+                )
+            finally:
+                srv_ja.kill()
+                srv_ja.wait(10)
+            time.sleep(0.6)
+            # EN capture with English-localized titles
+            srv_en = start_temp_server(tmp_dir, port_en=True)
+            print('Started EN temp loopback server on https://127.0.0.77:443')
+            try:
+                capture_compact_locale(
+                    'docs-r4-en', 'en', 'paperMoon00', EN_QUEUE_IDS, 42.0,
+                    OUT / 'screen-stage-en.webp',
+                    save_cinema=OUT / 'screen-cinema-en.webp',
+                    save_mobile=OUT / 'screen-stage-mobile-en.webp',
+                )
+            finally:
+                srv_en.kill()
+                srv_en.wait(10)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            for tag in ('docs-r4-ja', 'docs-r4-en'):
+                d = FILM_ROOT / 'stage' / tag
+                if d.exists():
+                    shutil.rmtree(d, ignore_errors=True)
+        return
     if mode in ('all', 'capture', 'en_capture', 'r3_capture'):
         tmp_dir = Path(tempfile.mkdtemp(prefix='ufyt-shot-server-'))
         srv_proc = None
