@@ -329,8 +329,8 @@ def capture_locale(tag, locale, main_id, queue_ids, seek_s, save_stage, save_cin
 
 
 def dedupe_home_db(db_path):
-    """Remove duplicate-album tracks from the TEMP copy of library.db so Home shows 6 distinct covers."""
-    dupes = ('shudenMado0', 'rokujoUmi00', 'tadaimaRen0', 'hanbunYoru0', 'kageOkuri00', 'nijiRecipe0', 'butter00000', 'vLive000001')
+    """Remove duplicate-album and meal-tray cover tracks from the TEMP copy of library.db so Home shows 6 distinct music covers."""
+    dupes = ('shudenMado0', 'rokujoUmi00', 'tadaimaRen0', 'hanbunYoru0', 'kageOkuri00', 'nijiRecipe0', 'butter00000', 'vLive000001', 'amadareTei0')
     con = sqlite3.connect(db_path)
     try:
         con.executemany('DELETE FROM play_history WHERE track_id = ?', [(t,) for t in dupes])
@@ -519,7 +519,7 @@ def stamp_brand_icon(img):
     """Replace ONLY the legacy top-left app icon (first contiguous non-bg run) with icon-256.png, never touching 'UltraFastYT'."""
     im = img.convert('RGBA')
     w, h = im.size
-    tb_bg = im.getpixel((int(w * 0.22), int(h * 0.032)))[:3]
+    tb_bg = im.getpixel((4, int(h * 0.032)))[:3]
     y_lo, y_hi = int(h * 0.008), int(h * 0.062)
     def col_has_fg(x):
         return any(
@@ -530,7 +530,7 @@ def stamp_brand_icon(img):
         )
     # Find FIRST contiguous run of columns (strictly the icon square, stopping at the gap before 'U').
     x0 = x1 = None
-    for x in range(int(w * 0.006), int(w * 0.06)):
+    for x in range(int(w * 0.006), int(w * 0.045)):
         if col_has_fg(x):
             if x0 is None:
                 x0 = x
@@ -552,12 +552,13 @@ def stamp_brand_icon(img):
     if not ys:
         return im.convert('RGB')
     by0, by1 = min(ys), max(ys)
-    # Make exact square matching icon width
-    side = min(max(x1 - x0 + 1, by1 - by0 + 1), int(h * 0.048))
+    # Make exact square matching icon width (never spilling onto the wordmark)
+    side = min(max(x1 - x0 + 1, by1 - by0 + 1), int(h * 0.048), 36)
     cx = (x0 + x1 + 1) // 2
     cy = (by0 + by1 + 1) // 2
     ix0 = cx - side // 2
     iy0 = cy - side // 2
+    print(f'stamp_brand_icon ({w}x{h}): x={x0}..{x1} y={by0}..{by1} side={side} pos=({ix0},{iy0}) bg={tb_bg}')
     ImageDraw.Draw(im).rectangle((x0 - 2, by0 - 2, x1 + 2, by1 + 2), fill=(*tb_bg, 255))
     icon = Image.open(OUT / 'icon-256.png').convert('RGBA').resize((side, side), Image.Resampling.LANCZOS)
     im.alpha_composite(icon, (ix0, iy0))
@@ -660,8 +661,264 @@ def capture_r5_locale(tag, locale, main_id, queue_ids, seek_s, save_stage, save_
         p.stop()
 
 
+def clean_alpha_dynamic(img):
+    """Remove obsolete ALPHA badge strictly after the icon+wordmark runs, plus bottom-left status dot if present."""
+    im = img.convert('RGB')
+    w, h = im.size
+    tb_bg = im.getpixel((int(w * 0.24), int(h * 0.032)))
+    y_lo, y_hi = int(h * 0.012), int(h * 0.058)
+
+    def col_has_fg(x):
+        return any(
+            abs(im.getpixel((x, y))[0] - tb_bg[0])
+            + abs(im.getpixel((x, y))[1] - tb_bg[1])
+            + abs(im.getpixel((x, y))[2] - tb_bg[2]) > 38
+            for y in range(y_lo, y_hi)
+        )
+
+    runs = []
+    in_run = False
+    start = 0
+    for x in range(int(w * 0.006), int(w * 0.22)):
+        fg = col_has_fg(x)
+        if fg and not in_run:
+            start = x
+            in_run = True
+        elif not fg and in_run:
+            runs.append((start, x - 1))
+            in_run = False
+    if in_run:
+        runs.append((start, int(w * 0.22) - 1))
+
+    # Group nearby glyph columns (gap <= 6 px) into icon, wordmark, and optional trailing ALPHA run
+    groups = []
+    for r0, r1 in runs:
+        if groups and (r0 - groups[-1][1]) <= 6:
+            groups[-1] = (groups[-1][0], r1)
+        else:
+            groups.append((r0, r1))
+
+    # Print detected groups for easy verification
+    print(f'Titlebar fg groups ({w}x{h}): {groups}')
+    if len(groups) >= 3:
+        wordmark_x1 = groups[1][1]
+        for g0, g1 in groups[2:]:
+            if g0 > wordmark_x1 + 6 and g1 < int(w * 0.22):
+                erase_box(im, (max(wordmark_x1 + 5, g0 - 3), int(h * 0.008), min(int(w * 0.22), g1 + 3), int(h * 0.064)), tb_bg)
+
+    sb_bg = im.getpixel((int(w * 0.012), int(h * 0.85)))
+    for y in range(int(h * 0.80), int(h * 0.99)):
+        for x in range(int(w * 0.008), int(w * 0.042)):
+            r, g, b = im.getpixel((x, y))
+            if (g > r + 25 and g > b + 20 and g > 100) or (b > r + 35 and b > 140):
+                erase_box(im, (max(0, x - 4), max(0, y - 4), min(w, x + 5), min(h, y + 5)), sb_bg)
+    return im
+
+
+def capture_r6_stage_locale(tag, locale, main_id, queue_ids, seek_s, save_stage, save_mobile):
+    """Capture actively playing 936x592->1520x960 Compact Stage with calm 1.40x synced lyrics and no Kinetic HUD."""
+    w, h, scale = 936, 592, 2.0
+    out_w, out_h = 1520, 960
+    p = film.Player(tag, scale=scale, args=('--no-tray',))
+    p.data.mkdir(parents=True, exist_ok=True)
+    for f in p.data.glob('library.db*'):
+        f.unlink()
+    for f in Path('M:/ufyt-film/stage/base/rytm-portable').glob('library.db*'):
+        shutil.copy2(f, p.data / f.name)
+    base_cfg = film.CONFIG
+    film.CONFIG = (
+        base_cfg
+        .replace('locale = "ja"', f'locale = "{locale}"')
+        .replace('waveform_fx_mode = "dynamic"', 'waveform_fx_mode = "off"')
+        .replace('\n[eq]\n', '\nalbum_art_adaptive_tint = false\nglass_mode = "off"\n\n[eq]\n')
+        + '\n[stage]\nvisualizer = "off"\nlyrics = "calm"\nfont_scale = 1.40\n'
+    )
+    try:
+        p.prepare('')
+    finally:
+        film.CONFIG = base_cfg
+
+    rect = (film.SCREEN[0], film.SCREEN[1], round(w * scale), round(h * scale))
+    p.start(rect=rect)
+    try:
+        ds = p.api('GET', '/api/audio/devices')['devices']
+        dev = next((d['id'] for d in ds if d['name'].startswith('CABLE Input')), ds[0]['id'])
+        p.api('POST', '/api/audio/output', {'device_id': dev, 'exclusive': False})
+        p.api('POST', '/api/player/volume', {'volume': 0.8, 'muted': False})
+        p.api('PUT', '/api/player/autoplay', {'on': False})
+        tracks = find_tracks_map(p)
+        p.api('DELETE', '/api/player/queue')
+        queue_tracks = [tracks[main_id]] + [tracks[qid] for qid in queue_ids if qid != main_id]
+        p.api('POST', '/api/player/queue', {
+            'tracks': queue_tracks,
+            'play_now': True,
+            'start_index': 0,
+            'shuffle': False,
+        })
+        wait_playing(p)
+        p.api('POST', '/api/ui/command', {'type': 'navigate', 'view': 'stage', 'axis': 'music'})
+        p.api('POST', '/api/player/seek', {'position_ms': round(seek_s * 1000)})
+        time.sleep(1.0)
+        st2 = p.state()
+        print(f'[r6 {locale}] state={st2.get("status")} pos={st2.get("position_ms")}')
+        shot = stamp_brand_icon(clean_compact_chrome(p.picture().resize((out_w, out_h), Image.Resampling.LANCZOS)))
+        if save_stage.suffix == '.webp':
+            shot.save(save_stage, 'WEBP', quality=92, method=6)
+        else:
+            shot.save(save_stage, 'PNG', optimize=True)
+        print(f'Saved {save_stage} ({save_stage.stat().st_size} bytes)')
+
+        mob = shot.crop((356, 76, 1520, 816))
+        mob.save(save_mobile, 'WEBP', quality=92, method=6)
+        print(f'Saved {save_mobile} ({save_mobile.stat().st_size} bytes)')
+    finally:
+        p.stop()
+
+
+def stamp_studio_icon_1536(img):
+    """Replace ONLY the legacy 22x22 top-left icon at (17, 12) in 1536x864 studio captures, leaving 'UltraFastYT' untouched."""
+    im = img.convert('RGBA')
+    tb_bg = im.getpixel((4, 24))[:3]
+    ImageDraw.Draw(im).rectangle((15, 10, 41, 36), fill=(*tb_bg, 255))
+    icon = Image.open(OUT / 'icon-256.png').convert('RGBA').resize((22, 22), Image.Resampling.LANCZOS)
+    im.alpha_composite(icon, (17, 12))
+    return im.convert('RGB')
+
+
+def capture_r6_studio():
+    """Capture Home, Copilot, and EQ at 1536x864 logical so every row stays unclipped, with 6 clean music covers and matching brand mark."""
+    w, h, scale = 1536, 864, 2.0
+    out_w, out_h = 1536, 864
+    p = film.Player('docs-r6-studio', scale=scale, args=('--no-tray',))
+    p.data.mkdir(parents=True, exist_ok=True)
+    for f in p.data.glob('library.db*'):
+        f.unlink()
+    for f in Path('M:/ufyt-film/stage/base/rytm-portable').glob('library.db*'):
+        shutil.copy2(f, p.data / f.name)
+    dedupe_home_db(p.data / 'library.db')
+    base_cfg = film.CONFIG
+    film.CONFIG = (
+        base_cfg
+        .replace('auto_headroom = false', 'auto_headroom = true')
+        .replace('waveform_fx_mode = "dynamic"', 'waveform_fx_mode = "off"')
+        .replace('\n[eq]\n', '\nalbum_art_adaptive_tint = false\nglass_mode = "off"\n\n[eq]\n')
+        + 'enabled = true\n'
+        + 'preset = "Bass Boost"\n'
+        + 'bands_db = [6.0, 5.0, 3.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]\n'
+        + 'loudness_norm = true\n'
+        + 'true_peak_limiter = true\n'
+        + '\n[stage]\nvisualizer = "off"\nlyrics = "calm"\nfont_scale = 1.40\n'
+    )
+    try:
+        p.prepare('')
+    finally:
+        film.CONFIG = base_cfg
+
+    rect = (film.SCREEN[0], film.SCREEN[1], round(w * scale), round(h * scale))
+    p.start(rect=rect)
+    try:
+        ds = p.api('GET', '/api/audio/devices')['devices']
+        dev = next((d['id'] for d in ds if d['name'].startswith('CABLE Input')), ds[0]['id'])
+        p.api('POST', '/api/audio/output', {'device_id': dev, 'exclusive': False})
+        p.api('POST', '/api/player/volume', {'volume': 0.8, 'muted': False})
+        p.api('PUT', '/api/player/autoplay', {'on': False})
+        tracks = find_tracks_map(p)
+        p.api('DELETE', '/api/player/queue')
+        queue_tracks = [tracks['tsuzukikara']] + [tracks[qid] for qid in JA_QUEUE_IDS]
+        p.api('POST', '/api/player/queue', {
+            'tracks': queue_tracks,
+            'play_now': True,
+            'start_index': 0,
+            'shuffle': False,
+        })
+        wait_playing(p)
+        p.api('POST', '/api/player/seek', {'position_ms': 43000})
+
+        p.api('POST', '/api/ui/command', {'type': 'navigate', 'view': 'home', 'axis': 'music'})
+        time.sleep(2.2)
+        home = stamp_studio_icon_1536(clean_chrome(p.picture().resize((out_w, out_h), Image.Resampling.LANCZOS)))
+        home.save(OUT / 'screen-home.png', 'PNG', optimize=True)
+        print(f'Saved {OUT / "screen-home.png"} ({(OUT / "screen-home.png").stat().st_size} bytes)')
+
+        p.key('J', mods='ctrl')
+        time.sleep(1.5)
+        cop = stamp_studio_icon_1536(clean_chrome(p.picture().resize((out_w, out_h), Image.Resampling.LANCZOS)))
+        cop.save(OUT / 'screen-copilot.png', 'PNG', optimize=True)
+        print(f'Saved {OUT / "screen-copilot.png"} ({(OUT / "screen-copilot.png").stat().st_size} bytes)')
+
+        p.key('Escape')
+        time.sleep(0.6)
+        p.api('POST', '/api/player/eq', {
+            'enabled': True,
+            'preset': 'Bass Boost',
+            'bands_db': [6.0, 5.0, 3.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            'loudness_norm': True,
+            'crossfade_secs': 0.0,
+            'bass_boost': 0.0,
+            'true_peak_limiter': True,
+            'auto_headroom': True,
+        })
+        p.key('E')
+        time.sleep(1.6)
+        eq = stamp_studio_icon_1536(clean_chrome(p.picture().resize((out_w, out_h), Image.Resampling.LANCZOS)))
+        eq.save(OUT / 'screen-eq.png', 'PNG', optimize=True)
+        print(f'Saved {OUT / "screen-eq.png"} ({(OUT / "screen-eq.png").stat().st_size} bytes)')
+    finally:
+        p.stop()
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else 'all'
+    if mode == 'r6_studio':
+        tmp_dir = Path(tempfile.mkdtemp(prefix='ufyt-shot-server-'))
+        try:
+            srv_ja = start_temp_server(tmp_dir, port_en=False)
+            print('Started JA temp loopback server on https://127.0.0.77:443')
+            try:
+                capture_r6_studio()
+            finally:
+                srv_ja.kill()
+                srv_ja.wait(10)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            d = FILM_ROOT / 'stage' / 'docs-r6-studio'
+            if d.exists():
+                shutil.rmtree(d, ignore_errors=True)
+        return
+    if mode == 'r6_capture':
+        tmp_dir = Path(tempfile.mkdtemp(prefix='ufyt-shot-server-'))
+        try:
+            srv_ja = start_temp_server(tmp_dir, port_en=False)
+            print('Started JA temp loopback server on https://127.0.0.77:443')
+            try:
+                capture_r6_stage_locale(
+                    'docs-r6-ja', 'ja', 'kaerimichi0', JA_QUEUE_IDS, 41.0,
+                    OUT / 'screen-stage.png',
+                    OUT / 'screen-stage-mobile.webp',
+                )
+                capture_r6_studio()
+            finally:
+                srv_ja.kill()
+                srv_ja.wait(10)
+            time.sleep(0.6)
+            srv_en = start_temp_server(tmp_dir, port_en=True)
+            print('Started EN temp loopback server on https://127.0.0.77:443')
+            try:
+                capture_r6_stage_locale(
+                    'docs-r6-en', 'en', 'northbound0', EN_QUEUE_IDS, 41.0,
+                    OUT / 'screen-stage-en.webp',
+                    OUT / 'screen-stage-mobile-en.webp',
+                )
+            finally:
+                srv_en.kill()
+                srv_en.wait(10)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            for tag in ('docs-r6-ja', 'docs-r6-en', 'docs-r6-studio'):
+                d = FILM_ROOT / 'stage' / tag
+                if d.exists():
+                    shutil.rmtree(d, ignore_errors=True)
+        return
     if mode == 'r5_capture':
         # Also refresh top-left brand mark on existing Home / EQ / Copilot screenshots
         for fname in ('screen-home.png', 'screen-eq.png', 'screen-copilot.png'):

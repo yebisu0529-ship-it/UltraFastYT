@@ -241,7 +241,8 @@ kbd {
   background: var(--raised);
   box-shadow: inset 0 0 0 1px var(--hair);
   font-size: .8125rem;
-  font-weight: 500;
+  font-weight: 600;
+  letter-spacing: .01em;
   line-height: 1.5;
   white-space: nowrap;
 }
@@ -279,7 +280,7 @@ summary .ico { width: 18px; height: 18px; color: var(--soft); transition: transf
 .top-tools { display: flex; align-items: center; gap: 12px; margin-left: auto; }
 .top-github { display: none; align-items: center; min-height: 36px; padding-inline: 6px; color: var(--soft); }
 /* Outlined, so the download button beside the headline stays the only filled one on the first screen. */
-.top-get { min-height: 36px; padding: 4px 14px 4px 11px; gap: 7px; background: none; box-shadow: inset 0 0 0 1px rgb(255 255 255 / .2); color: var(--ink); font-size: .8125rem; white-space: nowrap; }
+.top-get { min-height: 36px; padding: 4px 14px 4px 11px; gap: 7px; background: none; box-shadow: inset 0 0 0 1px rgb(255 255 255 / .2); color: var(--ink); font-size: .8125rem; font-weight: 600; letter-spacing: .01em; white-space: nowrap; }
 .top-get:hover { background: var(--raised); }
 .top-get:active { background: var(--panel); }
 .top-get .ico { width: 17px; height: 17px; }
@@ -333,33 +334,35 @@ main > .hero { padding-block: 0 32px; }
 .bay { position: relative; aspect-ratio: 19 / 12; }
 .pane { position: absolute; inset: 0; border-radius: var(--round-window); background: #0e1014; box-shadow: var(--window-edge); overflow: hidden; }
 .pane video { width: 100%; height: 100%; }
-.cover, .film-play { display: none; }
-.js .cover { position: absolute; inset: 0; display: block; }
-/* The whole window starts the film. Only the chip on its lower edge is drawn, where it covers none of the app. */
-.js .film-play { position: absolute; inset: 0; display: block; width: 100%; padding: 0; border: 0; border-radius: var(--round-window); background: none; }
-:root[data-film="open"] :is(.cover, .film-play) { display: none; }
-.film-chip {
-  position: absolute;
-  right: 20px;
-  bottom: -22px;
+/* A still of the app lies over the film until someone starts it, by the picture or by the button under it. */
+.cover { display: none; }
+.js .cover { position: absolute; inset: 0; display: block; cursor: pointer; }
+:root[data-film="open"] .cover { display: none; }
+/* Positioned, because the shadow of the window would otherwise darken the words. */
+.film-foot { position: relative; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-top: 12px; color: var(--soft); font-size: .75rem; line-height: 1.6; }
+.film-foot > span { flex: 1 1 15rem; text-wrap: balance; }
+.film-play {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  min-height: 36px;
-  padding: 0 16px 0 12px;
+  gap: 7px;
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid rgb(255 255 255 / .2);
   border-radius: var(--round-control);
-  background: #20242d;
-  box-shadow: inset 0 0 0 1px rgb(255 255 255 / .2), 0 10px 20px -8px rgb(0 0 0 / .9);
+  background: none;
   color: var(--ink);
-  font-size: .8125rem;
-  font-weight: 700;
-  line-height: 1.4;
-  white-space: nowrap;
+  font-weight: 500;
+  letter-spacing: .01em;
+  line-height: 1.5;
+  text-align: left;
   transition: background-color 140ms ease;
 }
-.film-play:hover .film-chip { background: #2d323d; }
-.film-chip .play { width: 16px; height: 16px; color: var(--amber); }
-.film figcaption { margin-top: 11px; padding-right: 12rem; color: var(--soft); font-size: .75rem; line-height: 1.6; text-wrap: balance; }
+.film-play:hover, .bay:hover + .film-foot .film-play { background: var(--raised); }
+.film-play .play { width: 14px; height: 14px; color: var(--amber); }
+/* While the film itself shows there is nothing to press. Its name and version stay as plain words, on the edge of the
+   window. The hidden button keeps its size, so nothing moves. */
+:root:is([data-film="open"], :not(.js)) .film-play { visibility: hidden; pointer-events: none; }
+:root:is([data-film="open"], :not(.js)) .film-name { visibility: visible; color: var(--soft); translate: 13px 0; }
 
 .still { position: absolute; inset: 0; background: #0e1014; }
 .still img { width: 100%; height: 100%; object-fit: contain; }
@@ -627,7 +630,7 @@ main > .hero { padding-block: 0 32px; }
 .files tbody th b { margin-right: 4px; color: var(--ink); font-size: .9375rem; }
 .files td { color: var(--text); white-space: nowrap; }
 .files td:last-child { grid-column: 1 / -1; }
-.files td a { display: flex; align-items: center; justify-content: center; min-height: 40px; padding: 4px 14px; border-radius: var(--round-chip); background: var(--raised); box-shadow: inset 0 0 0 1px var(--hair); color: var(--ink); font-weight: 700; line-height: 1.4; text-decoration: none; }
+.files td a { display: flex; align-items: center; justify-content: center; min-height: 40px; padding: 4px 14px; border-radius: var(--round-chip); background: var(--raised); box-shadow: inset 0 0 0 1px var(--hair); color: var(--ink); font-weight: 600; letter-spacing: .01em; line-height: 1.4; text-decoration: none; }
 .files td a:hover { background: var(--raised-hover); }
 .files tr[data-on="true"] { background: rgb(255 255 255 / .035); }
 .files tr[data-on="true"] td a { background: var(--amber); box-shadow: inset 0 1px 0 rgb(255 255 255 / .3); color: var(--on-amber); }
@@ -668,6 +671,10 @@ main > .hero { padding-block: 0 32px; }
 .facts dd { min-width: 0; color: var(--text); }
 .cmd { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 30px; color: var(--ink); }
 .cmd .copy { min-height: 28px; padding: 2px 11px; font-size: .75rem; }
+/* Opening the app is the step that counts. The video engine is optional, so its row steps back. */
+#setupPanel .facts > div:first-child code { font-size: .875rem; }
+#setupPanel .facts > div + div :is(dt, dd, .cmd) { color: var(--soft); }
+#setupPanel .facts > div + div dt { font-weight: 500; }
 
 .closing { display: grid; justify-items: center; text-align: center; }
 .closing h2 { font-size: clamp(1.625rem, 3vw, 2.625rem); }
@@ -706,8 +713,8 @@ main > .calm { padding-block: 0; }
 .tools .fine { padding-top: 9px; border-top: 1px solid var(--line); }
 
 .reach { display: grid; gap: 10px; }
-.reach .act { min-height: 46px; font-size: .875rem; }
-.send > summary { justify-content: space-between; }
+.reach .act { min-height: 46px; font-size: .875rem; font-weight: 600; letter-spacing: .01em; }
+.send > summary { display: flex; justify-content: space-between; }
 .send > p { margin-block: 14px 10px; color: var(--text); font-size: .875rem; }
 .form { display: grid; gap: 10px; padding-bottom: 6px; }
 .form .seg { justify-self: start; }
@@ -743,15 +750,17 @@ main > .calm { padding-block: 0; }
   .mob-nav a { min-height: 32px; }
   .platforms { margin-bottom: -8px; padding-top: 24px; }
   .pitch { display: contents; }
-  /* A phone cannot run the app, so sending the page to a PC is the one button here, and the file is a line under it.
-     Copying needs the script. */
+  /* A phone cannot run the app, so sending the page to a PC is the filled button here, and the file is an outlined one
+     under it. Copying needs the script. */
   .js .get-copy { display: flex; min-height: 54px; font-size: 1.0625rem; }
-  .js .get-split { grid-template-columns: auto 40px; justify-content: center; gap: 0; background: none; color: var(--text); }
-  .js .get-split .get-main { grid-template-columns: auto; min-height: 46px; padding: 3px 0 3px 40px; background: none; box-shadow: none; text-align: center; }
+  .js .get { gap: 10px; }
+  .js .get-split { grid-template-columns: minmax(0, auto) 52px; gap: 0; width: fit-content; max-width: 100%; margin-inline: auto; background: none; box-shadow: inset 0 0 0 1px rgb(255 255 255 / .2); color: var(--ink); }
+  .js .get-split .get-main { grid-template-columns: auto; min-height: 50px; padding: 5px 16px; background: none; box-shadow: none; text-align: center; }
   .js .get-split .get-main .ico { display: none; }
-  .js .get-split .get-label { font-size: .875rem; font-weight: 500; text-decoration: underline 1px rgb(255 255 255 / .32); text-underline-offset: .24em; }
+  .js .get-split .get-label { font-size: .875rem; font-weight: 600; letter-spacing: .01em; }
   .js .get-split .get-meta { color: var(--soft); font-size: .75rem; }
-  .js .get-os { place-items: start; padding: 5px 0 0 6px; background: none; box-shadow: none; }
+  .js .get-os { background: none; box-shadow: none; }
+  .js .get-os::before { content: ""; position: absolute; inset-block: 11px; left: 0; border-left: 1px solid rgb(255 255 255 / .2); }
   /* The stage has its own picture for phones. The video screen is cut to the film: --w wide, from (--x, --y). */
   .bay { aspect-ratio: 1164 / 740; }
   .cover .still-cinema img {
@@ -763,8 +772,7 @@ main > .calm { padding-block: 0; }
     height: auto;
     translate: calc(var(--x) / -1520 * 100%) calc(var(--y) / -960 * 100%);
   }
-  .film-chip { right: 12px; bottom: -18px; }
-  .film figcaption { margin-top: 24px; padding-right: 0; }
+  :root:is([data-film="open"], :not(.js)) .film-name { translate: -34px 0; }
   .drawer > summary { font-size: .84375rem; }
   .quick > summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 12px; }
   .quick > summary .dots { grid-area: 2 / 1; font-size: .75rem; }
@@ -782,6 +790,7 @@ main > .calm { padding-block: 0; }
 }
 
 @media (width < 350px) {
+  :lang(en) h1 { font-size: 1.625rem; }
   .presets { grid-template-columns: repeat(2, 1fr); }
 }
 
@@ -805,7 +814,7 @@ main > .calm { padding-block: 0; }
   .bar strong { font-size: 1.125rem; line-height: 1.35; }
   .method-drawer > summary { padding-inline: 24px 18px; }
   .method-drawer .spec { padding-inline: 24px; }
-  .showcase { grid-template-columns: auto minmax(0, 1fr); align-items: center; }
+  .showcase { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
   .showcase > .seg { justify-self: end; }
   :is(.screen, .showcase-say) { grid-column: 1 / -1; }
   .tape-deck { grid-template-columns: auto minmax(0, 1fr) auto; gap: 20px; }
@@ -867,11 +876,14 @@ main > .calm { padding-block: 0; }
   .hero-grid, .split, .calm-row { grid-template-columns: var(--spine); column-gap: var(--spine-gap); }
 
   /* The first screen ends exactly where the window does, up to a 900px tall one, so the next section never peeks in. */
-  main > .hero { display: grid; min-height: min(100svh - var(--bar), 844px); padding-block: 32px; }
-  .hero-grid { grid-template-rows: 1fr auto; row-gap: 32px; align-items: center; }
-  .pitch { container-type: inline-size; gap: 0; padding-bottom: 30px; }
+  main > .hero { display: grid; min-height: min(100svh - var(--bar), 844px); padding-block: 28px; }
+  .hero-grid { grid-template-rows: 1fr auto; row-gap: 24px; align-items: center; }
+  /* The space under the words is the height of the caption, so they stand centred on the window beside them. */
+  .pitch { container-type: inline-size; gap: 0; padding-bottom: 44px; }
   .platforms { margin-bottom: 14px; }
   h1 { margin-bottom: 18px; font-size: 11.2cqi; }
+  /* One sentence on each line. */
+  :lang(en) h1 { font-size: 9.4cqi; }
   .lead { font-size: clamp(1rem, 3.15cqi, 1.0625rem); }
   /* Ends the first line with the first sentence. */
   :lang(ja) .lead { max-width: 25em; }
@@ -895,17 +907,23 @@ main > .calm { padding-block: 0; }
   #feedback h2 { display: grid; align-content: center; min-height: 46px; }
 }
 
-/* The title and the words about a screen stand beside it, so the window can take the rest of the width. */
+/* The title and the words about a screen stand beside it, so the window can take the rest of the width. The title starts
+   level with the tabs and may run on beside the window. The first row has a fixed height so that it never pushes the window down. */
 @media (min-width: 1200px) {
-  .showcase { grid-template: auto 1fr / minmax(0, 1fr) minmax(0, min(100% - 236px, 1040px)); gap: 14px 36px; }
-  .showcase > .seg { justify-self: start; }
-  .screen { grid-area: 2 / 2; }
-  .showcase-say { grid-area: 2 / 1; align-self: start; gap: 14px; }
+  .showcase { grid-template: 40px auto 1fr / minmax(0, 1fr) minmax(0, min(100% - 236px, 1040px)); align-items: start; gap: 14px 36px; }
+  .showcase > h2 { grid-row: 1 / 3; }
+  .showcase > .seg { grid-area: 1 / 2; justify-self: start; }
+  .screen { grid-area: 2 / 2 / 4; }
+  .showcase-say { grid-area: 3 / 1; gap: 14px; }
+}
+/* The title has 200px here. At this size its first clause still fits on one line. */
+@media (min-width: 1200px) and (width < 1400px) {
+  .showcase > h2 { font-size: 1.6875rem; }
 }
 
 @supports (corner-shape: squircle) {
   :root { --round-window: 20px; --round-panel: 20px; --round-control: 16px; --round-chip: 12px; }
-  .pane, .film-play, .film-chip, .tape-window, .screen, .screen img, .panel, .drawer, .act, .get-split, .get-os, .seg, .seg > *, .ab, .ab > span, .vkey, .vkey > *, .route li, .line-panel, .copy, .files td a, .field :is(textarea, input), kbd { corner-shape: squircle; }
+  .pane, .film-play, .tape-window, .screen, .screen img, .panel, .drawer, .act, .get-split, .get-os, .seg, .seg > *, .ab, .ab > span, .vkey, .vkey > *, .route li, .line-panel, .copy, .files td a, .field :is(textarea, input), kbd { corner-shape: squircle; }
   .vkey > kbd { border-radius: 11px; }
 }
 
