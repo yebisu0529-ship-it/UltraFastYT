@@ -6,12 +6,12 @@
 
 **Lightweight, Hi-Fi YouTube Music & 4K Synced YouTube Cinema.**
 
-[Download Site](https://yebisu0529-ship-it.github.io/UltraFastYT/) · [Releases](https://github.com/yebisu0529-ship-it/UltraFastYT/releases) · [日本語](README.ja.md) · [Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues) · [App icon](assets/icon-512.png)
+[Download Site](https://yebisu0529-ship-it.github.io/UltraFastYT/) · [Releases](https://github.com/yebisu0529-ship-it/UltraFastYT/releases) · [日本語](README.ja.md) · [Feedback (no account needed)](https://yebisu0529-ship-it.github.io/UltraFastYT/#feedback) · [GitHub Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues) · [App icon](assets/icon-512.png)
 
 </div>
 
 > [!WARNING]
-> **Early Alpha (`v0.2.4`)** is under active development. Expect rough edges and breaking changes. Report bugs or share feedback on [GitHub Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues).
+> **Early Alpha (`v0.2.5`)** is under active development. Expect rough edges and breaking changes. Use the [feedback form](https://yebisu0529-ship-it.github.io/UltraFastYT/#feedback) without a GitHub account or post on [GitHub Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues). Both publish your report, so leave out personal information.
 
 ## What is UltraFastYT?
 
@@ -189,7 +189,7 @@ Claude Desktop, Cursor, VS Code, and Codex CLI can connect without an AI provide
 **Install Early Alpha from GitHub**
 
 ```powershell
-& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -Version v0.2.4
+& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -Version v0.2.5
 ```
 
 Use `-MusicOnly` to install the Music-Only edition.
@@ -208,7 +208,7 @@ By default, `install.ps1` adds a `Run` registry entry for the current user so Ul
 
 ```powershell
 .\install.ps1 -Local
-.\install.ps1 -Archive .\UltraFastYT-v0.2.4-windows-x86_64.zip
+.\install.ps1 -Archive .\UltraFastYT-v0.2.5-windows-x86_64.zip
 .\UltraFastYT.exe install
 ```
 
@@ -232,14 +232,14 @@ By default, `install.ps1` adds a `Run` registry entry for the current user so Ul
 **Install Early Alpha from GitHub**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.sh | bash -s -- --version v0.2.4
+curl -fsSL https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.sh | bash -s -- --version v0.2.5
 ```
 
 **Install from a local build or downloaded archive**
 
 ```sh
 bash install.sh --local
-bash install.sh --archive ./UltraFastYT-v0.2.4-x86_64-unknown-linux-gnu.tar.gz
+bash install.sh --archive ./UltraFastYT-v0.2.5-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 - `--local` uses the repository's `target/release`. Use `--local DIR` for a different build or extracted package directory.

@@ -17,7 +17,7 @@
     archive contains executables. This script never uses -WindowStyle Hidden.
 
 .PARAMETER Version
-    Version used in artifact names, for example 0.2.4. Default: 0.2.4.
+    Version used in artifact names, for example 0.2.5. Default: 0.2.5.
 
 .PARAMETER MusicOnly
     Package the music only build instead of the full dual axis build.
@@ -34,7 +34,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Version = '0.2.4',
+    [string]$Version = '0.2.5',
     [switch]$MusicOnly,
     [switch]$SkipBuild
 )

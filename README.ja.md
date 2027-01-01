@@ -6,12 +6,12 @@
 
 **軽量で高音質な YouTube Music、4K同期の YouTube Cinema。**
 
-[ダウンロードサイト](https://yebisu0529-ship-it.github.io/UltraFastYT/) · [リリース](https://github.com/yebisu0529-ship-it/UltraFastYT/releases) · [English](README.md) · [Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues) · [アイコン](assets/icon-512.png)
+[ダウンロードサイト](https://yebisu0529-ship-it.github.io/UltraFastYT/) · [リリース](https://github.com/yebisu0529-ship-it/UltraFastYT/releases) · [English](README.md) · [報告・要望（アカウント不要）](https://yebisu0529-ship-it.github.io/UltraFastYT/#feedback) · [GitHub Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues) · [アイコン](assets/icon-512.png)
 
 </div>
 
 > [!WARNING]
-> **Early Alpha（`v0.2.4`）** は開発中の版です。不具合や互換性を損なう変更が生じることがあります。不具合報告やご意見は [GitHub Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues) へお寄せください。
+> **Early Alpha（`v0.2.5`）** は開発中の版です。不具合や互換性を損なう変更が生じることがあります。不具合やご要望は[報告フォーム（アカウント不要）](https://yebisu0529-ship-it.github.io/UltraFastYT/#feedback)または [GitHub Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues) へお寄せください。どちらも内容が公開されるため、個人情報は書かないでください。
 
 ## UltraFastYT とは
 
@@ -189,7 +189,7 @@ Claude Desktop、Cursor、VS Code、Codex CLI から接続できます。UltraFa
 **GitHub から Early Alpha をインストール**
 
 ```powershell
-& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -Version v0.2.4
+& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -Version v0.2.5
 ```
 
 Music 専用版をインストールする場合は `-MusicOnly` を指定します。
@@ -208,7 +208,7 @@ Music 専用版をインストールする場合は `-MusicOnly` を指定しま
 
 ```powershell
 .\install.ps1 -Local
-.\install.ps1 -Archive .\UltraFastYT-v0.2.4-windows-x86_64.zip
+.\install.ps1 -Archive .\UltraFastYT-v0.2.5-windows-x86_64.zip
 .\UltraFastYT.exe install
 ```
 
@@ -232,14 +232,14 @@ Music 専用版をインストールする場合は `-MusicOnly` を指定しま
 **GitHub から Early Alpha をインストール**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.sh | bash -s -- --version v0.2.4
+curl -fsSL https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.sh | bash -s -- --version v0.2.5
 ```
 
 **ローカルビルド・ダウンロード済みアーカイブからインストール**
 
 ```sh
 bash install.sh --local
-bash install.sh --archive ./UltraFastYT-v0.2.4-x86_64-unknown-linux-gnu.tar.gz
+bash install.sh --archive ./UltraFastYT-v0.2.5-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 - `--local` はリポジトリの `target/release` を使用。ビルド先や展開済みパッケージは `--local DIR` で指定できます。
