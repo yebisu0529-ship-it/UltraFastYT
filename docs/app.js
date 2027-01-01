@@ -203,7 +203,7 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
       methodApp: 'UltraFastYT',
       methodAppVal: '停止時は再生履歴 1,808件のホーム画面（新規なら 106.4 MB）、再生中は EQ のベースブーストと歌詞をオン。ローカルの 48 kHz WAV なら 172.1 MB',
       methodChrome: 'Chrome',
-      methodChromeVal: '新規プロファイルの1タブ、拡張機能なし、広告終了後に計測。停止時は 325〜352 MB（2026年12月）',
+      methodChromeVal: '新規プロファイルの1タブ、拡張機能なし、広告終了後に同じ曲を再生して計測（空タブ起動時は 325〜352 MB）',
       methodStart: '起動',
       methodStartVal: '予備の1回のあと 10回計測。0.34〜0.86 秒、中央値 0.59 秒',
       soundTitle: '低音を持ち上げても、音割れを抑える。',
@@ -440,7 +440,7 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
       methodApp: 'UltraFastYT',
       methodAppVal: 'Idle on Home with 1,808 plays in the history (106.4 MB on a fresh install). Playing with the Bass Boost EQ and lyrics on. A local 48 kHz WAV plays in 172.1 MB',
       methodChrome: 'Chrome',
-      methodChromeVal: 'One tab in a fresh profile, no extensions, measured after the ads. Idle Chrome used 325 to 352 MB (December 2026)',
+      methodChromeVal: 'One tab in a fresh profile, no extensions, measured while playing the same song after the ads (325 to 352 MB on a blank tab)',
       methodStart: 'Startup',
       methodStartVal: '10 runs after one warm-up. 0.34 to 0.86 s, median 0.59 s',
       soundTitle: 'Push the bass. True-Peak holds the ceiling.',
@@ -861,7 +861,9 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
   }
 
   function formatDate(iso) {
-    return new Intl.DateTimeFormat(state.lang === 'ja' ? 'ja-JP' : 'en-US', { year: 'numeric', month: 'short', day: 'numeric' }).format(new Date(iso));
+    const parsed = iso ? new Date(iso) : null;
+    if (!parsed || Number.isNaN(parsed.getTime())) return '';
+    return new Intl.DateTimeFormat(state.lang === 'ja' ? 'ja-JP' : 'en-US', { year: 'numeric', month: 'short', day: 'numeric' }).format(parsed);
   }
 
   function resolveDownload(platformId, edition) {
@@ -891,8 +893,14 @@ rytm playlist create "Late Night Studio" --query "ambient dub techno"`,
     patch('headerDownloadLabel', { textContent: t('getFor', { os }) });
     patch('platformSelect', { value: state.platform });
 
+    const day = formatDate(publishedAt);
     patch('matrixVersionTag', { textContent: version });
-    patch('matrixReleaseStatus', { textContent: t('releaseStatus', { date: formatDate(publishedAt) }) });
+    patch('matrixReleaseStatus', { textContent: day ? t('releaseStatus', { date: day }) : '', hidden: !day });
+    patch('buildRunLink', {
+      href: version === SHIPPED.version
+        ? 'https://github.com/yebisu0529-ship-it/UltraFastYT/actions/runs/53101402888'
+        : 'https://github.com/yebisu0529-ship-it/UltraFastYT/actions/workflows/release.yml',
+    });
     patch('sha256Link', { href: assets.get('SHA256SUMS.txt')?.browser_download_url ?? url });
     patch('verifyWinCode', { textContent: `Get-FileHash .\\${resolveDownload('win-x64', 'full').name} -Algorithm SHA256` });
 

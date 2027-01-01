@@ -12,12 +12,12 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageOps
 
-REPO = Path('M:/Tools/ufyt-design-review')
+REPO = Path(__file__).resolve().parents[2]
 OUT = REPO / 'docs/assets'
 STILL_CINEMA = OUT / 'still-cinema.jpg'
-JA_CINEMA_SRC = Path('M:/ufyt-film/footage/frames/video.full/00240.jpg')
+FILM_ROOT = Path(os.environ.get('UFYT_FILM_ROOT', REPO.parent / 'ufyt-film'))
+JA_CINEMA_SRC = FILM_ROOT / 'footage/frames/video.full/00240.jpg'
 
-FILM_ROOT = Path('M:/ufyt-film')
 sys.path.insert(0, str(FILM_ROOT / 'stage'))
 import film  # noqa: E402
 
@@ -173,7 +173,7 @@ def start_temp_server(tmp_dir, port_en=False):
     lrc_nb = tmp_dir / 'northbound0.lrc'
     lrc_nb.write_text(NORTHBOUND_LRC, encoding='utf-8')
     src = (FILM_ROOT / 'server/server.py').read_text(encoding='utf-8')
-    src = src.replace('HERE = Path(__file__).resolve().parent\nROOT = HERE.parent', f'HERE = Path({str(srv_dir)!r})\nROOT = Path("M:/ufyt-film")')
+    src = src.replace('HERE = Path(__file__).resolve().parent\nROOT = HERE.parent', f'HERE = Path({str(srv_dir)!r})\nROOT = Path({FILM_ROOT.as_posix()!r})')
     src = src.replace(
         'file = ROOT/"music/final"/t.get("lyrics",t.get("audio",t["id"])+".lrc")',
         f'_LMAP = {{"paperMoon00": Path({str(lrc_pm)!r}), "kaerimichi0": Path({str(lrc_km)!r}), "northbound0": Path({str(lrc_nb)!r})}}\n'
@@ -197,7 +197,7 @@ def start_temp_server(tmp_dir, port_en=False):
     )
     src = src.replace(
         'CACHE = HERE / "cache"',
-        'CACHE = Path("M:/ufyt-film/server/cache")',
+        f'CACHE = Path({(FILM_ROOT / "server/cache").as_posix()!r})',
     )
     srv_py = srv_dir / 'server.py'
     srv_py.write_text(src, encoding='utf-8')
@@ -268,7 +268,7 @@ def capture_locale(tag, locale, main_id, queue_ids, seek_s, save_stage, save_cin
     p.data.mkdir(parents=True, exist_ok=True)
     for f in p.data.glob('library.db*'):
         f.unlink()
-    for f in Path('M:/ufyt-film/stage/base/rytm-portable').glob('library.db*'):
+    for f in (FILM_ROOT / 'stage/base/rytm-portable').glob('library.db*'):
         shutil.copy2(f, p.data / f.name)
     base_cfg = film.CONFIG
     film.CONFIG = (
@@ -345,7 +345,7 @@ def capture_ja_studio():
     p.data.mkdir(parents=True, exist_ok=True)
     for f in p.data.glob('library.db*'):
         f.unlink()
-    for f in Path('M:/ufyt-film/stage/base/rytm-portable').glob('library.db*'):
+    for f in (FILM_ROOT / 'stage/base/rytm-portable').glob('library.db*'):
         shutil.copy2(f, p.data / f.name)
     dedupe_home_db(p.data / 'library.db')
     base_cfg = film.CONFIG
@@ -447,7 +447,7 @@ def capture_compact_locale(tag, locale, main_id, queue_ids, seek_s, save_stage, 
     p.data.mkdir(parents=True, exist_ok=True)
     for f in p.data.glob('library.db*'):
         f.unlink()
-    for f in Path('M:/ufyt-film/stage/base/rytm-portable').glob('library.db*'):
+    for f in (FILM_ROOT / 'stage/base/rytm-portable').glob('library.db*'):
         shutil.copy2(f, p.data / f.name)
     base_cfg = film.CONFIG
     film.CONFIG = (
@@ -594,7 +594,7 @@ def capture_r5_locale(tag, locale, main_id, queue_ids, seek_s, save_stage, save_
     p.data.mkdir(parents=True, exist_ok=True)
     for f in p.data.glob('library.db*'):
         f.unlink()
-    for f in Path('M:/ufyt-film/stage/base/rytm-portable').glob('library.db*'):
+    for f in (FILM_ROOT / 'stage/base/rytm-portable').glob('library.db*'):
         shutil.copy2(f, p.data / f.name)
     base_cfg = film.CONFIG
     film.CONFIG = (
@@ -723,7 +723,7 @@ def capture_r6_stage_locale(tag, locale, main_id, queue_ids, seek_s, save_stage,
     p.data.mkdir(parents=True, exist_ok=True)
     for f in p.data.glob('library.db*'):
         f.unlink()
-    for f in Path('M:/ufyt-film/stage/base/rytm-portable').glob('library.db*'):
+    for f in (FILM_ROOT / 'stage/base/rytm-portable').glob('library.db*'):
         shutil.copy2(f, p.data / f.name)
     base_cfg = film.CONFIG
     film.CONFIG = (
@@ -793,7 +793,7 @@ def capture_r6_studio():
     p.data.mkdir(parents=True, exist_ok=True)
     for f in p.data.glob('library.db*'):
         f.unlink()
-    for f in Path('M:/ufyt-film/stage/base/rytm-portable').glob('library.db*'):
+    for f in (FILM_ROOT / 'stage/base/rytm-portable').glob('library.db*'):
         shutil.copy2(f, p.data / f.name)
     dedupe_home_db(p.data / 'library.db')
     base_cfg = film.CONFIG
