@@ -1579,7 +1579,7 @@ pub fn render(
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.jump_to_next_climax(cx);
                             }))
-                            .child(icon(IconName::Sparkles).size(px(12.0)).text_color(
+                            .child(icon(IconName::FastForward).size(px(12.0)).text_color(
                                 accent.alpha(if next_drop_approaching { 1.0 } else { 0.85 }),
                             ))
                             .when(transport.labels, |pill| pill.child(jump_label)),

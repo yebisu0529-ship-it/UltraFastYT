@@ -270,10 +270,7 @@ pub fn render(
                 .child(energy_synergy_strip(energy, layout, app))
                 .child(stepper(
                     "eq-sub-bass",
-                    store.t(
-                        "Sub-bass boost (below about 80 Hz)",
-                        "サブベースブースト（約 80 Hz 以下）",
-                    ),
+                    store.t("Sub-bass (< 80 Hz)", "サブベース (80 Hz 以下)"),
                     "dB",
                     eq.bass_boost,
                     |eq| &mut eq.bass_boost,
@@ -287,16 +284,8 @@ pub fn render(
                 .gap_2()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(icon(IconName::Sparkles).small().text_color(rgb(p.accent)))
-                        .child(
-                            div()
-                                .font_semibold()
-                                .child(store.t("Match this track", "この曲に合わせる")),
-                        ),
+                        .font_semibold()
+                        .child(store.t("Match this track", "この曲に合わせる")),
                 )
                 .child(
                     div().flex().items_center().flex_wrap().gap_2().children(
@@ -307,7 +296,6 @@ pub fn render(
                                 Some(
                                     Button::new(id)
                                         .small()
-                                        .rounded_full()
                                         .label(store.t(en, ja))
                                         .tooltip(item.detail)
                                         .disabled(
@@ -433,7 +421,7 @@ fn panel_row<const N: usize>(layout: Layout, panels: [Div; N]) -> Div {
 fn badge(text: impl Into<gpui::SharedString>, color: u32, p: RytmThemePalette) -> Div {
     div()
         .flex_none()
-        .rounded_full()
+        .rounded(px(corners(&p).thumb))
         .px_2()
         .py_1()
         .text_xs()
@@ -441,21 +429,6 @@ fn badge(text: impl Into<gpui::SharedString>, color: u32, p: RytmThemePalette) -
         .bg(rgb(color).alpha(0.12))
         .border_1()
         .border_color(rgb(color).alpha(0.25))
-        .text_color(rgb(p.foreground))
-        .child(text.into())
-}
-
-fn hsla_badge(text: impl Into<gpui::SharedString>, color: Hsla, p: RytmThemePalette) -> Div {
-    div()
-        .flex_none()
-        .rounded_full()
-        .px_2()
-        .py_1()
-        .text_xs()
-        .font_semibold()
-        .bg(color.opacity(0.14))
-        .border_1()
-        .border_color(color.opacity(0.30))
         .text_color(rgb(p.foreground))
         .child(text.into())
 }
@@ -1247,15 +1220,8 @@ fn energy_synergy_strip(
                             row.child(
                                 div()
                                     .flex_none()
-                                    .rounded_full()
-                                    .px_2()
-                                    .py(px(1.0))
                                     .text_xs()
-                                    .line_height(px(14.0))
                                     .font_semibold()
-                                    .bg(rgb(p.warning).alpha(0.14))
-                                    .border_1()
-                                    .border_color(rgb(p.warning).alpha(0.30))
                                     .text_color(rgb(p.foreground))
                                     .child(store.t("Preview", "プレビュー")),
                             )
@@ -1320,25 +1286,26 @@ fn energy_synergy_strip(
                 div()
                     .flex_none()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap_2()
+                    .text_xs()
+                    .font_features(super::stage::tabular_nums())
+                    .text_color(rgb(p.secondary_text))
                     .when_some(bpm, |row, value| {
-                        row.child(badge(
-                            format!("{:.0} BPM", value.round()),
-                            p.secondary_text,
-                            p,
-                        ))
+                        row.child(format!("{:.0} BPM", value.round()))
                     })
                     .when_some(dynamic_range, |row, value| {
-                        row.child(badge(format!("DR {value:.1} dB"), p.secondary_text, p))
+                        row.when(bpm.is_some(), |row| row.child(" · "))
+                            .child(format!("DR {value:.1} dB"))
                     })
                     .when_some(section, |row, kind| {
-                        row.child(hsla_badge(
-                            waveform::section_label(kind, store.locale == Locale::Ja),
-                            waveform::section_accent_color(&p, kind),
-                            p,
-                        ))
+                        row.when(bpm.is_some() || dynamic_range.is_some(), |row| {
+                            row.child(" · ")
+                        })
+                        .child(
+                            div()
+                                .text_color(waveform::section_accent_color(&p, kind))
+                                .child(waveform::section_label(kind, store.locale == Locale::Ja)),
+                        )
                     }),
             )
         })
@@ -1515,6 +1482,7 @@ fn stepper(
     editor: &Entity<EqEditor>,
     cx: &Context<UltraFastApp>,
 ) -> Div {
+    let p = active_palette(app);
     let buttons = [-1.0, 1.0].into_iter().enumerate().map(|(i, delta)| {
         let editor = editor.clone();
         let action = if i == 0 {
@@ -1551,11 +1519,16 @@ fn stepper(
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(badge(
-                    format!("{value:.1} {unit}"),
-                    active_palette(app).accent,
-                    active_palette(app),
-                ))
+                .child(
+                    div()
+                        .min_w(px(54.0))
+                        .text_right()
+                        .text_xs()
+                        .font_semibold()
+                        .font_features(super::stage::tabular_nums())
+                        .text_color(rgb(p.foreground))
+                        .child(format!("{value:.1} {unit}")),
+                )
                 .children(buttons),
         )
 }

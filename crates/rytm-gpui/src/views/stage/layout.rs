@@ -250,7 +250,6 @@ fn hero_switch(
     Button::new(id)
         .small()
         .compact()
-        .rounded_full()
         .icon(icon(glyph))
         .map(|button| {
             if labelled {

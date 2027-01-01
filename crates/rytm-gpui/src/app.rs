@@ -1119,7 +1119,7 @@ impl UltraFastApp {
                 Control::new(
                     "discover",
                     Text::Discover,
-                    IconName::Sparkles,
+                    IconName::DiscAlbum,
                     Action::Music(MusicView::Discover),
                 ),
                 Control::new(

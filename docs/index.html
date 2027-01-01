@@ -12,7 +12,7 @@
   <meta property="og:url" content="https://yebisu0529-ship-it.github.io/UltraFastYT/">
   <meta property="og:title" content="UltraFastYT (Early Alpha) · 軽量で高音質な YouTube Music、4K同期の YouTube Cinema">
   <meta property="og:description" content="ブラウザの重さゼロで、高音質な YouTube Music と 4K 同期 YouTube Cinema を快適再生。同期歌詞・10バンド EQ・21 ツール MCP 制御を単一バイナリに統合（初期アルファ版）。">
-  <meta property="og:image" content="assets/cover.png">
+  <meta property="og:image" content="https://yebisu0529-ship-it.github.io/UltraFastYT/assets/cover.png">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
   <link rel="icon" type="image/png" sizes="256x256" href="assets/icon-256.png">
   <link rel="apple-touch-icon" href="assets/icon-512.png">
@@ -28,8 +28,10 @@
     <div class="container alpha-banner-inner">
       <span class="alpha-banner-pill">EARLY ALPHA</span>
       <p class="alpha-banner-text">
-        <code class="alpha-banner-ver" id="alphaBannerVersion">v0.2.4</code>
-        <span data-i18n="alphaBannerCopy">は仕様変更や不具合が残る初期アルファ版です。バグ報告や要望は</span>
+        <code class="alpha-banner-ver" id="alphaBannerVersion">v0.2.5</code>
+        <span data-i18n="alphaBannerCopy">は初期アルファ版です。不具合や要望は</span>
+        <a class="alpha-banner-link" href="#feedback" data-i18n="alphaFeedbackLink">報告フォーム（GitHubアカウント不要）</a>
+        <span data-i18n="alphaBannerOr">または</span>
         <a
           class="alpha-banner-link"
           href="https://github.com/yebisu0529-ship-it/UltraFastYT/issues"
@@ -54,16 +56,17 @@
         >
         <span class="brand-wordmark">
           <span class="brand-name">UltraFastYT</span>
-          <span class="brand-tag brand-tag-alpha">ALPHA</span>
         </span>
       </a>
 
       <nav class="site-nav" aria-label="主要ナビゲーション">
         <a class="nav-link" href="#alpha-status" data-i18n="navAlpha">開発状況</a>
+        <a class="nav-link" href="#demo" data-i18n="navDemo">紹介動画</a>
         <a class="nav-link" href="#gallery" data-i18n="navGallery">画面</a>
         <a class="nav-link" href="#features" data-i18n="navFeatures">機能</a>
         <a class="nav-link" href="#download" data-i18n="navDownload">ダウンロード</a>
         <a class="nav-link" href="#mcp-cli" data-i18n="navMcpCli">MCP・CLI</a>
+        <a class="nav-link" href="#feedback" data-i18n="navFeedback">不具合・要望</a>
       </nav>
 
       <div class="header-actions">
@@ -106,23 +109,23 @@
               target="_blank"
               rel="noopener noreferrer"
             >
-              <span class="status-dot status-dot-alpha" id="releaseStatusDot" aria-hidden="true"></span>
-              <span class="release-version" id="releaseVersionBadge">v0.2.4</span>
+              <span class="release-version" id="releaseVersionBadge">v0.2.5</span>
               <span class="release-divider" aria-hidden="true">·</span>
               <span class="release-meta" id="releaseMetaText" data-i18n="releaseFallbackMeta">初期アルファ版</span>
             </a>
             <span class="platform-chip">WINDOWS · MACOS · LINUX</span>
           </div>
 
-          <h1 class="hero-title" data-i18n="heroTitle">
-            <span class="hero-line">軽量で高音質な <span class="nowrap-phrase">YouTube Music</span>、</span>
-            <span class="hero-line accent-amber">4K同期の <span class="nowrap-phrase">YouTube Cinema</span>。</span>
+          <h1 class="hero-title">
+            <span class="hero-line"><span data-i18n="heroTitleLine1Prefix">軽量で高音質な </span><span class="nowrap-phrase" data-i18n="heroTitleLine1Phrase">YouTube Music</span><span data-i18n="heroTitleLine1Suffix">、</span></span>
+            <span class="hero-line accent-amber"><span data-i18n="heroTitleLine2Prefix">4K同期の </span><span class="nowrap-phrase" data-i18n="heroTitleLine2Phrase">YouTube Cinema</span><span data-i18n="heroTitleLine2Suffix">。</span></span>
           </h1>
 
-          <p class="hero-subtitle" data-i18n="heroSubtitle">
-            ブラウザを開かず、軽快なネイティブ動作で快適に再生。<br>
-            高音質な音楽再生・4K 同期視聴・同期歌詞・10バンド EQ・MCP 制御をひとつにまとめた初期アルファ版です。
+          <p class="hero-subtitle">
+            <span data-i18n="heroSubtitleLine1">ブラウザを開かず、軽快なネイティブ動作で快適に再生。</span><br>
+            <span data-i18n="heroSubtitleLine2">高音質な音楽再生・4K 同期視聴・同期歌詞・10バンド EQ・MCP 制御をひとつにまとめた初期アルファ版です。</span>
           </p>
+          <a class="btn btn-secondary watch-demo" href="#demo" data-i18n="watchDemoBtn">67秒の紹介動画を見る</a>
 
           <div class="cta-panel" aria-label="アルファ版ダウンロード">
             <div class="cta-top-bar">
@@ -158,7 +161,7 @@
                 </svg>
                 <span class="btn-download-text">
                   <span class="btn-download-label" id="primaryDownloadLabel">アルファ版をダウンロード · Windows (x64)</span>
-                  <span class="btn-download-meta" id="primaryDownloadMeta">UltraFastYT-v0.2.4-windows-x86_64.zip</span>
+                  <span class="btn-download-meta" id="primaryDownloadMeta">UltraFastYT-v0.2.5-windows-x86_64.zip</span>
                 </span>
               </a>
 
@@ -184,7 +187,6 @@
           <div class="terminal-card">
             <div class="terminal-header">
               <div class="terminal-title-group">
-                <span class="led-indicator" aria-hidden="true"></span>
                 <span class="terminal-title" data-i18n="quickInstallTitle">ワンラインインストール（ALPHA）</span>
               </div>
               <div class="terminal-tabs" role="tablist" aria-label="インストール方法">
@@ -260,7 +262,7 @@
             </div>
             <div class="spec-cell">
               <dt data-i18n="specFootprintLabel">ホーム動作メモリ</dt>
-              <dd>51–135 MB · Native GPU</dd>
+              <dd>51~135 MB · Native GPU</dd>
             </div>
           </dl>
         </aside>
@@ -270,7 +272,7 @@
     <section class="section section-alpha" id="alpha-status">
       <div class="container">
         <div class="section-head">
-          <div class="section-eyebrow">01 / EARLY ALPHA STATUS</div>
+          <div class="section-eyebrow">ALPHA STATUS</div>
           <h2 class="section-title" data-i18n="alphaSectionTitle">現在の開発状況と注意点</h2>
           <p class="section-lead" data-i18n="alphaSectionLead">
             UltraFastYT は開発初期のアルファ版です。現在使える機能と、改善中の領域・注意点をまとめています。
@@ -311,8 +313,9 @@
             <ul class="alpha-list">
               <li data-i18n="alphaCaveat1">初期アルファ版のため、更新時に設定・CLI・MCP の仕様が変わる場合があります</li>
               <li data-i18n="alphaCaveat2">配布バイナリは未署名のため、SmartScreen や Gatekeeper の確認が表示されます</li>
-              <li data-i18n="alphaCaveat3">未修正の不具合が残っています。再現手順は GitHub Issues へご報告ください</li>
+              <li data-i18n="alphaCaveat3">不具合の報告には、発生直前の操作と実際に起きたことをお書きください</li>
             </ul>
+            <a class="alpha-issue-link" href="#feedback" data-i18n="alphaFeedbackLink">報告フォーム（GitHubアカウント不要）</a>
             <a
               class="alpha-issue-link"
               href="https://github.com/yebisu0529-ship-it/UltraFastYT/issues"
@@ -325,10 +328,37 @@
       </div>
     </section>
 
+    <section class="section section-alt" id="demo">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-eyebrow">DEMO VIDEO</div>
+          <h2 class="section-title" id="demoHeading" data-i18n="demoTitle">67秒で見る UltraFastYT</h2>
+        </div>
+        <video
+          id="promoVideo"
+          class="promo-video"
+          aria-labelledby="demoHeading"
+          src="assets/promo.mp4"
+          poster="assets/promo-poster.jpg"
+          width="1920"
+          height="1080"
+          controls
+          playsinline
+          preload="metadata"
+        >
+          <track kind="captions" src="assets/promo-en.vtt" srclang="en" label="English">
+        </video>
+        <div class="promo-actions">
+          <button type="button" class="btn btn-secondary" id="promoSoundBtn" data-i18n="promoSoundBtn">音を出して最初から再生</button>
+          <p data-i18n="promoDisclosure">v0.2.4 の実機画面を収録（待ち時間や速度は一部編集）。デモ曲・ジャケット・MVはAI制作、再生数等は架空です。</p>
+        </div>
+      </div>
+    </section>
+
     <section class="section" id="gallery">
       <div class="container">
         <div class="section-head">
-          <div class="section-eyebrow">02 / INTERFACE</div>
+          <div class="section-eyebrow">INTERFACE</div>
           <h2 class="section-title" data-i18n="gallerySectionTitle">画面プレビュー</h2>
           <p class="section-lead" data-i18n="gallerySectionLead">
             実際のデスクトップ版を、架空の曲と歌詞で撮影しました。タブで4つの画面を切り替えられます。
@@ -370,7 +400,6 @@
           <figure class="gallery-stage">
             <div class="stage-chrome">
               <div class="stage-chrome-left">
-                <span class="stage-axis-dot" id="galleryAxisDot" aria-hidden="true"></span>
                 <span class="stage-index" id="galleryIndexBadge">VIEW 01</span>
                 <span class="stage-path" id="galleryAssetPath">assets/screen-stage.png</span>
               </div>
@@ -401,7 +430,7 @@
               <div class="stage-tags" id="galleryTags">
                 <span class="mono-tag">LRCLIB + MPLYt</span>
                 <span class="mono-tag">±0.1s · Shift ±0.5s</span>
-                <span class="mono-tag">A–B</span>
+                <span class="mono-tag">A-B</span>
               </div>
             </figcaption>
           </figure>
@@ -412,7 +441,7 @@
     <section class="section section-alt" id="features">
       <div class="container">
         <div class="section-head">
-          <div class="section-eyebrow">03 / HIGHLIGHTS</div>
+          <div class="section-eyebrow">HIGHLIGHTS</div>
           <h2 class="section-title" data-i18n="featuresSectionTitle">軽快さと高音質にこだわった設計</h2>
           <p class="section-lead" data-i18n="featuresSectionLead">
             ブラウザの重さをなくし、高音質な音楽再生・4K 同期視聴・ヘッドレス制御をひとつの軽量アプリに統合しました。
@@ -512,10 +541,10 @@
             </div>
             <h3 class="feature-title" data-i18n="feat6Title">軽快な単一バイナリ（Win / Mac / Linux）</h3>
             <p class="feature-desc" data-i18n="feat6Desc">
-              DirectX 11 / Metal / Vulkan 描画のネイティブ GPU デスクトップアプリとして動作します。ホーム画面を開いたときのメモリは 51〜135 MB（まっさらな状態〜曲の多いライブラリ）で、同じ PC の Chrome で開いた YouTube Music（325〜352 MB）の半分以下です。SQLite WAL キャッシュやメディアキー（SMTC）にも対応します。
+              DirectX 11 / Metal / Vulkan 描画のネイティブ GPU デスクトップアプリとして動作します。ホーム画面を開いたときのメモリは 51~135 MB（まっさらな状態〜曲の多いライブラリ）で、同じ PC の Chrome で開いた YouTube Music（325~352 MB）の半分以下です。SQLite WAL キャッシュやメディアキー（SMTC）にも対応します。
             </p>
             <div class="feature-tags">
-              <span class="mono-tag">51–135 MB · 0 WebView</span>
+              <span class="mono-tag">51~135 MB · 0 WebView</span>
               <span class="mono-tag">SQLite WAL</span>
               <span class="mono-tag">Single Instance</span>
               <span class="mono-tag">MIT License</span>
@@ -528,7 +557,7 @@
     <section class="section" id="download">
       <div class="container">
         <div class="section-head">
-          <div class="section-eyebrow">04 / EARLY ALPHA RELEASES</div>
+          <div class="section-eyebrow">EARLY ALPHA RELEASES</div>
           <h2 class="section-title" data-i18n="downloadSectionTitle">全 OS バイナリ &amp; SHA-256</h2>
           <p class="section-lead" data-i18n="downloadSectionLead">
             Full 版（Music + 4K Cinema）と Music 専用版のビルド済みアーカイブ、検証用 SHA256SUMS.txt を GitHub Releases で公開しています。
@@ -538,7 +567,7 @@
         <div class="matrix-toolbar">
           <div class="matrix-release-info">
             <span class="matrix-label" data-i18n="matrixVersionLabel">バージョン</span>
-            <span class="matrix-version" id="matrixVersionTag">v0.2.4</span>
+            <span class="matrix-version" id="matrixVersionTag">v0.2.5</span>
             <span class="matrix-status" id="matrixReleaseStatus" data-i18n="matrixStatusFallback">GitHub Releases へリンクします</span>
           </div>
           <div class="matrix-toolbar-links">
@@ -667,7 +696,7 @@
                 <span class="copy-label" data-i18n="copy">コピー</span>
               </button>
             </div>
-            <pre class="verify-pre"><code id="verifyWinCode">Get-FileHash .\UltraFastYT-v0.2.4-windows-x86_64.zip -Algorithm SHA256</code></pre>
+            <pre class="verify-pre"><code id="verifyWinCode">Get-FileHash .\UltraFastYT-v0.2.5-windows-x86_64.zip -Algorithm SHA256</code></pre>
           </div>
 
           <div class="verify-card">
@@ -696,7 +725,7 @@
     <section class="section section-alt" id="mcp-cli">
       <div class="container">
         <div class="section-head">
-          <div class="section-eyebrow">05 / AUTOMATION</div>
+          <div class="section-eyebrow">AUTOMATION</div>
           <h2 class="section-title" data-i18n="mcpSectionTitle">MCP サーバー &amp; CLI 制御</h2>
           <p class="section-lead" data-i18n="mcpSectionLead">
             Claude Desktop、Cursor、VS Code、Codex CLI、シェルスクリプトから stdio JSON-RPC 2.0 や --json 対応 CLI で直接操作できます。
@@ -777,6 +806,35 @@
         </div>
       </div>
     </section>
+
+    <section class="section" id="feedback">
+      <div class="container feedback-layout">
+        <div class="section-head">
+          <div class="section-eyebrow">FEEDBACK</div>
+          <h2 class="section-title" data-i18n="feedbackTitle">不具合の報告・機能の要望</h2>
+          <p class="section-lead" id="feedbackPrivacy" data-i18n="feedbackPrivacyNote">GitHubアカウントなしで送れます。送信内容は公開の GitHub Issues に登録され、修正時にAIも参照します。本名・メールアドレス・連絡先などの個人情報は書かないでください。</p>
+        </div>
+        <form id="feedbackForm" class="feedback-form">
+          <fieldset class="feedback-kinds">
+            <legend data-i18n="feedbackKind">種類</legend>
+            <label><input type="radio" name="kind" value="bug" checked><span data-i18n="feedbackBug">不具合</span></label>
+            <label><input type="radio" name="kind" value="wish"><span data-i18n="feedbackWish">要望</span></label>
+            <label><input type="radio" name="kind" value="other"><span data-i18n="feedbackOther">そのほか</span></label>
+          </fieldset>
+          <div class="feedback-field">
+            <label for="feedbackText" data-i18n="feedbackBody">内容（5〜4000文字）</label>
+            <textarea name="text" id="feedbackText" rows="6" required minlength="5" maxlength="4000"></textarea>
+          </div>
+          <div class="feedback-field" id="feedbackSetupGroup">
+            <label for="feedbackSetup" data-i18n="feedbackSetupLabel">動作環境（任意）</label>
+            <input type="text" name="setup" id="feedbackSetup" maxlength="300">
+          </div>
+          <label class="sr-only" aria-hidden="true" inert>Leave empty<input type="text" name="site" tabindex="-1" autocomplete="off"></label>
+          <button class="btn btn-primary" type="submit" id="feedbackSubmitBtn" data-i18n="feedbackSubmit" aria-describedby="feedbackPrivacy" disabled>公開して送信</button>
+          <p class="feedback-status" id="feedbackStatus" role="status" aria-live="polite"></p>
+        </form>
+      </div>
+    </section>
   </main>
 
   <footer class="site-footer">
@@ -792,7 +850,6 @@
             onerror="this.onerror=null;this.src='assets/cover.png';"
           >
           <span class="footer-title">UltraFastYT</span>
-          <span class="brand-tag brand-tag-alpha">EARLY ALPHA</span>
         </div>
 
         <nav class="footer-links" aria-label="フッターリンク">

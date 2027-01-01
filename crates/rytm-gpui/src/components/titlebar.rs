@@ -274,14 +274,12 @@ fn resolve_update_pill_label(
     update_available: bool,
     latest_version: Option<&str>,
     locale: Locale,
-) -> SharedString {
-    if update_available {
+) -> Option<SharedString> {
+    update_available.then(|| {
         latest_version
             .map(|v| SharedString::from(format!("v{}", v.trim_start_matches('v'))))
             .unwrap_or_else(|| SharedString::new_static(tr_pair(locale, "UPDATE", "更新あり")))
-    } else {
-        SharedString::new_static("ALPHA")
-    }
+    })
 }
 
 fn resolve_account_initial(account: &AccountStatus) -> SharedString {
@@ -694,7 +692,6 @@ pub fn render(
     let radius_sm = px(corners(&palette).control);
     let radius_lg = px(palette.radius_large.max(8) as f32);
 
-    // Left: Logo badge + brand + ALPHA / Update pill
     let left_zone = div()
         .flex()
         .when(width < 464.0, |el| el.hidden())
@@ -736,38 +733,30 @@ pub fn render(
                         .child(app.store.tr(Text::App)),
                 ),
         )
-        .child(
-            div()
-                .id("titlebar-update-pill")
-                .key_context(SHORTCUT_CONTEXT)
-                .flex()
-                .when(!over_sidebar, |el| el.hidden())
-                .items_center()
-                .gap(px(space::XS))
-                .px(px(space::S))
-                .h(px(space::XL))
-                .rounded(radius_sm)
-                .cursor_pointer()
-                .text_xs()
-                .when(update_available, |el| {
-                    el.bg(accent.alpha(0.18))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(accent)
-                        .hover(|s| s.bg(accent.alpha(0.28)))
-                })
-                .when(!update_available, |el| {
-                    el.text_color(fg_muted)
-                        .hover(|s| s.bg(bg_hover).text_color(fg_sec))
-                })
-                .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
-                .on_click(cx.listener(|app, _, window, cx| {
-                    app.dispatch(ControlAction::SettingsTab(SettingsTab::Updates), window, cx);
-                }))
-                .when(update_available, |el| {
-                    el.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(accent))
-                })
-                .child(div().max_w(px(88.0)).truncate().child(update_label)),
-        );
+        .when_some(update_label, |zone, update_label| {
+            zone.child(
+                div()
+                    .id("titlebar-update-pill")
+                    .key_context(SHORTCUT_CONTEXT)
+                    .flex()
+                    .when(!over_sidebar, |el| el.hidden())
+                    .items_center()
+                    .px(px(space::S))
+                    .h(px(space::XL))
+                    .rounded(radius_sm)
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(accent.alpha(0.18))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(accent)
+                    .hover(|s| s.bg(accent.alpha(0.28)))
+                    .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.dispatch(ControlAction::SettingsTab(SettingsTab::Updates), window, cx);
+                    }))
+                    .child(div().max_w(px(88.0)).truncate().child(update_label)),
+            )
+        });
 
     // The search field and the switch between the two sides of the app.
     let center_zone = div()
@@ -1905,24 +1894,24 @@ mod tests {
     #[test]
     fn update_and_account_labels_format_cleanly_across_locales_and_states() {
         assert_eq!(
-            resolve_update_pill_label(false, Some("0.9.0"), Locale::En).as_ref(),
-            "ALPHA"
+            resolve_update_pill_label(false, Some("0.9.0"), Locale::En),
+            None
         );
         assert_eq!(
-            resolve_update_pill_label(true, Some("v0.9.0"), Locale::En).as_ref(),
-            "v0.9.0"
+            resolve_update_pill_label(true, Some("v0.9.0"), Locale::En).as_deref(),
+            Some("v0.9.0")
         );
         assert_eq!(
-            resolve_update_pill_label(true, Some("0.9.0"), Locale::Ja).as_ref(),
-            "v0.9.0"
+            resolve_update_pill_label(true, Some("0.9.0"), Locale::Ja).as_deref(),
+            Some("v0.9.0")
         );
         assert_eq!(
-            resolve_update_pill_label(true, None, Locale::En).as_ref(),
-            "UPDATE"
+            resolve_update_pill_label(true, None, Locale::En).as_deref(),
+            Some("UPDATE")
         );
         assert_eq!(
-            resolve_update_pill_label(true, None, Locale::Ja).as_ref(),
-            "更新あり"
+            resolve_update_pill_label(true, None, Locale::Ja).as_deref(),
+            Some("更新あり")
         );
 
         let guest = AccountStatus::default();

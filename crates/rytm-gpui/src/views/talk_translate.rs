@@ -470,22 +470,11 @@ pub(crate) fn render(
                 .gap_2()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
                         .min_w_0()
-                        .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(if running {
-                            0x35C759
-                        } else {
-                            0x9CA3AF
-                        })))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(text_fg)
-                                .child("Talk風Live翻訳"),
-                        ),
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(text_fg)
+                        .child("Talk風Live翻訳"),
                 )
                 .child(
                     Button::new("talk-translate-close")
@@ -824,7 +813,7 @@ pub(crate) fn render(
         .text_xs()
         .text_color(muted_fg)
         .child(format!("{PLAMO_CREDIT_LINE} · Built with PLaMo"))
-        .child(icon(IconName::Sparkles).xsmall());
+        .child(icon(IconName::Languages).xsmall());
 
     div()
         .w(px(WIDTH))

@@ -37,7 +37,6 @@ fn particle_level(playing: bool, mode: WaveformFxMode, sample: &WaveformFrameSam
 #[derive(Clone, Copy)]
 pub(crate) enum Layout {
     Mini,
-    Home,
     Stage,
 }
 
@@ -45,7 +44,6 @@ impl Layout {
     fn dimensions(self) -> (usize, f32, u64) {
         match self {
             Self::Mini => (16, 1.0, 1_150),
-            Self::Home => (40, 1.28, 1_900),
             Self::Stage => (42, 1.32, 900),
         }
     }
@@ -61,7 +59,6 @@ fn spark(i: usize, position_ms: u64, w: f32, h: f32, layout: Layout) -> (f32, f3
     let edge = if i % 5 == 3 { 1.0 - trail } else { trail };
     let gap = match layout {
         Layout::Mini => 2.4 + 2.0 * spread + 1.9 * age,
-        Layout::Home => 3.5 + 8.0 * spread + 5.0 * age,
         Layout::Stage if matches!(i % 6, 0 | 2) => 4.1 + 1.1 * spread + 2.8 * age,
         Layout::Stage => 4.0 + (10.0 + 10.0 * spread) * age,
     };
@@ -172,8 +169,6 @@ mod tests {
         for (w, h, layout, top, margin) in [
             (58.0, 58.0, Layout::Mini, 9.0, 9.0),
             (74.0, 58.0, Layout::Mini, 9.0, 9.0),
-            (96.0, 96.0, Layout::Home, 20.0, 20.0),
-            (148.0, 148.0, Layout::Home, 20.0, 20.0),
             (150.0, 150.0, Layout::Stage, 11.0, 28.0),
             (216.0, 216.0, Layout::Stage, 11.0, 28.0),
             (284.0, 284.0, Layout::Stage, 11.0, 28.0),

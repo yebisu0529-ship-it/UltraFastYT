@@ -1,13 +1,9 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Bounds, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, canvas, div, fill, linear_color_stop, linear_gradient,
-    point, px, rgb, size,
+    Bounds, Context, Div, Entity, InteractiveElement, ParentElement, StatefulInteractiveElement,
+    Styled, canvas, div, fill, linear_color_stop, linear_gradient, point, px, rgb, size,
 };
-use gpui_component::{
-    Sizable, StyledExt,
-    button::{Button, ButtonVariants},
-};
+use gpui_component::{Sizable, StyledExt};
 use rytm_core::{EqSettings, SignalPath, SignalStage};
 
 use super::{
@@ -19,10 +15,9 @@ use crate::{
     app::UltraFastApp,
     components::{
         page::space,
-        parts::{segment, segments},
+        parts::{CONTROL, pressable, segment, segments},
     },
     icons::{IconName, icon},
-    theme::RytmThemePalette,
 };
 
 fn heading(text: &'static str) -> Div {
@@ -31,23 +26,6 @@ fn heading(text: &'static str) -> Div {
         .line_height(px(24.0))
         .font_semibold()
         .child(text)
-}
-
-/// Filled while the saved curve is heard and hollow while the original plays, so the state reads
-/// without relying on hue.
-fn lamp(hearing: Hearing, p: RytmThemePalette) -> AnyElement {
-    let dot = div().w(px(10.0)).h(px(10.0)).rounded_full();
-    match hearing {
-        Hearing::Audition { .. } => icon(IconName::Headphones)
-            .small()
-            .text_color(rgb(p.secondary_accent))
-            .into_any_element(),
-        Hearing::Flat | Hearing::Shaped => dot.bg(rgb(p.accent)).into_any_element(),
-        Hearing::Off | Hearing::PureDirect => dot
-            .border_2()
-            .border_color(rgb(p.muted_text))
-            .into_any_element(),
-    }
 }
 
 pub(super) fn monitor(eq: &EqSettings, hearing: Hearing, app: &UltraFastApp) -> Div {
@@ -68,25 +46,23 @@ pub(super) fn monitor(eq: &EqSettings, hearing: Hearing, app: &UltraFastApp) -> 
         .child(
             div()
                 .flex()
-                .items_start()
+                .items_center()
                 .gap_2()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(16.0))
-                        .h(px(24.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(lamp(hearing, p)),
-                )
                 .child(
                     div()
                         .min_w_0()
                         .text_size(px(16.0))
                         .font_semibold()
                         .child(say(hearing.headline())),
-                ),
+                )
+                .when(matches!(hearing, Hearing::Audition { .. }), |row| {
+                    row.child(
+                        icon(IconName::Headphones)
+                            .small()
+                            .flex_none()
+                            .text_color(rgb(p.secondary_accent)),
+                    )
+                }),
         )
         .child(
             // One line, whatever there is to say. A second one would push the graph down under
@@ -198,7 +174,7 @@ fn meter(
                         .child(
                             div().font_semibold().child(
                                 meters.readings[slot]
-                                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.1}")),
+                                    .map_or_else(|| "-".to_owned(), |v| format!("{v:.1}")),
                             ),
                         ),
                 ),
@@ -327,13 +303,8 @@ pub(super) fn loudness(
         )
 }
 
-fn tier(tier: &str, p: RytmThemePalette) -> (Wording, u32) {
-    match tier {
-        "lossless" => (("Lossless", "ロスレス"), p.secondary_accent),
-        "enhanced" => (("Enhanced", "高品質 DSP"), p.accent),
-        "high" => (("High", "高品質"), p.accent),
-        _ => (("Source", "ソース"), p.muted_text),
-    }
+fn tier_label(tier: &str) -> Option<Wording> {
+    (tier == "lossless").then_some(("Lossless", "ロスレス"))
 }
 
 /// The stages between the two endpoints. The engine repeats the source and output summaries as
@@ -385,10 +356,10 @@ pub(super) fn signal_path(app: &UltraFastApp) -> Div {
             .justify_between()
             .gap_2()
             .child(heading(store.t("Signal path", "シグナルパス")))
-            .when_some(path, |row, path| {
-                let (label, color) = tier(&path.overall_tier, p);
-                row.child(badge(store.t(label.0, label.1), color, p))
-            }),
+            .when_some(
+                path.and_then(|path| tier_label(&path.overall_tier)),
+                |row, (en, ja)| row.child(badge(store.t(en, ja), p.secondary_accent, p)),
+            ),
     );
     let Some(path) = path else {
         return panel.child(div().text_sm().text_color(rgb(p.muted_text)).child(store.t(
@@ -424,24 +395,9 @@ pub(super) fn signal_path(app: &UltraFastApp) -> Div {
                             .flex()
                             .flex_col()
                             .min_w_0()
+                            .child(div().min_w_0().text_sm().child(stage.name.clone()))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded_full()
-                                            .bg(rgb(tier(&stage.quality_tier, p).1)),
-                                    )
-                                    .child(div().min_w_0().text_sm().child(stage.name.clone())),
-                            )
-                            .child(
-                                div()
-                                    .pl(px(14.0))
                                     .text_xs()
                                     .text_color(rgb(p.secondary_text))
                                     .child(stage.detail.clone()),
@@ -477,7 +433,7 @@ pub(super) fn more(
     skin.card()
         .gap_4()
         .child(heading(
-            store.t("More playback options", "そのほかの再生設定"),
+            store.t("Crossfeed & transitions", "クロスフィード・曲間"),
         ))
         .child(
             div()
@@ -491,20 +447,30 @@ pub(super) fn more(
                         .child(store.t("BS2B Crossfeed", "BS2B クロスフィード")),
                 )
                 .child(
-                    div()
-                        .flex()
+                    segments(&skin.p)
+                        .self_start()
+                        .h_auto()
                         .flex_wrap()
-                        .gap_1()
+                        .max_w_full()
                         .children(crossfeed.enumerate().map(|(i, (mode, label))| {
                             let editor = editor.clone();
-                            Button::new(("eq-crossfeed", i))
-                                .small()
-                                .rounded_full()
-                                .label(label)
-                                .when(eq.crossfeed == mode, Button::primary)
-                                .on_click(cx.listener(move |app, _, _, cx| {
+                            let chosen = eq.crossfeed == mode;
+                            pressable(
+                                segment(("eq-crossfeed", i), label, chosen, &skin.p)
+                                    .h(px(CONTROL - 6.0)),
+                                label,
+                                &skin.p,
+                            )
+                            .aria_toggled(if chosen {
+                                gpui::accesskit::Toggled::True
+                            } else {
+                                gpui::accesskit::Toggled::False
+                            })
+                            .on_click(cx.listener(
+                                move |app, _, _, cx| {
                                     edit_eq(app, &editor, cx, |eq| eq.crossfeed = mode.to_owned());
-                                }))
+                                },
+                            ))
                         })),
                 ),
         )
@@ -582,16 +548,10 @@ mod tests {
     }
 
     #[test]
-    fn unknown_quality_tiers_read_as_plain_source() {
-        let p = crate::theme::THEME_REGISTRY[0];
-        assert_eq!(
-            tier("lossless", p),
-            (("Lossless", "ロスレス"), p.secondary_accent)
-        );
-        assert_eq!(tier("enhanced", p).1, p.accent);
-        assert_eq!(tier("high", p).1, p.accent);
-        for other in ["source", "", "future-tier"] {
-            assert_eq!(tier(other, p), (("Source", "ソース"), p.muted_text));
+    fn only_lossless_gets_a_signal_path_badge() {
+        assert_eq!(tier_label("lossless"), Some(("Lossless", "ロスレス")));
+        for other in ["enhanced", "high", "source", "", "future-tier"] {
+            assert_eq!(tier_label(other), None);
         }
     }
 }

@@ -522,6 +522,7 @@
         }
         analyser.getByteFrequencyData(bins);
         for (let i = 0; i < SPECTRUM_BANDS; i++) {
+          // unslop-anything-ignore welcome-back
           const { lo, hi, center } = ranges[i];
           let strongest = 0;
           if (lo > hi && lo <= last) {

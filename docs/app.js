@@ -8,8 +8,9 @@
     pagesUrl: 'https://yebisu0529-ship-it.github.io/UltraFastYT/',
     releasesUrl: 'https://github.com/yebisu0529-ship-it/UltraFastYT/releases',
     issuesUrl: 'https://github.com/yebisu0529-ship-it/UltraFastYT/issues',
+    issueRelayUrl: 'https://ultrafastyt-post.studioyebisu.workers.dev/',
     releasesApi: 'https://api.github.com/repos/yebisu0529-ship-it/UltraFastYT/releases?per_page=1',
-    fallbackVersion: 'v0.2.4',
+    fallbackVersion: 'v0.2.5',
     fallbackCover: 'assets/cover.png',
     storageLangKey: 'ultrafastyt_docs_lang',
   });
@@ -83,8 +84,7 @@
       index: 'VIEW 01',
       src: 'assets/screen-stage.png',
       shortcut: 'L',
-      tone: 'amber',
-      tags: ['LRCLIB + MPLYt', '±0.1s · Shift ±0.5s', 'A–B'],
+      tags: ['LRCLIB + MPLYt', '±0.1s · Shift ±0.5s', 'A-B'],
       en: {
         title: 'Player, synced lyrics and queue',
         alt: 'Album art on the left, the current lyric highlighted in the middle and the queue on the right',
@@ -101,8 +101,7 @@
       index: 'VIEW 02',
       src: 'assets/screen-copilot.png',
       shortcut: 'Ctrl+J',
-      tone: 'emerald',
-      tags: ['20 s EQ', '25 min', 'A–B'],
+      tags: ['20 s EQ', '25 min', 'A-B'],
       en: {
         title: 'AI Copilot samples',
         alt: 'AI Copilot showing on-device EQ, focus mix and replay actions above a prompt for AI',
@@ -119,7 +118,6 @@
       index: 'VIEW 03',
       src: 'assets/screen-home.png',
       shortcut: 'Shift+M',
-      tone: 'crimson',
       tags: ['Shift+M', 'Ctrl+K', 'Q'],
       en: {
         title: 'Home and Quick Picks',
@@ -137,8 +135,7 @@
       index: 'VIEW 04',
       src: 'assets/screen-eq.png',
       shortcut: 'E',
-      tone: 'emerald',
-      tags: ['32 Hz – 16 kHz', '±12 dB', 'DSP'],
+      tags: ['32 Hz to 16 kHz', '±12 dB', 'DSP'],
       en: {
         title: '10-band EQ',
         alt: 'Ten-band gain curve with bass and treble raised, and the gain of every band under it',
@@ -212,10 +209,37 @@ rytm axis youtube`,
     ja: {
       pageTitle: 'UltraFastYT (Early Alpha) · 軽量で高音質な YouTube Music、4K同期の YouTube Cinema',
       skipToMain: 'メインコンテンツへスキップ',
-      alphaBannerCopy: 'は仕様変更や不具合が残る初期アルファ版です。バグ報告や要望は',
+      alphaBannerCopy: 'は初期アルファ版です。不具合や要望は',
+      alphaFeedbackLink: '報告フォーム（GitHubアカウント不要）',
+      alphaBannerOr: 'または',
       alphaBannerLink: 'GitHub Issues',
       alphaBannerSuffix: 'へお寄せください。',
       navAlpha: '開発状況',
+      navDemo: '紹介動画',
+      navFeedback: '不具合・要望',
+      watchDemoBtn: '67秒の紹介動画を見る',
+      demoTitle: '67秒で見る UltraFastYT',
+      promoSoundBtn: '音を出して最初から再生',
+      promoDisclosure: 'v0.2.4 の実機画面を収録（待ち時間や速度は一部編集）。デモ曲・ジャケット・MVはAI制作、再生数等は架空です。',
+      feedbackTitle: '不具合の報告・機能の要望',
+      feedbackPrivacyNote: 'GitHubアカウントなしで送れます。送信内容は公開の GitHub Issues に登録され、修正時にAIも参照します。本名・メールアドレス・連絡先などの個人情報は書かないでください。',
+      feedbackKind: '種類',
+      feedbackBug: '不具合',
+      feedbackWish: '要望',
+      feedbackOther: 'そのほか',
+      feedbackBody: '内容（5〜4000文字）',
+      feedbackSetupLabel: '動作環境（任意）',
+      feedbackSetupPlaceholder: 'v0.2.5、Windows 11、WASAPI排他 など',
+      feedbackBugPlaceholder: 'どんな操作をしましたか？ 期待した動作と実際に起きたことを教えてください。',
+      feedbackWishPlaceholder: 'どんな場面で、何ができるようになると便利ですか？',
+      feedbackOtherPlaceholder: '使ってみた感想や気づいたことをお書きください。',
+      feedbackSubmit: '公開して送信',
+      feedbackSending: '送信中です。',
+      feedbackSuccess: 'GitHub Issues に登録しました。',
+      feedbackSlow: '送信間隔が短すぎます。少し待ってから再度お試しください。',
+      feedbackFull: '現在、受付上限に達しています。時間をおいて再度お試しください。',
+      feedbackTooShort: '内容は空白を除いて5文字以上で入力してください。',
+      feedbackError: '送信を確認できませんでした。GitHub Issues に掲載されていなければ、再度お試しください。',
       navGallery: '画面',
       navFeatures: '機能',
       navDownload: 'ダウンロード',
@@ -285,7 +309,7 @@ rytm axis youtube`,
       alphaCaveat2:
         '配布バイナリは未署名のため、SmartScreen や Gatekeeper の確認が表示されます',
       alphaCaveat3:
-        '未修正の不具合が残っています。再現手順は GitHub Issues へご報告ください',
+        '不具合の報告には、発生直前の操作と実際に起きたことをお書きください',
       alphaReportIssueBtn: 'GitHub Issues で不具合・要望を報告 →',
       gallerySectionTitle: '画面プレビュー',
       gallerySectionLead:
@@ -318,7 +342,7 @@ rytm axis youtube`,
         'Ctrl+J の AI Copilot や JSON-RPC 2.0 MCP サーバー（21 ツール・4 リソース）から再生・検索・EQ を操作できます。--no-ui-tools ヘッドレス制御に加え、Codex CLI・Ollama・OpenRouter OAuth に対応します。',
       feat6Title: '軽快な単一バイナリ（Win / Mac / Linux）',
       feat6Desc:
-        'DirectX 11 / Metal / Vulkan 描画のネイティブ GPU デスクトップアプリとして動作します。ホーム画面を開いたときのメモリは 51〜135 MB（まっさらな状態〜曲の多いライブラリ）で、同じ PC の Chrome で開いた YouTube Music（325〜352 MB）の半分以下です。SQLite WAL キャッシュやメディアキー（SMTC）にも対応します。',
+        'DirectX 11 / Metal / Vulkan 描画のネイティブ GPU デスクトップアプリとして動作します。ホーム画面を開いたときのメモリは 51~135 MB（まっさらな状態〜曲の多いライブラリ）で、同じ PC の Chrome で開いた YouTube Music（325~352 MB）の半分以下です。SQLite WAL キャッシュやメディアキー（SMTC）にも対応します。',
       downloadSectionTitle: '全 OS バイナリ & SHA-256',
       downloadSectionLead:
         'Full 版（Music + 4K Cinema）と Music 専用版のビルド済みアーカイブ、検証用 SHA256SUMS.txt を GitHub Releases で公開しています。',
@@ -357,10 +381,37 @@ rytm axis youtube`,
     en: {
       pageTitle: 'UltraFastYT (Early Alpha) · Lightweight, Hi-Fi YouTube Music & 4K Synced YouTube Cinema',
       skipToMain: 'Skip to main content',
-      alphaBannerCopy: 'is an early alpha build with active changes and rough edges. Report issues on',
+      alphaBannerCopy: 'is an early alpha. Send bugs and requests via the',
+      alphaFeedbackLink: 'feedback form (no GitHub account required)',
+      alphaBannerOr: 'or',
       alphaBannerLink: 'GitHub Issues',
       alphaBannerSuffix: '.',
       navAlpha: 'Alpha Status',
+      navDemo: 'Video',
+      navFeedback: 'Feedback',
+      watchDemoBtn: 'Watch 67s Tour',
+      demoTitle: 'UltraFastYT in 67 seconds',
+      promoSoundBtn: 'Play from start with sound',
+      promoDisclosure: 'Recorded on the v0.2.4 desktop app with edited waits and speeds. Demo song, cover art, and MV are AI-made, and play counts are fictional.',
+      feedbackTitle: 'Report a bug or request a feature',
+      feedbackPrivacyNote: 'No GitHub account required. Submissions are posted publicly to GitHub Issues and read with AI assistance during fixes. Do not include personal names, emails, or contact details.',
+      feedbackKind: 'Type',
+      feedbackBug: 'Bug',
+      feedbackWish: 'Feature request',
+      feedbackOther: 'Other',
+      feedbackBody: 'Details (5 to 4000 characters)',
+      feedbackSetupLabel: 'System details (optional)',
+      feedbackSetupPlaceholder: 'e.g. v0.2.5, Windows 11, WASAPI Exclusive',
+      feedbackBugPlaceholder: 'What did you do? What did you expect, and what happened instead?',
+      feedbackWishPlaceholder: 'What would you like to do, and when would it help?',
+      feedbackOtherPlaceholder: 'Share your experience or anything else you noticed.',
+      feedbackSubmit: 'Post publicly',
+      feedbackSending: 'Posting your feedback.',
+      feedbackSuccess: 'Posted to GitHub Issues.',
+      feedbackSlow: 'Please wait a moment before trying again.',
+      feedbackFull: 'The submission limit has been reached. Please try again later.',
+      feedbackTooShort: 'Please enter at least 5 non-space characters.',
+      feedbackError: 'We could not confirm your submission. Check GitHub Issues before trying again.',
       navGallery: 'Preview',
       navFeatures: 'Features',
       navDownload: 'Download',
@@ -430,7 +481,7 @@ rytm axis youtube`,
       alphaCaveat2:
         'Binaries are unsigned, so Windows SmartScreen or macOS Gatekeeper prompts appear',
       alphaCaveat3:
-        'Rough edges and bugs remain across platforms. Please file repro steps on GitHub Issues',
+        'When reporting a bug, include the steps you took and what happened',
       alphaReportIssueBtn: 'Report a bug or idea on GitHub Issues →',
       gallerySectionTitle: 'Interface Preview',
       gallerySectionLead:
@@ -510,6 +561,7 @@ rytm axis youtube`,
     installTabManuallySelected: false,
     activeGalleryId: 'stage',
     activeSnippetTab: 'claude',
+    feedback: null,
     release: {
       live: false,
       prerelease: false,
@@ -710,19 +762,7 @@ rytm axis youtube`,
     });
 
     document.querySelectorAll('[data-i18n]').forEach((el) => {
-      const key = el.dataset.i18n;
-      if (key === 'heroTitle') {
-        renderHeroTitle(el);
-        return;
-      }
-      if (key === 'heroSubtitle') {
-        renderHeroSubtitle(el);
-        return;
-      }
-      const value = t(key);
-      if (value) {
-        el.textContent = value;
-      }
+      el.textContent = t(el.dataset.i18n);
     });
 
     renderReleaseBadge();
@@ -730,56 +770,11 @@ rytm axis youtube`,
     renderInstallCard();
     renderGallery();
     renderSnippets();
-  }
-
-  function appendHeroLine(container, className, prefix, phrase, suffix) {
-    const line = document.createElement('span');
-    line.className = className;
-    if (prefix) {
-      line.appendChild(document.createTextNode(prefix));
-    }
-    if (phrase) {
-      const nowrap = document.createElement('span');
-      nowrap.className = 'nowrap-phrase';
-      nowrap.textContent = phrase;
-      line.appendChild(nowrap);
-    }
-    if (suffix) {
-      line.appendChild(document.createTextNode(suffix));
-    }
-    container.appendChild(line);
-  }
-
-  function renderHeroTitle(container) {
-    container.textContent = '';
-    appendHeroLine(
-      container,
-      'hero-line',
-      t('heroTitleLine1Prefix'),
-      t('heroTitleLine1Phrase'),
-      t('heroTitleLine1Suffix'),
-    );
-    appendHeroLine(
-      container,
-      'hero-line accent-amber',
-      t('heroTitleLine2Prefix'),
-      t('heroTitleLine2Phrase'),
-      t('heroTitleLine2Suffix'),
-    );
-  }
-
-  function renderHeroSubtitle(container) {
-    container.textContent = '';
-    const line1 = t('heroSubtitleLine1');
-    const line2 = t('heroSubtitleLine2');
-    if (line1) {
-      container.appendChild(document.createTextNode(line1));
-    }
-    if (line1 && line2) {
-      container.appendChild(document.createElement('br'));
-    }
-    if (line2) {
-      container.appendChild(document.createTextNode(line2));
+    renderFeedbackFields();
+    renderFeedbackStatus();
+    const captions = document.getElementById('promoVideo').textTracks[0];
+    if (captions) {
+      captions.mode = state.lang === 'en' ? 'showing' : 'disabled';
     }
   }
 
@@ -788,7 +783,6 @@ rytm axis youtube`,
     const versionEl = document.getElementById('releaseVersionBadge');
     const metaEl = document.getElementById('releaseMetaText');
     const linkEl = document.getElementById('releaseBadgeLink');
-    const statusDotEl = document.getElementById('releaseStatusDot');
     const matrixVerEl = document.getElementById('matrixVersionTag');
     const matrixStatusEl = document.getElementById('matrixReleaseStatus');
     const shaLinkEl = document.getElementById('sha256Link');
@@ -806,9 +800,6 @@ rytm axis youtube`,
     if (linkEl) {
       linkEl.href = state.release.htmlUrl;
       linkEl.classList.toggle('is-alpha', state.release.prerelease);
-    }
-    if (statusDotEl) {
-      statusDotEl.classList.toggle('status-dot-alpha', state.release.prerelease);
     }
 
     if (metaEl) {
@@ -970,7 +961,6 @@ rytm axis youtube`,
     const localized = slide[state.lang] || slide.ja;
 
     const imgEl = document.getElementById('galleryImage');
-    const axisDot = document.getElementById('galleryAxisDot');
     const indexBadge = document.getElementById('galleryIndexBadge');
     const pathEl = document.getElementById('galleryAssetPath');
     const shortcutEl = document.getElementById('galleryShortcut');
@@ -980,9 +970,6 @@ rytm axis youtube`,
 
     setSafeImageSource(imgEl, slide.src, localized.alt);
 
-    if (axisDot) {
-      axisDot.dataset.tone = slide.tone;
-    }
     if (indexBadge) {
       indexBadge.textContent = slide.index;
     }
@@ -1143,7 +1130,115 @@ rytm axis youtube`,
     }
   }
 
+  function renderFeedbackFields() {
+    const { kind, text, setup } = document.getElementById('feedbackForm').elements;
+    const hints = {
+      bug: 'feedbackBugPlaceholder',
+      wish: 'feedbackWishPlaceholder',
+      other: 'feedbackOtherPlaceholder',
+    };
+    document.getElementById('feedbackSetupGroup').hidden = kind.value !== 'bug';
+    text.placeholder = t(hints[kind.value]);
+    setup.placeholder = t('feedbackSetupPlaceholder');
+  }
+
+  function renderFeedbackStatus() {
+    if (!state.feedback) return;
+    const { key, number } = state.feedback;
+    const status = document.getElementById('feedbackStatus');
+    status.textContent = t(key);
+    if (key === 'feedbackSending' || key === 'feedbackTooShort') return;
+
+    const link = document.createElement('a');
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.href = number ? `${REPO.issuesUrl}/${number}` : REPO.issuesUrl;
+    link.textContent = number ? `#${number}` : 'GitHub Issues';
+    status.append(' ', link);
+  }
+
+  function cleanFeedbackText(value) {
+    return value.replace(/\r\n?/g, '\n').replace(/[\0-\x08\x0b-\x1f\x7f\u00ad\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff\u{e0000}-\u{e007f}]/gu, '').trim();
+  }
+
+  function issueNumber(data) {
+    if (Number.isSafeInteger(data.number) && data.number > 0) return data.number;
+    const prefix = REPO.issuesUrl + '/';
+    if (typeof data.url !== 'string' || !data.url.startsWith(prefix)) return null;
+    const id = data.url.slice(prefix.length);
+    return /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)) ? Number(id) : null;
+  }
+
+  async function submitFeedback(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const submit = document.getElementById('feedbackSubmitBtn');
+    if (submit.disabled) return;
+
+    const { kind, text, setup, site } = form.elements;
+    if (!site.value && cleanFeedbackText(text.value).length < 5) {
+      state.feedback = { key: 'feedbackTooShort' };
+      renderFeedbackStatus();
+      return;
+    }
+    const payload = {
+      kind: kind.value,
+      text: text.value,
+      setup: kind.value === 'bug' ? setup.value : '',
+      site: site.value,
+    };
+    submit.disabled = true;
+    text.readOnly = setup.readOnly = true;
+    for (const radio of kind) radio.disabled = true;
+    state.feedback = { key: 'feedbackSending' };
+    renderFeedbackStatus();
+    try {
+      const response = await fetch(REPO.issueRelayUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(20000),
+        body: JSON.stringify(payload),
+      });
+      const data = await response.json();
+      const number = response.status === 201 && issueNumber(data);
+      if (number) {
+        state.feedback = { key: 'feedbackSuccess', number };
+        form.reset();
+        renderFeedbackFields();
+      } else if (response.status === 400 && data.why === 'form') {
+        state.feedback = { key: 'feedbackTooShort' };
+      } else if (response.status === 429 && data.why === 'slow') {
+        state.feedback = { key: 'feedbackSlow' };
+      } else if (response.status === 429 && data.why === 'full') {
+        state.feedback = { key: 'feedbackFull' };
+      } else {
+        state.feedback = { key: 'feedbackError' };
+      }
+    } catch {
+      state.feedback = { key: 'feedbackError' };
+    } finally {
+      submit.disabled = false;
+      text.readOnly = setup.readOnly = false;
+      for (const radio of kind) radio.disabled = false;
+      renderFeedbackStatus();
+    }
+  }
+
   function bindEvents() {
+    const video = document.getElementById('promoVideo');
+    document.getElementById('promoSoundBtn').addEventListener('click', () => {
+      video.muted = false;
+      video.currentTime = 0;
+      video.play().catch(() => {});
+    });
+
+    const feedback = document.getElementById('feedbackForm');
+    for (const radio of feedback.elements.kind) {
+      radio.addEventListener('change', renderFeedbackFields);
+    }
+    feedback.addEventListener('submit', submitFeedback);
+    document.getElementById('feedbackSubmitBtn').disabled = false;
+
     const langToggle = document.getElementById('langToggle');
     if (langToggle) {
       langToggle.addEventListener('click', () => {

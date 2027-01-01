@@ -98,7 +98,7 @@ pub(crate) fn chip(
         .flex_none()
         .h(px(CONTROL))
         .px(px(space::M))
-        .rounded_full()
+        .rounded(px(corners(palette).control))
         .border_1()
         .border_color(if chosen {
             tint.alpha(0.7)
@@ -108,7 +108,7 @@ pub(crate) fn chip(
         .bg(if chosen {
             tint.alpha(0.16)
         } else {
-            rgb(palette.elevated)
+            rgb(palette.panel).alpha(0.45)
         })
         .flex()
         .items_center()
@@ -169,6 +169,8 @@ pub(crate) fn bare_segment(
         .h_full()
         .px(px(space::M))
         .rounded(px(corners(palette).thumb))
+        .border_1()
+        .border_color(gpui::transparent_black())
         .flex()
         .items_center()
         .gap(px(space::S))
@@ -203,7 +205,7 @@ pub(crate) fn main_button(
         .flex_none()
         .h(px(CONTROL))
         .px(px(space::L))
-        .rounded_full()
+        .rounded(px(corners(palette).control))
         .bg(rgb(palette.accent))
         .text_color(rgb(palette.on_accent))
         .text_xs()
@@ -435,7 +437,7 @@ pub(crate) fn pressable(
         .aria_label(name)
         // A spread shadow fills an element without a background, so the mark is an edge and a
         // tint.
-        .focus_visible(move |s| s.border_color(ring).bg(ring.alpha(0.26)))
+        .focus_visible(move |s| s.border_color(ring).bg(ring.alpha(0.25)))
         .on_any_mouse_down(|_, window, _| window.prevent_default())
 }
 

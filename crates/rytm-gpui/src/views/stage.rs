@@ -29,7 +29,7 @@ use crate::{
     components::{
         loading, motion, names,
         page::space,
-        parts::{CONTROL, corners, segment, segments},
+        parts::{CONTROL, corners, pressable, segment, segments},
         track_menu::{TrackPlace, track_menu_button},
         waveform,
     },
@@ -490,7 +490,6 @@ fn pill(
         .label(label)
         .small()
         .compact()
-        .rounded_full()
         .when(selected, Button::primary)
 }
 
@@ -625,6 +624,16 @@ fn inline_transport(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl Into
         )
 }
 
+const fn visualizer_mode_labels(mode: VisualizerMode) -> (&'static str, &'static str) {
+    match mode {
+        VisualizerMode::Aurora => ("Aurora", "オーロラ"),
+        VisualizerMode::NeonBar => ("Neon Bar", "ネオンバー"),
+        VisualizerMode::Radial => ("Radial", "放射"),
+        VisualizerMode::Prism => ("Prism", "プリズム"),
+        VisualizerMode::Off => ("Off", "オフ"),
+    }
+}
+
 fn render_track(
     app: &mut UltraFastApp,
     window: &mut Window,
@@ -665,13 +674,8 @@ fn render_track(
         .into_iter()
         .enumerate()
         .map(|(index, item)| {
-            let label = match item {
-                VisualizerMode::Aurora => store.t("Aurora", "オーロラ"),
-                VisualizerMode::NeonBar => store.t("Neon Bar", "ネオンバー"),
-                VisualizerMode::Radial => store.t("Radial", "放射"),
-                VisualizerMode::Prism => store.t("Prism", "プリズム"),
-                VisualizerMode::Off => store.t("Off", "オフ"),
-            };
+            let (en, ja) = visualizer_mode_labels(item);
+            let label = store.t(en, ja);
             let hint = match item {
                 VisualizerMode::Aurora => store.t(
                     "Low, mid and high energy over the last 2 seconds",
@@ -691,11 +695,21 @@ fn render_track(
                 ),
                 VisualizerMode::Off => store.t("Hide the visualizer", "ビジュアライザーを隠す"),
             };
-            pill(("stage-mode", index), label, mode == item)
-                .tooltip(hint)
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    app.dispatch(ControlAction::Visualizer(item), window, cx);
-                }))
+            pressable(
+                segment(("stage-mode", index), label, mode == item, &p),
+                label,
+                &p,
+            )
+            .px(px(space::S))
+            .aria_toggled(if mode == item {
+                gpui::accesskit::Toggled::True
+            } else {
+                gpui::accesskit::Toggled::False
+            })
+            .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.dispatch(ControlAction::Visualizer(item), window, cx);
+            }))
         });
     let meta_and_visualizer = div()
         .flex()
@@ -760,27 +774,17 @@ fn render_track(
                             .flex()
                             .text_size(px(14.0))
                             .line_height(px(18.0))
-                            .text_color(rgb(p.secondary_text))
+                            .text_color(rgb(p.foreground).alpha(0.90))
                             .child(artists),
                     )
                 })
                 .when_some(album, |view, album| {
                     view.child(
                         div()
-                            .mt(px(2.0))
-                            .self_start()
-                            .max_w_full()
                             .flex()
-                            .rounded_full()
-                            .map(|pill| match glass {
-                                Some(mode) => glass_plate(pill, mode, &p, Surface::Card).border_1(),
-                                None => pill.bg(rgb(p.panel)),
-                            })
-                            .text_color(rgb(p.secondary_text))
                             .text_xs()
                             .line_height(px(space::L))
-                            .px_2()
-                            .py(px(2.0))
+                            .text_color(rgb(p.foreground).alpha(0.90))
                             .child(album),
                     )
                 }),
@@ -800,7 +804,7 @@ fn render_track(
                     .child(visualizer.analyzer()),
             )
         })
-        .child(div().flex().flex_wrap().gap_1().children(modes));
+        .child(segments(&p).self_start().children(modes));
 
     let hero_stack = div()
         .w(px(hero_col_w))
@@ -1475,7 +1479,6 @@ fn tap_sync_offset_math(
 }
 
 struct SourcePillSpec {
-    dot_color: u32,
     text_color: u32,
     label: String,
     tooltip: Option<&'static str>,
@@ -1489,7 +1492,6 @@ fn source_pill_spec(
 ) -> SourcePillSpec {
     if !is_timed {
         return SourcePillSpec {
-            dot_color: p.muted_text,
             text_color: p.secondary_text,
             label: store.t("Plain", "プレーン").to_owned(),
             tooltip: None,
@@ -1503,24 +1505,21 @@ fn source_pill_spec(
             .any(|line| line.vocal_curve_ms.len() >= 2);
     let src = bundle.source.trim();
     let lower = src.to_ascii_lowercase();
-    let (dot_color, text_color, mut label, mut tooltip) =
+    let (text_color, mut label, mut tooltip) =
         if lower == "ytmusic" || lower.starts_with("ytmusic:") {
             (
-                p.secondary_accent,
                 p.secondary_text,
                 store.t("YTM Synced", "YTM 同期").to_owned(),
                 None,
             )
         } else if lower == "lrclib:get" || lower == "lrclib" {
             (
-                p.secondary_accent,
                 p.secondary_text,
                 store.t("LRCLIB Synced", "LRCLIB 同期").to_owned(),
                 None,
             )
         } else if lower == "lrclib:search" {
             (
-                p.warning,
                 p.warning,
                 store.t("LRCLIB · Search", "LRCLIB · 検索").to_owned(),
                 Some(store.t(
@@ -1530,25 +1529,14 @@ fn source_pill_spec(
             )
         } else if lower == "youtube:captions" || lower.starts_with("youtube") {
             (
-                p.secondary_accent,
                 p.secondary_text,
                 store.t("YouTube Captions", "YouTube 字幕").to_owned(),
                 None,
             )
         } else if !src.is_empty() && lower != "none" {
-            (
-                p.secondary_accent,
-                p.secondary_text,
-                src.to_ascii_uppercase(),
-                None,
-            )
+            (p.secondary_text, src.to_ascii_uppercase(), None)
         } else {
-            (
-                p.secondary_accent,
-                p.secondary_text,
-                store.t("Synced", "同期").to_owned(),
-                None,
-            )
+            (p.secondary_text, store.t("Synced", "同期").to_owned(), None)
         };
     if has_words {
         label.push_str(store.t(" · Word", " · 単語同期"));
@@ -1562,7 +1550,6 @@ fn source_pill_spec(
         }
     }
     SourcePillSpec {
-        dot_color,
         text_color,
         label,
         tooltip,
@@ -2160,7 +2147,7 @@ fn render_song_arc(
     let choreo = StageChoreography::from_frame(&wf_sample, is_playing, reduce_motion);
     let (pill_label, cur_section) =
         song_arc_bpm_section_label(wf.as_deref(), &wf_sample, pos_ms, ja);
-    let dot_color = cur_section.map_or_else(
+    let section_color = cur_section.map_or_else(
         || Hsla::from(rgb(p.accent)),
         |kind| waveform::section_accent_color(&p, kind),
     );
@@ -2215,22 +2202,20 @@ fn render_song_arc(
         .flex_none()
         .h(pill_h)
         .px(px(7.0))
-        .rounded_full()
-        .bg(dot_color.opacity(if has_climax { 0.16 } else { 0.10 }))
+        .rounded(px(corners(&p).thumb))
+        .bg(section_color.opacity(if has_climax { 0.16 } else { 0.10 }))
         .border_1()
-        .border_color(dot_color.opacity(if has_climax { 0.44 } else { 0.24 }))
+        .border_color(section_color.opacity(if has_climax { 0.44 } else { 0.24 }))
         .flex()
         .items_center()
-        .gap(px(5.0))
         .when(has_climax, |el| {
             el.cursor_pointer()
-                .hover(|s| s.bg(dot_color.opacity(0.28)))
+                .hover(|s| s.bg(section_color.opacity(0.28)))
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.jump_to_next_climax(cx);
                 }))
         })
         .tooltip(move |window, cx| Tooltip::new(jump_tip.clone()).build(window, cx))
-        .child(div().size(px(6.0)).rounded_full().bg(dot_color))
         .child(
             div()
                 .text_size(px(10.5))
@@ -2901,7 +2886,7 @@ fn lyrics_action(
         .gap(px(5.0))
         .h(px(26.0))
         .px(px(10.0))
-        .rounded_full()
+        .rounded(px(corners(p).control))
         .border_1()
         .border_color(accent.alpha(if selected { 0.45 } else { 0.0 }))
         .bg(accent.alpha(if selected { 0.22 } else { 0.12 }))
@@ -3102,18 +3087,10 @@ fn render_lyrics(
             .min_w_0()
             .h(px(22.0))
             .px(px(8.0))
-            .rounded_full()
+            .rounded(px(corners(&p).thumb))
             .bg(rgb(p.well))
             .flex()
             .items_center()
-            .gap(px(5.0))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(6.0))
-                    .rounded_full()
-                    .bg(rgb(spec.dot_color)),
-            )
             .child(
                 div()
                     .min_w_0()
@@ -4377,6 +4354,20 @@ pub(super) fn active_palette(app: &UltraFastApp) -> RytmThemePalette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visualizer_selector_names_all_five_modes_in_both_languages() {
+        assert_eq!(
+            VisualizerMode::ALL.map(visualizer_mode_labels),
+            [
+                ("Aurora", "オーロラ"),
+                ("Neon Bar", "ネオンバー"),
+                ("Radial", "放射"),
+                ("Prism", "プリズム"),
+                ("Off", "オフ"),
+            ]
+        );
+    }
 
     #[test]
     fn queue_uses_a_drawer_in_narrow_and_immersive_players() {

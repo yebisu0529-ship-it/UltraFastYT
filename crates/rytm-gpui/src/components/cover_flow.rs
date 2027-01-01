@@ -1840,7 +1840,7 @@ pub(crate) fn render_with_visualizer(
             .gap(px(4.0))
             .px(px(6.0))
             .h(px(20.0))
-            .rounded_full()
+            .rounded(px(crate::components::parts::corners(&p).thumb))
             .bg(rgb(p.elevated).alpha(0.72))
             .border_1()
             .border_color(rgb(p.border).alpha(0.70))

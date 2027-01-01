@@ -154,7 +154,7 @@ impl Standing {
             Self::Current(Session::Playing) | Self::Fresh => None,
             Self::Current(session) => Some(session.label(locale)),
             Self::UpNext => Some(tr_pair(locale, "Up next", "次に再生")),
-            Self::Queued => Some(tr_pair(locale, "In queue", "キューに追加済み")),
+            Self::Queued => Some(tr_pair(locale, "Queued", "キュー内")),
         }
     }
 }

@@ -16,7 +16,7 @@ use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
     components::{
         cover_flow::missing_cover,
-        cover_sparks, loading,
+        loading,
         names::{album_name, artist_names},
         page::{PageHeader, page_button, space},
         parts::{self, ROW, ROW_COVER, card_padding, corners, heading, row, rows},
@@ -1226,15 +1226,9 @@ pub fn render(
 
     if loading && home.is_none() && current_track.is_none() {
         let phase = app.store.anim_phase;
-        let is_ja = app.store.t("", "1") == "1";
-        let sub = loading::rotating_message(
-            phase,
-            is_ja,
-            &[
-                ("Picking songs for today…", "今日の曲を選んでいます…"),
-                ("Almost ready to play", "もうすぐ表示します…"),
-            ],
-        );
+        let sub = app
+            .store
+            .t("Picking songs for today…", "今日の曲を選んでいます…");
         let skeleton_bento = div()
             .flex()
             .flex_col()
@@ -1437,11 +1431,7 @@ pub fn render(
                     shadows.extend(glass_flare(mode, 1.0));
                     glass_plate(card, mode, &palette, Surface::Hero).shadow(shadows)
                 }
-                None => card.border_color(gpui::transparent_black()).bg(linear_gradient(
-                    135.0,
-                    linear_color_stop(ambient_primary.alpha(0.22), 0.0),
-                    linear_color_stop(bg_elevated, 0.72),
-                )),
+                None => card.border_color(gpui::transparent_black()).bg(bg_elevated),
             })
             .flex()
             .items_center()
@@ -1543,22 +1533,13 @@ pub fn render(
                         )
                     }
                     None => (
-                        vec![
-                            BoxShadow::new(
-                                px(0.0),
-                                px(18.0),
-                                gpui::black().alpha(if dark { 0.30 } else { 0.132 }),
-                            )
-                            .blur_radius(px(44.0))
-                            .spread_radius(px(-10.0)),
-                            BoxShadow::new(
-                                px(0.0),
-                                px(4.0),
-                                gpui::black().alpha(if dark { 0.21 } else { 0.084 }),
-                            )
-                            .blur_radius(px(12.0))
-                            .spread_radius(px(-2.0)),
-                        ],
+                        vec![cast(
+                            gpui::black(),
+                            if dark { 0.22 } else { 0.08 },
+                            6.0,
+                            16.0,
+                            -4.0,
+                        )],
                         luminous.opacity(0.28),
                     ),
                 };
@@ -1582,7 +1563,7 @@ pub fn render(
                             .relative()
                             .size(px(art_size))
                             .flex_none()
-                            .rounded(px(10.0))
+                            .rounded(px(corners(&palette).control))
                             .overflow_hidden()
                             .bg(bg_well)
                             .border_1()
@@ -1596,22 +1577,6 @@ pub fn render(
                         IconName::Music,
                         28.0,
                         fg_muted,
-                    )
-                    .when_some(
-                        cover_sparks::render(
-                            &app.store,
-                            cx.reduce_motion(),
-                            &palette,
-                            cover_sparks::Layout::Home,
-                        ),
-                        |art, particles| {
-                            div()
-                                .relative()
-                                .size(px(art_size))
-                                .flex_none()
-                                .child(art)
-                                .child(particles)
-                        },
                     ),
                 )
                 .child(
@@ -1633,28 +1598,16 @@ pub fn render(
                                         .flex_none()
                                         .px_2()
                                         .py(px(2.0))
-                                        .rounded_full()
+                                        .rounded(px(corners(&palette).thumb))
                                         .bg(accent.alpha(0.2))
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(accent)
                                         .when(glass.is_some(), |badge| {
                                             badge
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
                                                 .px(px(10.0))
                                                 .border_1()
                                                 .border_color(accent.alpha(0.4))
-                                                .child(
-                                                    div()
-                                                        .size(px(6.0))
-                                                        .rounded_full()
-                                                        .bg(accent)
-                                                        .shadow(vec![cast(
-                                                            accent, 0.9, 0.0, 8.0, 0.0,
-                                                        )]),
-                                                )
                                         })
                                         .child(badge_text),
                                 )
@@ -1717,7 +1670,7 @@ pub fn render(
                                         .flex_none()
                                         .h(px(32.0))
                                         .px_3p5()
-                                        .rounded_full()
+                                        .rounded(px(corners(&palette).control))
                                         .bg(accent)
                                         .when(glass.is_some(), |button| {
                                             button.h(px(34.0)).px_4().shadow(vec![
@@ -1752,7 +1705,7 @@ pub fn render(
                                         .flex_none()
                                         .h(px(32.0))
                                         .px_3()
-                                        .rounded_full()
+                                        .rounded(px(corners(&palette).control))
                                         .border_1()
                                         .map(|button| {
                                             plate(
@@ -1802,7 +1755,7 @@ pub fn render(
                                             .flex_none()
                                             .h(px(32.0))
                                             .px_3()
-                                            .rounded_full()
+                                            .rounded(px(corners(&palette).control))
                                             .border_1()
                                             .map(|button| {
                                                 plate(
@@ -1925,7 +1878,7 @@ pub fn render(
                     .gap(px(space::S))
                     .child(heading(
                         app.store.t("Quick Picks", "クイックピック"),
-                        Some(IconName::Zap),
+                        None,
                         &palette,
                     ))
                     // The rest follows in a shelf of its own.

@@ -14,7 +14,7 @@ if (-not (Test-Path -LiteralPath $detector -PathType Leaf)) {
 }
 
 $project = Split-Path -Parent $PSScriptRoot
-$detectorArgs = @($detector, (Join-Path $project 'ui'), '--platform', 'web')
+$detectorArgs = @($detector, (Join-Path $project 'ui'), (Join-Path $project 'docs'), '--platform', 'web')
 if ($Json) {
     $detectorArgs += '--json'
 }

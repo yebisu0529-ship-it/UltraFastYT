@@ -6182,10 +6182,7 @@
       drawer.innerHTML = `
         <div class="yt-talk-header">
           <div class="yt-talk-title-row">
-            <span class="yt-talk-title-left">
-              <span class="yt-talk-dot ${running ? "running" : ""}"></span>
-              <span>Talk風Live翻訳</span>
-            </span>
+            <span class="yt-talk-title-left">Talk風Live翻訳</span>
             <button class="yt-talk-close" id="ytTalkCloseBtn" type="button" aria-label="Close">${svgCloseIcon()}</button>
           </div>
           <div class="yt-talk-toolbar">

@@ -43,10 +43,17 @@ jobs:
         shell: bash
         run: node --test scripts/ui-tests/*.test.js
 
+      - name: Test feedback relay and Pages site
+        shell: bash
+        run: node --test scripts/post/*.test.js
+
       - name: Check JavaScript and shell scripts
         shell: bash
         run: |
           find ui -type f -name '*.js' -exec node -e 'const fs = require("node:fs"), vm = require("node:vm"); for (const f of process.argv.slice(1)) new vm.Script(fs.readFileSync(f, "utf8").replace(/^\uFEFF/, ""), { filename: f });' {} +
+          for script in docs/app.js scripts/post/relay.js scripts/post/*.test.js scripts/post/online.mjs; do
+            node --check "$script"
+          done
           for script in install.sh uninstall.sh scripts/*.sh; do
             bash -n "$script"
           done

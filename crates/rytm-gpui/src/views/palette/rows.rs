@@ -762,7 +762,7 @@ fn commands(store: &AppStore, query: &str) -> Vec<ResultRow> {
             "Open AI Copilot",
             "AI Copilot を開く",
             "codex",
-            IconName::Sparkles,
+            IconName::Bot,
             ControlAction::Toggle(Overlay::Copilot),
         ),
         (
@@ -776,7 +776,7 @@ fn commands(store: &AppStore, query: &str) -> Vec<ResultRow> {
             "Talk-style Live Translate (PLaMo)",
             "Talk風Live翻訳 (PLaMo)",
             "talk line translate plamo labs 翻訳 ライブ翻訳",
-            IconName::Sparkles,
+            IconName::Languages,
             ControlAction::ToggleTalkTranslate,
         ),
     ];
@@ -798,7 +798,7 @@ fn commands(store: &AppStore, query: &str) -> Vec<ResultRow> {
             rows.push(ResultRow::new(
                 store.t(en, ja),
                 format_mmss(target.start_ms),
-                IconName::Zap,
+                IconName::FastForward,
                 Action::JumpToClimax,
             ));
         }
@@ -812,7 +812,7 @@ fn commands(store: &AppStore, query: &str) -> Vec<ResultRow> {
         rows.push(ResultRow::new(
             store.t(en, ja),
             store.t(mode_en, mode_ja),
-            IconName::Sparkles,
+            IconName::AudioWaveform,
             Action::CycleWaveformFx,
         ));
     }
