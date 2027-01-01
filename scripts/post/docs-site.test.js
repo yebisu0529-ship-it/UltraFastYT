@@ -11,15 +11,20 @@ const html = read('index.html');
 const app = read('app.js');
 const keys = [...html.matchAll(/data-i18n="([^"]+)"/g)].map(match => match[1]);
 const issues = 'https://github.com/yebisu0529-ship-it/UltraFastYT/issues';
+const downloads = 'https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/';
 const relay = 'https://ultrafastyt-post.studioyebisu.workers.dev/';
+const decode = text => text.replaceAll('&gt;', '>').replaceAll('&lt;', '<').replaceAll('&amp;', '&');
 
 test('site uses current fallbacks and local video assets', () => {
   const version = fs.readFileSync(path.join(root, 'Cargo.toml'), 'utf8').match(/^version = "([^"]+)"/m)[1];
   const dotted = version.replaceAll('.', ',');
   const forbiddenDashes = /[\u2012-\u2015\u2e3a\u2e3b\ufe58]/;
-  assert.doesNotMatch(fs.readFileSync(__filename, 'utf8'), forbiddenDashes);
-  for (const source of [html, app, read('styles.css')]) {
+  const curlyQuotes = /[\u2018\u2019\u201c\u201d]/;
+  for (const source of [fs.readFileSync(__filename, 'utf8'), html, app, read('styles.css')]) {
     assert.doesNotMatch(source, forbiddenDashes);
+    assert.doesNotMatch(source, curlyQuotes);
+  }
+  for (const source of [html, app, read('styles.css')]) {
     assert.doesNotMatch(source, /releaseStatusDot|status-dot|led-indicator|galleryAxisDot|stage-axis-dot/);
   }
   for (const file of ['docs/index.html', 'docs/app.js', 'README.md', 'README.ja.md', 'docs/API_CONTRACT.md', 'scripts/package.ps1']) {
@@ -64,18 +69,19 @@ function element(tagName) {
     addEventListener(type, listener) {
       listeners[type] = listener;
     },
-    fire(type) {
-      return listeners[type]({ currentTarget: this, preventDefault() {} });
+    fire(type, event) {
+      return listeners[type]({ currentTarget: this, preventDefault() {}, ...event });
     },
   };
 }
 
-function mount(status, data) {
+function mount(status, data, latest = async () => ({ ok: false, status: 403 }), extra = {}, groups = {}) {
   const copy = Object.fromEntries(keys.map(key => [key, element('span')]));
   for (const [key, node] of Object.entries(copy)) node.dataset.i18n = key;
-  const nodes = {};
+  const nodes = { ...extra };
   for (const id of ['langToggle', 'promoVideo', 'promoSoundBtn', 'feedbackForm', 'feedbackText',
-    'feedbackSetup', 'feedbackSetupGroup', 'feedbackSubmitBtn', 'feedbackStatus']) {
+    'feedbackSetup', 'feedbackSetupGroup', 'feedbackSubmitBtn', 'feedbackStatus', 'platformSelect',
+    'primaryDownloadBtn', 'primaryDownloadMeta', 'headerDownloadBtn', 'footerDownloadBtn']) {
     assert.ok(html.includes('id="' + id + '"'), id);
     nodes[id] = copy[id] || element();
   }
@@ -99,7 +105,7 @@ function mount(status, data) {
   const document = {
     documentElement: element('html'),
     getElementById: id => nodes[id] || null,
-    querySelectorAll: selector => selector === '[data-i18n]' ? Object.values(copy) : [],
+    querySelectorAll: selector => selector === '[data-i18n]' ? Object.values(copy) : groups[selector] ?? [],
     createElement: element,
   };
   const requests = [];
@@ -107,7 +113,7 @@ function mount(status, data) {
     document, navigator: {}, URLSearchParams, AbortController, AbortSignal,
     window: { location: { search: '' }, setTimeout, clearTimeout },
     async fetch(url, options) {
-      if (url.startsWith('https://api.github.com/')) return { ok: false };
+      if (url.startsWith('https://api.github.com/')) return latest();
       requests.push({ url, ...options });
       if (data instanceof Error) throw data;
       return { status, ok: status >= 200 && status < 300, json: async () => data };
@@ -242,12 +248,50 @@ test('short padded text shows length message without calling relay or linking Is
   }
 });
 
+for (const [answer, latest] of [
+  ['status 403', async () => ({ ok: false, status: 403 })],
+  ['no answer', async () => { throw new TypeError('offline'); }],
+]) {
+  test('downloads stay direct and sized when the GitHub API gives ' + answer, async () => {
+    const page = mount(undefined, undefined, latest);
+    await new Promise(setImmediate);
+    const file = downloads + 'v0.2.5/UltraFastYT-v0.2.5-windows-x86_64.zip';
+    assert.equal(page.primaryDownloadBtn.href, file);
+    assert.equal(page.headerDownloadBtn.href, file);
+    assert.equal(page.footerDownloadBtn.href, file);
+    assert.ok(page.primaryDownloadMeta.textContent.includes('19.9 MB'));
+    for (const [platform, name, size] of [
+      ['mac-arm64', 'aarch64-apple-darwin.tar.gz', '19.5 MB'],
+      ['mac-x64', 'x86_64-apple-darwin.tar.gz', '21.0 MB'],
+      ['linux-x64', 'x86_64-unknown-linux-gnu.tar.gz', '25.6 MB'],
+    ]) {
+      page.platformSelect.value = platform;
+      page.platformSelect.fire('change');
+      assert.equal(page.primaryDownloadBtn.href, downloads + 'v0.2.5/UltraFastYT-v0.2.5-' + name);
+      assert.ok(page.primaryDownloadMeta.textContent.includes(size), platform);
+    }
+  });
+}
+
+test('a newer release from the GitHub API replaces the built-in one', async () => {
+  const name = 'UltraFastYT-v9.9.9-windows-x86_64.zip';
+  const page = mount(undefined, undefined, async () => ({
+    ok: true,
+    json: async () => [{
+      tag_name: 'v9.9.9', published_at: '2030-01-01T00:00:00Z', html_url: downloads,
+      assets: [{ name, size: 10485760, browser_download_url: downloads + 'v9.9.9/' + name }],
+    }],
+  }));
+  await new Promise(setImmediate);
+  assert.equal(page.primaryDownloadBtn.href, downloads + 'v9.9.9/' + name);
+  assert.match(page.primaryDownloadMeta.textContent, /v9\.9\.9.*10\.0 MB/);
+});
+
 const repo = file => fs.readFileSync(path.join(root, file), 'utf8');
 const constant = name => vm.runInNewContext(app.match(new RegExp('const ' + name + ' = (Object\\.freeze\\(\\{[\\s\\S]*?\\n  \\}\\));'))[1]);
 const words = constant('I18N');
 
 test('the page ships the Japanese dictionary as its text and labels', () => {
-  const decode = text => text.replaceAll('&gt;', '>').replaceAll('&lt;', '<').replaceAll('&amp;', '&');
   assert.deepEqual(Object.keys(words.ja), Object.keys(words.en));
   for (const [, key, text] of html.matchAll(/data-i18n="([^"]+)"[^>]*>([^<]*)</g)) {
     assert.equal(decode(text), words.ja[key], key);
@@ -304,6 +348,144 @@ test('installer options exist in the installers', () => {
       assert.ok(source.includes(flag.startsWith('--') ? flag : '$' + flag.slice(1)), flag);
     }
   }
+});
+
+test('the install command adds no autostart until someone turns the switch off', () => {
+  const tabs = ['powershell', 'unix', 'source'].map(name => Object.assign(element('button'), {
+    id: 'install-' + name, dataset: { tab: name }, getAttribute: () => 'installPanel', setAttribute() {},
+  }));
+  const page = mount(undefined, undefined, undefined, {
+    installTabs: Object.assign(element('div'), { querySelectorAll: () => tabs }),
+    installPanel: Object.assign(element('div'), { setAttribute() {} }),
+    installCommandCode: element('code'),
+    optNoStartup: element('input'),
+    optMusicOnly: element('input'),
+  });
+  const command = () => page.installCommandCode.textContent;
+  const turn = (input, checked) => {
+    input.checked = checked;
+    input.fire('change');
+  };
+  const choose = platform => {
+    page.platformSelect.value = platform;
+    page.platformSelect.fire('change');
+  };
+  assert.match(html, /id="optNoStartup" checked>/);
+  assert.equal(page.optNoStartup.checked, true);
+  assert.match(command(), /install\.ps1'\)\)\) -NoStartup$/);
+  assert.equal(command(), decode(html.match(/<code id="installCommandCode">([^<]+)</)[1]));
+  choose('linux-x64');
+  assert.match(command(), /install\.sh \| bash -s -- --no-startup$/);
+  turn(page.optMusicOnly, true);
+  assert.match(command(), / -s -- --musiconly --no-startup$/);
+  turn(page.optNoStartup, false);
+  assert.match(command(), / -s -- --musiconly$/);
+  turn(page.optMusicOnly, false);
+  assert.match(command(), /install\.sh \| bash$/);
+  choose('win-x64');
+  assert.match(command(), /install\.ps1'\)\)\)$/);
+});
+
+test('choosing a system anywhere changes the button, the setup steps and the install command together', () => {
+  const tab = (id, name, panel) => Object.assign(element('button'), {
+    id, dataset: { tab: name }, getAttribute: () => panel, setAttribute(key, value) { this[key] = value; },
+    closest() { return this; },
+  });
+  const systems = ['Windows', 'Mac', 'Linux'];
+  const setup = systems.map(os => tab('setup-' + os, os, 'setupPanel'));
+  const steps = systems.map(setup => Object.assign(element('dl'), { dataset: { setup } }));
+  const installers = ['powershell', 'unix', 'source'].map(name => tab('install-' + name, name, 'installPanel'));
+  const list = tabs => Object.assign(element('div'), { querySelectorAll: () => tabs });
+  const page = mount(undefined, undefined, undefined, {
+    setupTabs: list(setup), setupPanel: tab('setupPanel'), installTabs: list(installers), installPanel: tab('installPanel'),
+    installCommandCode: element('code'), optNoStartup: element('input'), optMusicOnly: element('input'),
+  }, { '[data-setup]': steps });
+  const shown = () => ({
+    steps: steps.filter(node => !node.hidden).map(node => node.dataset.setup),
+    tab: setup.find(node => node['aria-selected'] === 'true').dataset.tab,
+    file: page.primaryDownloadBtn.href.split('UltraFastYT-v0.2.5-')[1],
+    select: page.platformSelect.value,
+    script: page.installCommandCode.textContent.match(/install\.\w+/)[0],
+  });
+  const windows = { steps: ['Windows'], tab: 'Windows', file: 'windows-x86_64.zip', select: 'win-x64', script: 'install.ps1' };
+  assert.deepEqual(shown(), windows);
+  page.platformSelect.value = 'mac-x64';
+  page.platformSelect.fire('change');
+  const intel = { steps: ['Mac'], tab: 'Mac', file: 'x86_64-apple-darwin.tar.gz', select: 'mac-x64', script: 'install.sh' };
+  assert.deepEqual(shown(), intel);
+  page.setupTabs.fire('click', { target: setup[1] });
+  assert.deepEqual(shown(), intel, 'the tab of the same system keeps the Intel build');
+  page.setupTabs.fire('click', { target: setup[2] });
+  assert.deepEqual(shown(), { steps: ['Linux'], tab: 'Linux', file: 'x86_64-unknown-linux-gnu.tar.gz', select: 'linux-x64', script: 'install.sh' });
+  page.setupTabs.fire('click', { target: setup[0] });
+  assert.deepEqual(shown(), windows);
+});
+
+test('the setup steps and the trust links are in the page without the script', () => {
+  for (const [os, command] of [['Windows', 'winget install Gyan.FFmpeg'], ['Mac', 'brew install mpv'], ['Linux', 'sudo apt install mpv ffmpeg']]) {
+    const steps = html.match(new RegExp(`<dl class="facts" data-setup="${os}">[\\s\\S]*?</dl>`))[0];
+    assert.ok(steps.includes(command), os);
+    assert.doesNotMatch(steps, / hidden/, os);
+  }
+  const repository = issues.replace('/issues', '');
+  for (const target of ['/actions/runs/53101402888', '/blob/main/.github/workflows/release.yml', '/releases/download/v0.2.5/SHA256SUMS.txt', '/blob/main/LICENSE']) {
+    assert.ok(html.includes(`href="${repository}${target}"`), target);
+  }
+});
+
+test('the file table links straight to the files of this version without the script', () => {
+  const version = repo('Cargo.toml').match(/^version = "([^"]+)"/m)[1];
+  const links = [...html.matchAll(/data-dl-edition="(\w+)" title="([^"]+)" href="([^"]+)"/g)];
+  assert.equal(links.length, 8);
+  for (const [, edition, name, href] of links) {
+    assert.ok(name.startsWith('UltraFastYT-v' + version + '-'), name);
+    assert.equal(name.includes('-musiconly.'), edition === 'musiconly', name);
+    assert.equal(href, downloads + 'v' + version + '/' + name);
+  }
+});
+
+test('both navigations lead to the same four sections in page order', () => {
+  const sections = [...html.matchAll(/<section[^>]* id="([\w-]+)"/g)].map(match => match[1]);
+  for (const name of ['top-nav', 'mob-nav']) {
+    const nav = html.match(new RegExp(`<nav class="${name}"[\\s\\S]*?</nav>`))[0];
+    const targets = [...nav.matchAll(/href="#([\w-]+)"/g)].map(match => match[1]);
+    assert.deepEqual(targets, ['memory', 'sound', 'gallery', 'download'], name);
+    assert.deepEqual(sections.filter(id => targets.includes(id)), targets, name);
+  }
+});
+
+test('memory bars match the figures beside them, and playback is not sold as half of Chrome', () => {
+  const bars = [...html.matchAll(/<div class="bar[^>]*style="--mb: ([\d.]+)(?:; --up-to: ([\d.]+))?">[\s\S]*?<strong[^>]*>([^<]+)</g)];
+  assert.equal(bars.length, 3);
+  for (const [, from, to, shown] of bars) {
+    assert.deepEqual(shown.match(/[\d.]+/g).map(Number), [from, to].filter(Boolean).map(Number));
+  }
+  const [idle, playing, chrome] = bars.map(([, from]) => Number(from));
+  assert.ok(idle < chrome * 0.2 && playing < chrome * 0.25);
+  for (const text of [html, ...Object.values(words.ja), ...Object.values(words.en)]) {
+    assert.doesNotMatch(text, /半分(?:以下|未満)|(?:under|below|less than) half/i);
+    assert.doesNotMatch(text, /約半分|roughly half/i);
+  }
+});
+
+test('the V demo switches its screen, and dragging the waveform opens the video there', () => {
+  const part = (tagName, dataset = {}) => Object.assign(element(tagName), {
+    dataset, style: { setProperty() {} }, setAttribute(name, value) { this[name] = value; },
+  });
+  const page = mount(undefined, undefined, undefined, {
+    tape: part('div', { mode: 'cinema' }), tapeKey: part('button'), tapeRange: part('input'),
+    tapeWave: part('path'), tapeFrame: part('i'), tapeTime: part('b'), tapeClock: part('span'), dockClock: part('span'),
+  });
+  assert.equal(page.tapeTime.textContent, '0:41');
+  page.tapeKey.fire('click');
+  assert.equal(page.tape.dataset.mode, 'music');
+  assert.equal(page.tapeKey['aria-pressed'], 'false');
+  page.tapeRange.value = 86;
+  page.tapeRange.fire('input');
+  assert.equal(page.tape.dataset.mode, 'cinema');
+  for (const shown of [page.tapeTime, page.tapeClock, page.dockClock]) assert.equal(shown.textContent, '1:26');
+  page.toggle();
+  assert.equal(page.tapeTime.textContent, '1:26');
 });
 
 test('every asset the page names is in the repository', () => {
@@ -366,4 +548,5 @@ test('URL parameters select allowlisted axis and screen and reject untrusted val
   const rejected = boot('?axis=evil&shot=__proto__');
   assert.equal(rejected.root.dataset.mode, 'music');
   assert.equal(rejected.galleryImage.src, 'assets/screen-stage.png');
+  assert.equal(boot('').galleryImage.src, 'assets/screen-home.png');
 });
