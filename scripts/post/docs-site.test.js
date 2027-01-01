@@ -228,13 +228,142 @@ for (const [status, data, ja, en] of [
 
 test('short padded text shows length message without calling relay or linking Issues', async () => {
   const page = mount(400, { why: 'form' });
-  page.text.value = 'abc   ';
-  await page.submit();
-  assert.equal(page.requests.length, 0);
-  assert.equal(page.feedbackSubmitBtn.disabled, false);
-  assert.match(page.feedbackStatus.textContent, /5文字以上/);
-  assert.equal(page.feedbackStatus.children.find(child => child.tagName === 'a'), undefined);
-  page.toggle();
-  assert.match(page.feedbackStatus.textContent, /at least 5 non-space characters/);
-  assert.equal(page.feedbackStatus.children.find(child => child.tagName === 'a'), undefined);
+  for (const sample of ['abc   ', 'a   b']) {
+    page.text.value = sample;
+    await page.submit();
+    assert.equal(page.requests.length, 0);
+    assert.equal(page.feedbackSubmitBtn.disabled, false);
+    assert.match(page.feedbackStatus.textContent, /5文字以上/);
+    assert.equal(page.feedbackStatus.children.find(child => child.tagName === 'a'), undefined);
+    page.toggle();
+    assert.match(page.feedbackStatus.textContent, /at least 5 non-space characters/);
+    assert.equal(page.feedbackStatus.children.find(child => child.tagName === 'a'), undefined);
+    page.toggle();
+  }
+});
+
+const repo = file => fs.readFileSync(path.join(root, file), 'utf8');
+const constant = name => vm.runInNewContext(app.match(new RegExp('const ' + name + ' = (Object\\.freeze\\(\\{[\\s\\S]*?\\n  \\}\\));'))[1]);
+const words = constant('I18N');
+
+test('the page ships the Japanese dictionary as its text and labels', () => {
+  const decode = text => text.replaceAll('&gt;', '>').replaceAll('&lt;', '<').replaceAll('&amp;', '&');
+  assert.deepEqual(Object.keys(words.ja), Object.keys(words.en));
+  for (const [, key, text] of html.matchAll(/data-i18n="([^"]+)"[^>]*>([^<]*)</g)) {
+    assert.equal(decode(text), words.ja[key], key);
+  }
+  const labels = [...html.matchAll(/aria-label="([^"]+)"[^>]*? data-i18n-label="([^"]+)"/g)];
+  assert.equal(labels.length, html.match(/data-i18n-label=/g).length);
+  for (const [, label, key] of labels) {
+    assert.equal(label, words.ja[key], key);
+    assert.notEqual(words.en[key], label, key);
+  }
+});
+
+test('the four screens have a localized description and alternative text', () => {
+  const screens = constant('SCREENS');
+  assert.deepEqual([...html.matchAll(/id="deck-(\w+)"/g)].map(match => match[1]), Object.keys(screens));
+  for (const { src, alt, text } of Object.values(screens)) {
+    assert.ok(fs.statSync(path.join(docs, src)).size > 0, src);
+    for (const lang of ['ja', 'en']) assert.ok(words[lang][alt].length > 20 && words[lang][text].length > 20, alt);
+  }
+  assert.ok(html.includes(`alt="${words.ja.galStageAlt}"`));
+});
+
+test('the page equalizer uses the filter, bands and presets of the app', () => {
+  const eq = constant('EQ');
+  const dsp = repo('crates/rytm-audio/src/dsp.rs');
+  assert.equal(eq.q, Number(dsp.match(/const PEAKING_Q: f64 = ([\d.]+);/)[1]));
+  const presets = [...repo('crates/rytm-gpui/src/views/eq.rs').matchAll(/"([A-Z][\w ]+)",\s*"([^"]+)",\s*\[([-\d.,\s]+)\]/g)];
+  const names = Object.keys(eq.presets).filter(name => name !== 'flat');
+  assert.equal(presets.length, names.length);
+  assert.ok(eq.presets.flat.every(gain => gain === 0));
+  names.forEach((name, index) => {
+    const label = 'eq' + name[0].toUpperCase() + name.slice(1);
+    const [, english, japanese, gains] = presets[index];
+    assert.equal(words.en[label], english);
+    assert.equal(words.ja[label], japanese);
+    assert.deepEqual([...eq.presets[name]], gains.split(',').map(Number));
+    assert.equal(eq.presets[name].length, eq.hz.length);
+  });
+});
+
+test('the tool index matches the API contract', () => {
+  const listed = html.match(/<div class="tools"[\s\S]*?<\/dl>/)[0].split('data-i18n="toolsRes"')[0];
+  const shown = [...listed.matchAll(/<code( data-ui-tool)?>([a-z_]+)<\/code>/g)];
+  const contract = repo('docs/API_CONTRACT.md').match(/Exposed tools \(21\): ([^\n]+)/)[1];
+  assert.deepEqual(shown.map(match => match[2]).sort(), [...contract.matchAll(/`([a-z_]+)`/g)].map(match => match[1]).sort());
+  assert.deepEqual(shown.filter(match => match[1]).map(match => match[2]), ['ui_snapshot', 'ui_act']);
+});
+
+test('installer options exist in the installers', () => {
+  for (const [script, flags] of [['install.ps1', ['-MusicOnly', '-NoStartup']], ['install.sh', ['--musiconly', '--no-startup']]]) {
+    const source = repo(script);
+    for (const flag of flags) {
+      assert.ok(app.includes(`'${flag}'`), flag);
+      assert.ok(source.includes(flag.startsWith('--') ? flag : '$' + flag.slice(1)), flag);
+    }
+  }
+});
+
+test('every asset the page names is in the repository', () => {
+  const names = new Set([html, app, read('styles.css')].join('').match(/assets\/[\w@.-]+\.\w+/g));
+  assert.ok(names.size > 15);
+  for (const name of names) assert.ok(fs.statSync(path.join(docs, name)).size > 0, name);
+});
+
+test('URL parameters select allowlisted axis and screen and reject untrusted values', () => {
+  function boot(search) {
+    const modeKey = element('button');
+    const galleryImage = Object.assign(element('img'), { getAttribute(name) { return this[name]; } });
+    const galleryFull = element('a');
+    const galleryDesc = element('p');
+    const panel = element('div');
+    const deckTabs = Object.assign(element('div'), {
+      tabs: ['stage', 'eq', 'copilot', 'home'].map(name =>
+        Object.assign(element('button'), { id: 'deck-' + name, dataset: { tab: name }, getAttribute: () => 'deckPanel' })),
+      querySelectorAll() { return this.tabs; },
+    });
+    const nodes = {
+      langToggle: element('button'),
+      promoVideo: Object.assign(element('video'), { textTracks: [{}] }),
+      promoSoundBtn: element('button'),
+      feedbackForm: Object.assign(element('form'), { elements: { kind: [], text: element('textarea'), setup: element('input'), site: element('input') } }),
+      feedbackText: element('textarea'),
+      feedbackSetup: element('input'),
+      feedbackSetupGroup: element('div'),
+      feedbackSubmitBtn: element('button'),
+      feedbackStatus: element('p'),
+      modeKey,
+      keysSwitch: element('input'),
+      deckTabs,
+      deckPanel: panel,
+      galleryImage,
+      galleryFull,
+      galleryDesc,
+    };
+    nodes.feedbackForm.elements.kind.value = 'bug';
+    for (const tab of deckTabs.tabs) tab.setAttribute = () => {};
+    modeKey.setAttribute = function(name, value) { this[name] = value; };
+    panel.setAttribute = () => {};
+    const document = {
+      documentElement: element('html'),
+      getElementById: id => nodes[id] || null,
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      createElement: element,
+    };
+    vm.runInNewContext(app, {
+      document, navigator: {}, URLSearchParams, AbortController, AbortSignal,
+      window: { location: { search, pathname: '/', hash: '' }, setTimeout, clearTimeout, addEventListener: () => {} },
+      fetch: async () => ({ ok: false }),
+    });
+    return { root: document.documentElement, galleryImage };
+  }
+  const active = boot('?axis=cinema&shot=eq');
+  assert.equal(active.root.dataset.mode, 'cinema');
+  assert.equal(active.galleryImage.src, 'assets/screen-eq.png');
+  const rejected = boot('?axis=evil&shot=__proto__');
+  assert.equal(rejected.root.dataset.mode, 'music');
+  assert.equal(rejected.galleryImage.src, 'assets/screen-stage.png');
 });
