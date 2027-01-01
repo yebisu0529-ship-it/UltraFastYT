@@ -449,7 +449,7 @@ test('both navigations lead to the same four sections in page order', () => {
   for (const name of ['top-nav', 'mob-nav']) {
     const nav = html.match(new RegExp(`<nav class="${name}"[\\s\\S]*?</nav>`))[0];
     const targets = [...nav.matchAll(/href="#([\w-]+)"/g)].map(match => match[1]);
-    assert.deepEqual(targets, ['memory', 'handoff', 'sound', 'download'], name);
+    assert.deepEqual(targets, ['memory', 'sound', 'gallery', 'download'], name);
     assert.deepEqual(sections.filter(id => targets.includes(id)), targets, name);
   }
 });
@@ -476,7 +476,7 @@ test('the V demo switches its screen, and dragging the waveform opens the video 
     tape: part('div', { mode: 'cinema' }), tapeKey: part('button'), tapeRange: part('input'),
     tapeWave: part('path'), tapeFrame: part('i'), tapeTime: part('b'), tapeClock: part('span'), dockClock: part('span'),
   });
-  assert.equal(page.tapeTime.textContent, '0:43');
+  assert.equal(page.tapeTime.textContent, '0:41');
   page.tapeKey.fire('click');
   assert.equal(page.tape.dataset.mode, 'music');
   assert.equal(page.tapeKey['aria-pressed'], 'false');

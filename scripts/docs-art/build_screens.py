@@ -21,6 +21,30 @@ FILM_ROOT = Path('M:/ufyt-film')
 sys.path.insert(0, str(FILM_ROOT / 'stage'))
 import film  # noqa: E402
 
+KAERIMICHI_LRC = """[00:00.00]雪の残る坂道で
+[00:09.00]靴の音が静かに響く
+[00:18.00]遠い駅のあかりがゆれて
+[00:27.00]白い息が空へ溶けていく
+[00:36.00]ポケットの中で鍵が鳴る
+[00:40.00]帰り道の灯が ひとつまた灯る
+[00:49.00]今日のことばを そっと置いていこう
+[00:58.00]風のない角を曲がれば もうすぐ
+[01:07.00]あたたかい窓が こちらを見ている
+[01:16.00]足あとの数だけ 夜がほどけていく
+"""
+
+NORTHBOUND_LRC = """[00:00.00]Highway gold across the windshield glass
+[00:09.00]Watching every timberline go past
+[00:18.00]Amber ridges climbing into pink and blue
+[00:27.00]Quiet radio carrying us through
+[00:36.00]Miles of open valley underneath the sky
+[00:40.00]Chasing second sunlight over Northbound pines
+[00:49.00]Nothing in the mirror, nothing left to prove
+[00:58.00]Just the steady rhythm of the mountain road
+[01:07.00]Coffee cooling slowly on the dashboard rail
+[01:16.00]Every turning ridge begins another tale
+"""
+
 EN_DEMO_LRC = """[00:00.00]Postmarked after midnight on a northbound train
 [00:07.50]Ink still wet beneath the station awning rain
 [00:15.00]Every corner lantern keeps a slower pace
@@ -142,13 +166,18 @@ def port_open(host, port):
 def start_temp_server(tmp_dir, port_en=False):
     srv_dir = tmp_dir / ('server-en' if port_en else 'server-ja')
     srv_dir.mkdir(parents=True, exist_ok=True)
-    lrc_path = tmp_dir / 'paperMoon00.lrc'
-    lrc_path.write_text(EN_DEMO_LRC, encoding='utf-8')
+    lrc_pm = tmp_dir / 'paperMoon00.lrc'
+    lrc_pm.write_text(EN_DEMO_LRC, encoding='utf-8')
+    lrc_km = tmp_dir / 'kaerimichi0.lrc'
+    lrc_km.write_text(KAERIMICHI_LRC, encoding='utf-8')
+    lrc_nb = tmp_dir / 'northbound0.lrc'
+    lrc_nb.write_text(NORTHBOUND_LRC, encoding='utf-8')
     src = (FILM_ROOT / 'server/server.py').read_text(encoding='utf-8')
     src = src.replace('HERE = Path(__file__).resolve().parent\nROOT = HERE.parent', f'HERE = Path({str(srv_dir)!r})\nROOT = Path("M:/ufyt-film")')
     src = src.replace(
         'file = ROOT/"music/final"/t.get("lyrics",t.get("audio",t["id"])+".lrc")',
-        f'file = Path({str(lrc_path)!r}) if t["id"] == "paperMoon00" else ROOT/"music/final"/t.get("lyrics",t.get("audio",t["id"])+".lrc")',
+        f'_LMAP = {{"paperMoon00": Path({str(lrc_pm)!r}), "kaerimichi0": Path({str(lrc_km)!r}), "northbound0": Path({str(lrc_nb)!r})}}\n'
+        '            file = _LMAP.get(t["id"], ROOT/"music/final"/t.get("lyrics",t.get("audio",t["id"])+".lrc"))',
     )
     en_patch = (
         f'        for _vid, (_t, _vw, _ag) in {EN_VIDEO_OVERRIDES!r}.items():\n'
@@ -160,7 +189,10 @@ def start_temp_server(tmp_dir, port_en=False):
         'self.pages = {x["id"]:x for x in self.items if "seconds" not in x}',
         'self.pages = {x["id"]:x for x in self.items if "seconds" not in x}\n'
         '        self.tracks["paperMoon00"].update(seconds=139, audio="tsuzukikara", video="tsuzukikara", plays="48K views", likes="3.2K", age="3 weeks ago")\n'
+        '        self.tracks["kaerimichi0"].update(seconds=139, audio="tsuzukikara", video="tsuzukikara", plays="156万回再生", likes="2.4万", age="2 週間前")\n'
+        '        self.tracks["northbound0"].update(seconds=139, audio="tsuzukikara", video="tsuzukikara", plays="611K views", likes="18K", age="1 month ago")\n'
         '        self.channels["UCfilmMarblepost00000003"]["subscribers"] = "129K subscribers"\n'
+        '        self.channels["UCfilmKanata000000000008"]["subscribers"] = "465K subscribers"\n'
         + en_patch,
     )
     src = src.replace(
@@ -260,7 +292,7 @@ def capture_locale(tag, locale, main_id, queue_ids, seek_s, save_stage, save_cin
         p.api('PUT', '/api/player/autoplay', {'on': False})
         tracks = find_tracks_map(p)
         p.api('DELETE', '/api/player/queue')
-        queue_tracks = [tracks[main_id]] + [tracks[qid] for qid in queue_ids]
+        queue_tracks = [tracks[main_id]] + [tracks[qid] for qid in queue_ids if qid != main_id]
         p.api('POST', '/api/player/queue', {
             'tracks': queue_tracks,
             'play_now': True,
@@ -440,7 +472,7 @@ def capture_compact_locale(tag, locale, main_id, queue_ids, seek_s, save_stage, 
         p.api('PUT', '/api/player/autoplay', {'on': False})
         tracks = find_tracks_map(p)
         p.api('DELETE', '/api/player/queue')
-        queue_tracks = [tracks[main_id]] + [tracks[qid] for qid in queue_ids]
+        queue_tracks = [tracks[main_id]] + [tracks[qid] for qid in queue_ids if qid != main_id]
         p.api('POST', '/api/player/queue', {
             'tracks': queue_tracks,
             'play_now': True,
@@ -483,8 +515,195 @@ def capture_compact_locale(tag, locale, main_id, queue_ids, seek_s, save_stage, 
         p.stop()
 
 
+def stamp_brand_icon(img):
+    """Replace ONLY the legacy top-left app icon (first contiguous non-bg run) with icon-256.png, never touching 'UltraFastYT'."""
+    im = img.convert('RGBA')
+    w, h = im.size
+    tb_bg = im.getpixel((int(w * 0.22), int(h * 0.032)))[:3]
+    y_lo, y_hi = int(h * 0.008), int(h * 0.062)
+    def col_has_fg(x):
+        return any(
+            abs(im.getpixel((x, y))[0] - tb_bg[0])
+            + abs(im.getpixel((x, y))[1] - tb_bg[1])
+            + abs(im.getpixel((x, y))[2] - tb_bg[2]) > 42
+            for y in range(y_lo, y_hi)
+        )
+    # Find FIRST contiguous run of columns (strictly the icon square, stopping at the gap before 'U').
+    x0 = x1 = None
+    for x in range(int(w * 0.006), int(w * 0.06)):
+        if col_has_fg(x):
+            if x0 is None:
+                x0 = x
+            x1 = x
+        elif x0 is not None and (x1 - x0) >= 12:
+            break
+    if x0 is None or x1 is None:
+        return im.convert('RGB')
+    # Measure exact y span strictly within x0..x1 using higher threshold so titlebar hairline is excluded
+    ys = [
+        y for y in range(int(h * 0.005), int(h * 0.062))
+        if any(
+            abs(im.getpixel((x, y))[0] - tb_bg[0])
+            + abs(im.getpixel((x, y))[1] - tb_bg[1])
+            + abs(im.getpixel((x, y))[2] - tb_bg[2]) > 55
+            for x in range(x0, x1 + 1)
+        )
+    ]
+    if not ys:
+        return im.convert('RGB')
+    by0, by1 = min(ys), max(ys)
+    # Make exact square matching icon width
+    side = min(max(x1 - x0 + 1, by1 - by0 + 1), int(h * 0.048))
+    cx = (x0 + x1 + 1) // 2
+    cy = (by0 + by1 + 1) // 2
+    ix0 = cx - side // 2
+    iy0 = cy - side // 2
+    ImageDraw.Draw(im).rectangle((x0 - 2, by0 - 2, x1 + 2, by1 + 2), fill=(*tb_bg, 255))
+    icon = Image.open(OUT / 'icon-256.png').convert('RGBA').resize((side, side), Image.Resampling.LANCZOS)
+    im.alpha_composite(icon, (ix0, iy0))
+    return im.convert('RGB')
+
+
+def find_compact_cinema_video_box(img):
+    """Detect exact inner 16:9 dark video rectangle inside 936x592->1520x960 Cinema view."""
+    im = img.convert('RGB')
+    w, h = im.size
+    # Sample a row cleanly inside the video viewport (right of the sidebar, around y=0.35*h)
+    y_probe = int(h * 0.35)
+    x_start = int(w * 0.25)
+    x_end = int(w * 0.96)
+    dark_xs = [x for x in range(x_start, x_end) if sum(im.getpixel((x, y_probe))) < 14]
+    if len(dark_xs) < int(w * 0.3):
+        return None
+    x0, x1 = dark_xs[0], dark_xs[-1] + 1
+    mid_x = (x0 + x1) // 2
+    dark_ys = [y for y in range(int(h * 0.08), int(h * 0.78)) if sum(im.getpixel((mid_x, y))) < 14]
+    if len(dark_ys) < int(h * 0.25):
+        return None
+    y0, y1 = dark_ys[0], dark_ys[-1] + 1
+    print(f'Compact cinema video box: {(x0, y0, x1, y1)} size={x1-x0}x{y1-y0}')
+    return (x0, y0, x1, y1)
+
+
+def capture_r5_locale(tag, locale, main_id, queue_ids, seek_s, save_stage, save_cinema=None, save_mobile=None):
+    """Capture actively-playing (pause icon), unclipped 936x592->1520x960 Compact Stage with Kinetic lyrics and matching brand mark."""
+    w, h, scale = 936, 592, 2.0
+    out_w, out_h = 1520, 960
+    p = film.Player(tag, scale=scale, args=('--no-tray',))
+    p.data.mkdir(parents=True, exist_ok=True)
+    for f in p.data.glob('library.db*'):
+        f.unlink()
+    for f in Path('M:/ufyt-film/stage/base/rytm-portable').glob('library.db*'):
+        shutil.copy2(f, p.data / f.name)
+    base_cfg = film.CONFIG
+    film.CONFIG = (
+        base_cfg
+        .replace('locale = "ja"', f'locale = "{locale}"')
+        .replace('waveform_fx_mode = "dynamic"', 'waveform_fx_mode = "off"')
+        .replace('\n[eq]\n', '\nalbum_art_adaptive_tint = false\nglass_mode = "off"\n\n[eq]\n')
+        + '\n[stage]\nvisualizer = "off"\nlyrics = "kinetic"\n'
+    )
+    try:
+        p.prepare('')
+    finally:
+        film.CONFIG = base_cfg
+
+    rect = (film.SCREEN[0], film.SCREEN[1], round(w * scale), round(h * scale))
+    p.start(rect=rect)
+    try:
+        ds = p.api('GET', '/api/audio/devices')['devices']
+        dev = next((d['id'] for d in ds if d['name'].startswith('CABLE Input')), ds[0]['id'])
+        p.api('POST', '/api/audio/output', {'device_id': dev, 'exclusive': False})
+        p.api('POST', '/api/player/volume', {'volume': 0.8, 'muted': False})
+        p.api('PUT', '/api/player/autoplay', {'on': False})
+        tracks = find_tracks_map(p)
+        p.api('DELETE', '/api/player/queue')
+        queue_tracks = [tracks[main_id]] + [tracks[qid] for qid in queue_ids if qid != main_id]
+        p.api('POST', '/api/player/queue', {
+            'tracks': queue_tracks,
+            'play_now': True,
+            'start_index': 0,
+            'shuffle': False,
+        })
+        wait_playing(p)
+        p.api('POST', '/api/ui/command', {'type': 'navigate', 'view': 'stage', 'axis': 'music'})
+        p.api('POST', '/api/player/seek', {'position_ms': round(seek_s * 1000)})
+        time.sleep(1.0)
+        st2 = p.state()
+        print(f'[r5 {locale}] state={st2.get("status")} pos={st2.get("position_ms")}')
+        shot = stamp_brand_icon(clean_compact_chrome(p.picture().resize((out_w, out_h), Image.Resampling.LANCZOS)))
+        if save_stage.suffix == '.webp':
+            shot.save(save_stage, 'WEBP', quality=92, method=6)
+        else:
+            shot.save(save_stage, 'PNG', optimize=True)
+        print(f'Saved {save_stage} ({save_stage.stat().st_size} bytes)')
+
+        if save_mobile is not None:
+            # Crisp content crop of active Kinetic Stage (cover + title + huge lyrics + dock)
+            mob = shot.crop((356, 76, 1520, 816))
+            mob.save(save_mobile, 'WEBP', quality=92, method=6)
+            print(f'Saved {save_mobile} ({save_mobile.stat().st_size} bytes)')
+
+        if save_cinema is not None:
+            p.api('POST', '/api/player/seek', {'position_ms': 43000})
+            p.api('POST', '/api/ui/command', {'type': 'navigate', 'view': 'home', 'axis': 'music'})
+            time.sleep(0.4)
+            p.key('V')
+            time.sleep(2.4)
+            cin = stamp_brand_icon(clean_compact_chrome(p.picture().resize((out_w, out_h), Image.Resampling.LANCZOS)))
+            box = find_compact_cinema_video_box(cin)
+            if box:
+                paste_video(cin, STILL_CINEMA, box)
+            cin.save(save_cinema, 'WEBP', quality=92, method=6)
+            print(f'Saved {save_cinema} ({save_cinema.stat().st_size} bytes)')
+    finally:
+        p.stop()
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else 'all'
+    if mode == 'r5_capture':
+        # Also refresh top-left brand mark on existing Home / EQ / Copilot screenshots
+        for fname in ('screen-home.png', 'screen-eq.png', 'screen-copilot.png'):
+            fp = OUT / fname
+            if fp.exists():
+                im = stamp_brand_icon(Image.open(fp))
+                im.save(fp, 'PNG', optimize=True)
+                print(f'Stamped brand icon on {fp}')
+        tmp_dir = Path(tempfile.mkdtemp(prefix='ufyt-shot-server-'))
+        try:
+            srv_ja = start_temp_server(tmp_dir, port_en=False)
+            print('Started JA temp loopback server on https://127.0.0.77:443')
+            try:
+                capture_r5_locale(
+                    'docs-r5-ja', 'ja', 'kaerimichi0', JA_QUEUE_IDS, 41.0,
+                    OUT / 'screen-stage.png',
+                    save_cinema=OUT / 'screen-cinema-ja.webp',
+                    save_mobile=OUT / 'screen-stage-mobile.webp',
+                )
+            finally:
+                srv_ja.kill()
+                srv_ja.wait(10)
+            time.sleep(0.6)
+            srv_en = start_temp_server(tmp_dir, port_en=True)
+            print('Started EN temp loopback server on https://127.0.0.77:443')
+            try:
+                capture_r5_locale(
+                    'docs-r5-en', 'en', 'northbound0', EN_QUEUE_IDS, 41.0,
+                    OUT / 'screen-stage-en.webp',
+                    save_cinema=OUT / 'screen-cinema-en.webp',
+                    save_mobile=OUT / 'screen-stage-mobile-en.webp',
+                )
+            finally:
+                srv_en.kill()
+                srv_en.wait(10)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            for tag in ('docs-r5-ja', 'docs-r5-en'):
+                d = FILM_ROOT / 'stage' / tag
+                if d.exists():
+                    shutil.rmtree(d, ignore_errors=True)
+        return
     if mode in ('all', 'ja_cinema'):
         build_ja_cinema()
     if mode == 'r4_capture':
