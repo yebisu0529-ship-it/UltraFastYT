@@ -2,7 +2,7 @@ import os, sys
 import numpy as np
 from PIL import Image
 W = 'C:/Users/owner/AppData/Local/Temp/ufyt-opus-work/'
-OUT = 'M:/Tools/ufyt-arena-opus/docs/assets/'
+OUT = 'M:/Tools/ufyt-design-review/docs/assets/'
 rng = np.random.default_rng(7)
 
 def load16(path):

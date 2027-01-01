@@ -7,16 +7,33 @@
     issuesUrl: 'https://github.com/yebisu0529-ship-it/UltraFastYT/issues',
     issueRelayUrl: 'https://ultrafastyt-post.studioyebisu.workers.dev/',
     releasesApi: 'https://api.github.com/repos/yebisu0529-ship-it/UltraFastYT/releases?per_page=1',
-    fallbackVersion: 'v0.2.5',
+  });
+
+  // The newest release when this page was published. GitHub answers 60 anonymous calls per hour and
+  // address, so a refused call must still leave a direct download with its real size.
+  const SHIPPED = Object.freeze({
+    version: 'v0.2.5',
+    publishedAt: '2027-01-01T07:19:44Z',
+    bytes: {
+      'UltraFastYT-v0.2.5-windows-x86_64.zip': 20822926,
+      'UltraFastYT-v0.2.5-windows-x86_64-musiconly.zip': 20716168,
+      'UltraFastYT-v0.2.5-aarch64-apple-darwin.tar.gz': 20450966,
+      'UltraFastYT-v0.2.5-aarch64-apple-darwin-musiconly.tar.gz': 20348470,
+      'UltraFastYT-v0.2.5-x86_64-apple-darwin.tar.gz': 21977675,
+      'UltraFastYT-v0.2.5-x86_64-apple-darwin-musiconly.tar.gz': 21865445,
+      'UltraFastYT-v0.2.5-x86_64-unknown-linux-gnu.tar.gz': 26860351,
+      'UltraFastYT-v0.2.5-x86_64-unknown-linux-gnu-musiconly.tar.gz': 26742528,
+      'SHA256SUMS.txt': 932,
+    },
   });
 
   const STORAGE = Object.freeze({ lang: 'ultrafastyt_docs_lang', keys: 'ultrafastyt_docs_keys' });
 
   const PLATFORMS = Object.freeze({
-    'win-x64': { os: 'Windows', triple: 'windows-x86_64', altArch: 'x86_64-pc-windows-msvc', ext: 'zip', install: 'powershell' },
-    'mac-arm64': { os: 'Mac', chip: 'Apple Silicon', triple: 'aarch64-apple-darwin', altArch: 'macos-arm64', ext: 'tar.gz', install: 'unix' },
-    'mac-x64': { os: 'Mac', chip: 'Intel', triple: 'x86_64-apple-darwin', altArch: 'macos-x86_64', ext: 'tar.gz', install: 'unix' },
-    'linux-x64': { os: 'Linux', triple: 'x86_64-unknown-linux-gnu', altArch: 'linux-x86_64', ext: 'tar.gz', install: 'unix' },
+    'win-x64': { os: 'Windows', name: 'Windows x64', triple: 'windows-x86_64', altArch: 'x86_64-pc-windows-msvc', ext: 'zip', install: 'powershell' },
+    'mac-arm64': { os: 'Mac', chip: 'Apple Silicon', name: 'macOS Apple Silicon', triple: 'aarch64-apple-darwin', altArch: 'macos-arm64', ext: 'tar.gz', install: 'unix' },
+    'mac-x64': { os: 'Mac', chip: 'Intel', name: 'macOS Intel', triple: 'x86_64-apple-darwin', altArch: 'macos-x86_64', ext: 'tar.gz', install: 'unix' },
+    'linux-x64': { os: 'Linux', name: 'Linux x64', triple: 'x86_64-unknown-linux-gnu', altArch: 'linux-x86_64', ext: 'tar.gz', install: 'unix' },
   });
 
   const RAW = 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/';
@@ -121,8 +138,11 @@ rytm axis youtube`,
     },
   });
 
+  const MEMORY = Object.freeze({ fresh: 51, library: 135, chrome: 325, scale: 400 });
+
   const TAPE = Object.freeze({
     seconds: 139,
+    shown: { ja: 43, en: 62 },
     frameEvery: 2,
     columns: 10,
     rows: 7,
@@ -131,66 +151,75 @@ rytm axis youtube`,
 
   const I18N = Object.freeze({
     ja: {
-      pageTitle: 'UltraFastYT (Early Alpha) · 軽量で高音質な YouTube Music、4K同期の YouTube Cinema',
+      pageTitle: 'UltraFastYT · YouTube Music を、Chrome の半分以下のメモリで',
       skipToMain: 'メインコンテンツへスキップ',
       homeLabel: 'UltraFastYT ホーム',
       navLabel: 'ページ内の移動',
       langLabel: '言語を切り替える（日本語 / English）',
-      navGallery: '画面',
-      navSound: '音',
       navMemory: '軽さ',
-      navMcpCli: 'MCP・CLI',
+      navSound: '音',
+      navHandoff: '映像切替',
+      navGallery: '画面',
       navDownload: 'ダウンロード',
+      navMcpCli: 'MCP・CLI',
       navFeedback: '不具合・要望',
-      heroTitle: 'UltraFastYT。軽量で高音質な YouTube Music と、4K同期の YouTube Cinema。',
-      heroListen: '聴く',
-      heroWatch: '観る',
-      modeKeyLabel: '映像モード（V キー）',
-      leadMusic: 'YouTube Music を軽く、いい音で聴く純 Rust・GPU 描画のデスクトップアプリ。V を押すと、同じ曲の最大 4K MV が続きから始まります。',
-      leadCinema: 'ここからは映像。最大 4K をアプリの音と同期して再生し、Shorts は最初から隠してあります。Shift+M で音楽に戻ります。',
+      heroPlatforms: 'Windows · macOS · Linux 対応ネイティブアプリ',
+      heroTitle: 'YouTube Music を、Chrome の半分以下のメモリで。',
+      leadMusic: '純 Rust と GPU 直接描画で軽快に動く高音質デスクトッププレイヤー。64-bit 10バンド EQ と WASAPI 排他出力を備え、V キーひとつで聴いていた続きから 4K 映像へ切り替わります。',
+      leadCinema: '映像モードでは、最大 4K の MV や動画をネイティブ 48 kHz 音声と同期して再生。Shorts は既定で非表示になり、Shift+M でいつでも音楽画面へ戻れます。',
+      copyPageUrl: 'PCで開く用にURLをコピー',
       downloadFor: '{os} 版をダウンロード',
+      getFor: '{os} 版を入手',
       platformLabel: '対象の OS を選ぶ',
+      dlMore: 'Music 専用版・他の OS・SHA-256',
       editionLabel: 'ビルドの種類',
-      editionFull: 'Full 音楽と映像',
-      editionMusicOnly: 'Music 専用 映像なし',
-      alphaShort: '初期アルファ版・無料・MIT',
-      otherPlatforms: '全 OS のファイルと SHA-256',
+      editionFull: 'Full（音楽と映像）',
+      editionMusicOnly: 'Music 専用（映像なし）',
+      editionNote: 'Music 専用版は、映像エンジンと動画の画面を省いた、音楽だけを聴く方向けの版です。',
+      otherPlatforms: '全 OS のファイルと SHA-256 を見る',
+      trustStart: 'Google ログイン不要ですぐ再生。解凍して動くポータブル版（ブラウザの Cookie には触れません）。',
+      trustTerms: '無料 · MIT · 非公式クライアント · 未署名初期アルファ版（初回のみ SmartScreen / Gatekeeper 確認あり）',
+      modeKeyLabel: '映像モード（V キー）',
+      modeMusic: '音楽',
+      modeCinema: '4K 映像',
+      uiLangs: '日本語 / English UI 対応',
+      coverLabel: '紹介動画を音つきで最初から再生',
       demoTitle: '67秒で見る UltraFastYT',
-      readoutMusic: '音楽: 48 kHz Opus / 10バンド EQ / 同期歌詞',
-      readoutCinema: '映像: 最大 2160p / 字幕とチャプター / Shorts 非表示',
       promoSoundBtn: '音を出して最初から再生',
       promoDisclosure: 'v0.2.4 の実機画面を収録（待ち時間や速度は一部編集）。デモ曲・ジャケット・MVはAI制作、再生数等は架空です。',
-      handoffTitle: 'どこで押しても、',
-      handoffTitle2: 'そこから映像。',
-      handoffBody: 'V のキーを、曲の好きなところへ動かしてみてください。左は音の波形、右は同じ曲の MV です。再生位置もキューも A-B リピートも引き継ぎます。',
-      tapeLabel: 'V を押す位置',
-      tapeFrom: 'から映像',
-      tapeValue: '{time} から映像',
-      handoffNote: 'デモ曲「つづきから」2分19秒。右の絵は、MV の中央の 1 列を時間の順に並べたものです。曲と MV は AI 制作です。',
-      gallerySectionTitle: '実際の画面',
-      gallerySectionLead: 'デスクトップ版をそのまま撮影しました。曲と歌詞は架空です。',
-      galFull: '原寸で見る（1536 × 864）',
-      galleryTabsLabel: '画面を選ぶ',
-      inApp: 'アプリでは',
-      galStageTab: 'プレイヤーと同期歌詞',
-      galStageAlt: '左にジャケット、中央に今の行を強調した歌詞、右に再生キュー',
-      galStageDesc: '歌詞を追いながら、タイミングを調整したり好きな区間を繰り返したりできます。右のキューでは曲の検索や並べ替えができます。',
-      galEqTab: '10バンド EQ',
-      galEqAlt: '低音と高音を持ち上げたEQのゲインカーブと、その下に並ぶ10個の帯域別コントロール',
-      galEqDesc: 'カーブ上の点をドラッグして調整します。「この曲に合わせる」を選ぶと、再生中の曲を測って EQ を提案します。',
-      galCopilotTab: 'AI Copilot',
-      galCopilotAlt: '曲別EQや集中ミックスなど端末内で使える操作と、AIに送る質問を分けて表示したCopilot',
-      galCopilotDesc: '68 個のサンプルから選ぶだけ。25 分の集中ミックスや直前 10 秒のリピートなど、44 項目は AI につながなくても使えます。',
-      galHomeTab: 'ホーム',
-      galHomeAlt: 'ホームに、再生中の曲とクイックピック、下にもう一度聴きたい曲を表示',
-      galHomeDesc: '前回の続きから再開できます。クイックピックの行にカーソルを合わせると、次に再生、キューへの追加、高評価を選べます。',
-      keysSwitch: 'このページでも V と 1〜4 のキーを使う',
-      soundTitle: '音は、',
-      soundTitle2: '自分で決める。',
-      soundBody: 'アプリの 10バンド EQ を、ここで試せます。再生して点を上下に動かすと、上の紹介映画の音が実際に変わります。',
+      proofLabel: '実測値と音の仕様',
+      proofMemory: '停止時メモリ（同じ PC の Chrome は 325 MB）',
+      startTime: '0.60 秒',
+      proofStart: '起動時間の中央値（7950X3D・v0.2.0 実測）',
+      proofSound: 'True-Peak 防歪・WASAPI 排他出力',
+      memoryTitle: '曲が多くても、Chrome の半分以下。',
+      memoryBody: '画面は Web ページではありません。DirectX 11、Metal、Vulkan で GPU に直接描くネイティブアプリです。ライブラリとキャッシュは SQLite（WAL）に保存します。',
+      meterTitle: '停止時のメモリ',
+      meterPickLabel: 'ライブラリの大きさ',
+      meterFresh: '入れたばかり',
+      meterLibrary: '曲の多いライブラリ',
+      meterAlt: 'メモリの比較。UltraFastYT は 51 から 135 MB、Chrome の YouTube Music は 325 から 352 MB',
+      meterHalf: 'Chrome の半分',
+      meterChrome: 'Chrome の YouTube Music',
+      meterShare: 'Chrome の約 {share}%',
+      meterShareNote: '325 MB と比べた割合',
+      meterStart: '起動 0.60 秒',
+      meterStartNote: '中央値',
+      methodMemory: 'メモリの条件',
+      methodMemoryText: 'ホーム画面を開き、再生を止めた状態。Chrome は1タブ・拡張機能なし、全プロセスの合計。同じ Windows PC で 2026年12月に測定。',
+      methodStart: '起動の条件',
+      methodStartText: 'v0.2.0 を 10 回起動した中央値。Ryzen 9 7950X3D で測定。',
+      soundTitle: '低音を上げても、音が割れない。',
+      soundBody: 'アプリの 10バンド EQ を、ここで試せます。再生して点を上下に動かすと、紹介動画の音声がその場で変わります。',
       eqPlay: 'EQ を通して再生',
       eqPause: '一時停止',
       eqOn: 'EQ を効かせる',
+      gainBass: '音割れしない重低音',
+      gainBassText: 'True-Peak リミッターが -1 dBTP で抑えます。',
+      gainPhones: 'ヘッドホンで聴き疲れしにくい',
+      gainPhonesText: 'BS2B クロスフィードが左右の音をなじませます。',
+      gainMixer: 'OS のミキサーを回避',
+      gainMixerText: '設定で WASAPI 排他出力に切り替えられます（Windows）。',
       eqGroupLabel: '10バンド EQ',
       eqBand: '{hz} のゲイン',
       eqPresetsLabel: 'プリセット',
@@ -202,9 +231,9 @@ rytm axis youtube`,
       eqNight: 'ナイトモード',
       eqNote: '線は実際の周波数特性です。プリセットの値も計算式（RBJ ピーキング、Q 1.1）もアプリと同じです。',
       pathTitle: '音の通り道',
-      pathBody: '音がいま何を通っているかを、アプリの中でいつでも確かめられます。48 kHz の曲はリサンプリングをせず、ビット一致で次の段へ渡します。',
+      pathBody: '48 kHz の曲はリサンプリングをせず、ビット一致で次の段へ渡します。いま何を通っているかは、アプリの中でいつでも確かめられます。',
       route1: 'symphonia と rusty-opus（SIMD）で、その場でデコード',
-      route2: '必要なときだけ変換。EQ は 64 ビットで、5 Hz の DC ブロッカー付き',
+      route2: '必要なときだけ変換。EQ には 5 Hz の DC ブロッカー付き',
       route3: 'ヘッドホンの左右をなじませ、音の大きさを LUFS で測る',
       route4: '48 タップ、4 倍で見張る True-Peak リミッターが音割れを防ぐ',
       route5: '設定で選べる Windows の排他出力。使えないときは Shared に自動で切替',
@@ -228,15 +257,70 @@ rytm axis youtube`,
       specDeskVal: 'メディアキー（SMTC）、トレイ、ミニプレイヤー',
       specTheme: '見た目',
       specThemeVal: '20 テーマ、壁紙、公式 MV のミュート再生',
-      memoryTitle: 'Chrome の、',
-      memoryTitle2: '半分以下。',
-      memoryBody: '画面は Web ページではありません。GPU に直接描くネイティブアプリです。',
-      memoryNote: '同じ PC でホーム画面を開いたときのメモリ。51 MB はまっさらな状態、135 MB は曲の多いライブラリです。',
-      meterAlt: '0 から 400 MB の目盛り。UltraFastYT は 51 から 135 MB、Chrome の YouTube Music は 325 から 352 MB',
-      meterPickLabel: '針で示すアプリ',
-      meterChrome: 'Chrome の YouTube Music',
-      mcpSectionTitle: 'MCP と CLI',
-      mcpSectionLead: 'Claude Desktop、Cursor、VS Code、Codex CLI から、再生も選曲も EQ も操作できます。UltraFastYT 側に AI の API キーは要りません。',
+      handoffTitle: 'どこで押しても、そこから映像。',
+      handoffBody: 'V を曲の好きなところへ動かしてみてください。線の左が音楽の画面、右が同じ曲の映像の画面です。',
+      carryState: '再生位置、キュー、A-B リピートをそのまま引き継ぎ',
+      carryShorts: 'Shorts は既定で非表示。設定でいつでも戻せます',
+      carrySponsor: 'SponsorBlock の区間は自動でスキップ',
+      carryEngine: '映像の再生には libmpv か FFmpeg が別途必要です',
+      tapeFrom: 'から映像',
+      tapeLabel: 'V を押す位置',
+      tapeValue: '{time} から映像',
+      handoffNote: 'アプリの画面写真を使った再現です。位置などを引き継ぐのは、ネイティブ音声のまま映像へ切り替わったときです。曲と MV は AI 制作のデモ素材です。',
+      gallerySectionTitle: '実際の画面',
+      gallerySectionLead: 'デスクトップ版をそのまま撮影しました。曲と歌詞は架空です。',
+      galleryTabsLabel: '画面を選ぶ',
+      galStageTab: 'プレイヤーと同期歌詞',
+      galStageAlt: '左にジャケット、中央に今の行を強調した歌詞、右に再生キュー',
+      galStageDesc: '歌詞を追いながら、タイミングを調整したり好きな区間を繰り返したりできます。右のキューでは曲の検索や並べ替えができます。',
+      galEqTab: '10バンド EQ',
+      galEqAlt: '低音と高音を持ち上げたEQのゲインカーブと、その下に並ぶ10個の帯域別コントロール',
+      galEqDesc: 'カーブ上の点をドラッグして調整します。「この曲に合わせる」を選ぶと、再生中の曲を測って EQ を提案します。',
+      galCopilotTab: 'AI Copilot',
+      galCopilotAlt: '曲別EQや集中ミックスなど端末内で使える操作と、AIに送る質問を分けて表示したCopilot',
+      galCopilotDesc: '68 個のサンプルから選ぶだけ。25 分の集中ミックスや直前 10 秒のリピートなど、44 項目は AI につながなくても使えます。',
+      galHomeTab: 'ホーム',
+      galHomeAlt: 'ホームに、再生中の曲とクイックピック、下にもう一度聴きたい曲を表示',
+      galHomeDesc: '前回の続きから再開できます。クイックピックの行にカーソルを合わせると、次に再生、キューへの追加、高評価を選べます。',
+      keysSwitch: 'このページでも V・L・E キーを使う',
+      galFull: '原寸で見る（1536 × 864）',
+      keysTitle: 'ほかのショートカット',
+      keyPlay: '再生 / 一時停止',
+      keyPalette: '曲や操作を検索',
+      keyFind: 'キューの中を検索',
+      keyQueue: '再生キューを開閉',
+      keyFull: '全画面',
+      keyGlobal: 'どの画面でも再生 / 停止',
+      keyMini: 'ミニプレイヤー',
+      keyHelp: 'キーの一覧',
+      downloadSectionTitle: 'ダウンロード',
+      releaseStatus: '{date} 公開 · 初期アルファ版',
+      quickInstallTitle: '1行で入れる',
+      installTabsLabel: 'インストール方法',
+      installMusicOnly: 'Music 専用版にする',
+      installNoStartup: '自動で起動しない',
+      installHintWin: 'SHA256SUMS.txt を自動で検証します。何も選ばないと、サインイン時に自動で起動するよう Run レジストリに登録します。',
+      installHintUnix: '~/.local/bin に入れ、SHA256SUMS.txt を自動で検証します。Linux は glibc 2.35 以降が必要です。',
+      installHintSource: '安定版の Rust でビルドします。Debian / Ubuntu では GTK3、WebKit2GTK 4.1、ALSA、Vulkan などの開発パッケージが必要です。一覧は README にあります。',
+      filesTitle: 'ファイルで入れる',
+      colPlatform: 'OS',
+      colFullArchive: 'Full（音楽 + 4K 映像）',
+      colMusicOnly: 'Music 専用',
+      fileFull: '{name} (.{ext})',
+      fileMusicOnly: '{name} Music 専用 (.{ext})',
+      openTitle: '開き方',
+      openText: '解凍して、Windows は bin フォルダーの UltraFastYT.exe、macOS は UltraFastYT.app、Linux は bin/UltraFastYT を開きます。',
+      videoTitle: '映像',
+      videoText: 'Full 版の映像には libmpv か FFmpeg が必要です。なくても音楽は聴けます。',
+      signInTitle: 'ログイン',
+      signInText: '任意です。Google にログインすると、高評価・プレイリスト・履歴も使えます。',
+      viewAllReleases: '過去のリリース',
+      verifyTitle: 'SHA-256 で確かめる',
+      copy: 'コピー',
+      copied: 'コピーしました',
+      copyFailed: 'コピーできませんでした',
+      mcpSectionTitle: 'AI とコマンドで操作する。',
+      mcpSectionLead: 'Claude Desktop、Cursor、VS Code、Codex CLI から、再生も選曲も EQ も操作できます。UltraFastYT 側に AI の API キーは要りません。内蔵 Copilot の 44 項目は、AI につながなくても動きます。',
       toolsUnit: 'ツール',
       resourcesUnit: 'リソース',
       noUiTools: '画面を触る操作を外す',
@@ -252,26 +336,6 @@ rytm axis youtube`,
       snippetNoteCodex: '内蔵の AI Copilot は Codex CLI、ローカルの Ollama、OpenRouter（OAuth）、OpenAI API キー（DPAPI で暗号化）に対応します。',
       snippetNoteCli: 'UltraFastYT、rytm、ryt は同じコマンドを持ち、起動中のアプリにそのまま届きます。',
       readApiContract: 'API と MCP の仕様書',
-      copy: 'コピー',
-      copied: 'コピーしました',
-      copyFailed: 'コピーできませんでした',
-      downloadSectionTitle: 'ダウンロード',
-      quickInstallTitle: '1行で入れる',
-      installTabsLabel: 'インストール方法',
-      installMusicOnly: 'Music 専用版にする',
-      installNoStartup: '自動で起動しない',
-      installHintWin: 'SHA256SUMS.txt を自動で検証します。何も選ばないと、サインイン時に自動で起動するよう Run レジストリに登録します。',
-      installHintUnix: '~/.local/bin に入れ、SHA256SUMS.txt を自動で検証します。Linux は glibc 2.35 以降が必要です。',
-      installHintSource: '安定版の Rust でビルドします。Debian / Ubuntu では GTK3、WebKit2GTK 4.1、ALSA、Vulkan などの開発パッケージが必要です。一覧は README にあります。',
-      filesTitle: 'ファイルで入れる',
-      releaseFallback: '初期アルファ版',
-      releaseAlphaLive: '初期アルファ版 · {date}',
-      releaseStableLive: '{date} 公開',
-      colPlatform: 'OS',
-      colFullArchive: 'Full（音楽 + 4K 映像）',
-      colMusicOnly: 'Music 専用',
-      verifyTitle: 'SHA-256 で確かめる',
-      viewAllReleases: '過去のリリース',
       alphaSectionTitle: 'アルファ版の状態',
       alphaSectionLead: '動くところと、まだのところを、そのまま書いておきます。',
       alphaNowTitle: 'いま使える',
@@ -286,7 +350,6 @@ rytm axis youtube`,
       alphaCaveatTitle: '先に知っておいてほしいこと',
       alphaCaveat1: '更新で、設定や CLI、MCP の仕様が変わることがあります',
       alphaCaveat2: '配布ファイルは未署名です。SmartScreen や Gatekeeper の確認が出ます',
-      alphaReportIssueBtn: 'GitHub Issues に直接書く',
       feedbackTitle: '不具合の報告と要望',
       feedbackPrivacyNote: 'GitHubアカウントなしで送れます。送信内容は公開の GitHub Issues に登録され、修正時にAIも参照します。本名・メールアドレス・連絡先などの個人情報は書かないでください。',
       feedbackKind: '種類',
@@ -300,77 +363,90 @@ rytm axis youtube`,
       feedbackWishPlaceholder: 'どんな場面で、何ができるようになると便利ですか？',
       feedbackOtherPlaceholder: '使ってみた感想や気づいたことをお書きください。',
       feedbackSubmit: '公開して送信',
+      alphaReportIssueBtn: 'GitHub Issues に直接書く',
       feedbackSending: '送信中です。',
       feedbackSuccess: 'GitHub Issues に登録しました。',
       feedbackSlow: '送信間隔が短すぎます。少し待ってから再度お試しください。',
       feedbackFull: '現在、受付上限に達しています。時間をおいて再度お試しください。',
       feedbackTooShort: '内容は空白を除いて5文字以上で入力してください。',
       feedbackError: '送信を確認できませんでした。GitHub Issues に掲載されていなければ、再度お試しください。',
+      closingTitle: '今すぐ試す',
+      closingBody: '無料で、ログインもいりません。解凍して開けば、そのまま聴けます。',
+      closingSource: 'GitHub でソースを見る',
       footerLabel: 'フッターのリンク',
-      footerContributors: 'レビューと不具合の報告',
       footerDisclaimer: '本プロジェクトは非公式クライアントです。YouTube、YouTube Music および Google LLC とは一切関係ありません。',
+      footerContributors: 'レビューと不具合の報告',
     },
     en: {
-      pageTitle: 'UltraFastYT (Early Alpha) · Lightweight, Hi-Fi YouTube Music & 4K Synced YouTube Cinema',
+      pageTitle: 'UltraFastYT · YouTube Music in under half of Chrome\'s memory',
       skipToMain: 'Skip to main content',
       homeLabel: 'UltraFastYT home',
       navLabel: 'On this page',
       langLabel: 'Switch language (日本語 / English)',
-      navGallery: 'Screens',
-      navSound: 'Sound',
       navMemory: 'Memory',
-      navMcpCli: 'MCP & CLI',
+      navSound: 'Sound',
+      navHandoff: 'Video switch',
+      navGallery: 'Screens',
       navDownload: 'Download',
+      navMcpCli: 'MCP & CLI',
       navFeedback: 'Feedback',
-      heroTitle: 'UltraFastYT. Lightweight, hi-fi YouTube Music and 4K synced YouTube Cinema.',
-      heroListen: 'Listen',
-      heroWatch: 'Watch',
-      modeKeyLabel: 'Cinema mode (V key)',
-      leadMusic: 'A pure-Rust native GPU desktop app for YouTube Music with hi-fi sound. Press V and the same song carries on in up to 4K video.',
-      leadCinema: 'This is the video side. Up to 4K, in sync with the native audio, with Shorts hidden from the start. Shift+M returns to the music.',
+      heroPlatforms: 'Native desktop app · Windows · macOS · Linux',
+      heroTitle: 'YouTube Music, in under half of Chrome\'s memory.',
+      leadMusic: 'A pure-Rust, direct-GPU desktop player built for light, hi-fi listening. Shape sound with a 64-bit 10-band EQ and WASAPI Exclusive output, then press V to carry the same song straight into 4K video.',
+      leadCinema: 'Cinema mode plays up to 4K video synced to native 48 kHz audio, hides Shorts by default, and returns to music anytime with Shift+M.',
+      copyPageUrl: 'Copy link for your PC',
       downloadFor: 'Download for {os}',
+      getFor: 'Get for {os}',
       platformLabel: 'Choose an operating system',
+      dlMore: 'Music-Only edition, other OS, SHA-256',
       editionLabel: 'Edition',
-      editionFull: 'Full, music and video',
-      editionMusicOnly: 'Music-Only, no video',
-      alphaShort: 'Early alpha, free, MIT',
-      otherPlatforms: 'Every platform and SHA-256',
+      editionFull: 'Full (music and video)',
+      editionMusicOnly: 'Music-Only (no video)',
+      editionNote: 'Music-Only leaves out the video engine and the video pages, for people who only listen.',
+      otherPlatforms: 'See every file and its SHA-256',
+      trustStart: 'No Google sign-in needed to start. Portable archive: unzip and run, never touches browser cookies.',
+      trustTerms: 'Free · MIT · Unofficial client · Unsigned early alpha (SmartScreen / Gatekeeper prompt on first run)',
+      modeKeyLabel: 'Cinema mode (V key)',
+      modeMusic: 'Music',
+      modeCinema: '4K video',
+      uiLangs: 'English & Japanese UI built in',
+      coverLabel: 'Play the film from the start with sound',
       demoTitle: 'UltraFastYT in 67 seconds',
-      readoutMusic: 'Music: 48 kHz Opus / 10-band EQ / synced lyrics',
-      readoutCinema: 'Cinema: up to 2160p / captions, chapters / no Shorts',
       promoSoundBtn: 'Play from start with sound',
       promoDisclosure: 'Recorded on the v0.2.4 desktop app with edited waits and speeds. Demo song, cover art, and MV are AI-made, and play counts are fictional.',
-      handoffTitle: 'Press it anywhere.',
-      handoffTitle2: 'Video starts there.',
-      handoffBody: 'Slide the V key along the song. On the left is its waveform, on the right its music video. Position, queue and A-B repeat all carry over.',
-      tapeLabel: 'Where to press V',
-      tapeFrom: 'video from here',
-      tapeValue: 'Video from {time}',
-      handoffNote: 'Demo song "Tsuzukikara", 2 min 19 s. The picture on the right is the centre column of its video, laid out in time. Song and video are AI-made.',
-      gallerySectionTitle: 'The real screens',
-      gallerySectionLead: 'Captured straight from the desktop app. Songs and lyrics are fictional.',
-      galFull: 'Open at full size (1536 × 864)',
-      galleryTabsLabel: 'Choose a screen',
-      inApp: 'App key',
-      galStageTab: 'Player and synced lyrics',
-      galStageAlt: 'Album art on the left, the current lyric highlighted in the middle and the queue on the right',
-      galStageDesc: 'Follow the highlighted line, nudge its timing or loop a passage. Search the queue and reorder it without leaving the song.',
-      galEqTab: '10-band EQ',
-      galEqAlt: 'Ten-band gain curve with bass and treble raised, and the gain of every band under it',
-      galEqDesc: 'Drag the points on the curve. Or pick Match this track, and the app measures the song that is playing and suggests an EQ.',
-      galCopilotTab: 'AI Copilot',
-      galCopilotAlt: 'AI Copilot showing on-device EQ, focus mix and replay actions above a prompt for AI',
-      galCopilotDesc: 'Pick from 68 samples. A 25-minute focus mix, a replay of the last 10 seconds: 44 of them work without any AI connection.',
-      galHomeTab: 'Home',
-      galHomeAlt: 'Home with the song that is playing, Quick Picks beside it and songs to hear again below',
-      galHomeDesc: 'Resume where you stopped. Hover over a Quick Pick to play it next, add it to the queue or like it.',
-      keysSwitch: 'Use the V and 1 to 4 keys on this page too',
-      soundTitle: 'You set',
-      soundTitle2: 'the sound.',
-      soundBody: 'Try the app\'s 10-band EQ right here. Press play, move a point up or down, and the sound of the film above really changes.',
+      proofLabel: 'Measured figures and audio specs',
+      proofMemory: 'Idle memory (Chrome on the same PC: 325 MB)',
+      startTime: '0.60 s',
+      proofStart: 'Median startup (7950X3D, v0.2.0)',
+      proofSound: 'True-Peak limiter & WASAPI Exclusive',
+      memoryTitle: 'Under half of Chrome, even with a big library.',
+      memoryBody: 'The window is not a web page. It is a native app that draws straight to the GPU through DirectX 11, Metal or Vulkan. Library and cache live in SQLite (WAL).',
+      meterTitle: 'Idle memory',
+      meterPickLabel: 'Library size',
+      meterFresh: 'Fresh install',
+      meterLibrary: 'Large library',
+      meterAlt: 'Memory compared. UltraFastYT uses 51 to 135 MB, YouTube Music in Chrome 325 to 352 MB',
+      meterHalf: 'Half of Chrome',
+      meterChrome: 'YouTube Music in Chrome',
+      meterShare: 'About {share}% of Chrome',
+      meterShareNote: 'measured against its 325 MB',
+      meterStart: '0.60 s to start',
+      meterStartNote: 'median',
+      methodMemory: 'Memory test',
+      methodMemoryText: 'Home screen open, nothing playing. Chrome with one tab and no extensions, all processes added up. Same Windows PC, December 2026.',
+      methodStart: 'Startup test',
+      methodStartText: 'Median of 10 starts of v0.2.0 on a Ryzen 9 7950X3D.',
+      soundTitle: 'Turn up the bass without clipping.',
+      soundBody: 'Try the app\'s 10-band EQ right here. Press play, move a point up or down, and the sound of the demo video changes as you do it.',
       eqPlay: 'Play through the EQ',
       eqPause: 'Pause',
       eqOn: 'EQ on',
+      gainBass: 'Deep bass, no clipping',
+      gainBassText: 'A True-Peak limiter holds the output at -1 dBTP.',
+      gainPhones: 'Easier on headphones',
+      gainPhonesText: 'BS2B crossfeed blends left and right.',
+      gainMixer: 'Past the system mixer',
+      gainMixerText: 'Switch to WASAPI Exclusive in Settings (Windows).',
       eqGroupLabel: '10-band EQ',
       eqBand: '{hz} gain',
       eqPresetsLabel: 'Presets',
@@ -382,9 +458,9 @@ rytm axis youtube`,
       eqNight: 'Night Mode',
       eqNote: 'The line is the true frequency response. Preset values and filter math (RBJ peaking, Q 1.1) are the same as in the app.',
       pathTitle: 'The signal path',
-      pathBody: 'The app shows you what your music is passing through at any moment. Tracks at 48 kHz skip the resampler and go through bit-exact.',
+      pathBody: 'Tracks at 48 kHz skip the resampler and go through bit-exact. The app shows you what your music is passing through at any moment.',
       route1: 'Decoded on the spot by symphonia and rusty-opus (SIMD)',
-      route2: 'Resamples only when it has to. The EQ runs in 64 bits with a 5 Hz DC blocker',
+      route2: 'Resamples only when it has to. The EQ comes with a 5 Hz DC blocker',
       route3: 'Blends left and right for headphones, and meters loudness in LUFS',
       route4: 'A 48-tap True-Peak limiter watches at 4x and prevents clipping',
       route5: 'Optional exclusive output on Windows, with automatic Shared fallback',
@@ -408,15 +484,70 @@ rytm axis youtube`,
       specDeskVal: 'Media keys (SMTC), tray, mini player',
       specTheme: 'Looks',
       specThemeVal: '20 themes, wallpapers, muted official video beside the lyrics',
-      memoryTitle: 'Less than half',
-      memoryTitle2: 'of Chrome.',
-      memoryBody: 'The window is not a web page. It is a native app that draws straight to the GPU.',
-      memoryNote: 'Memory with the home screen open, on the same PC. 51 MB is a fresh install, 135 MB a large library.',
-      meterAlt: 'A scale from 0 to 400 MB. UltraFastYT reads 51 to 135 MB, YouTube Music in Chrome 325 to 352 MB',
-      meterPickLabel: 'Point the needle at',
-      meterChrome: 'YouTube Music in Chrome',
-      mcpSectionTitle: 'MCP and CLI',
-      mcpSectionLead: 'Run playback, playlists and EQ from Claude Desktop, Cursor, VS Code or Codex CLI. UltraFastYT itself needs no AI provider key for that.',
+      handoffTitle: 'Press V anywhere. Video starts there.',
+      handoffBody: 'Slide V along the song. Left of the line is the music screen, right of it the same song as a video.',
+      carryState: 'Position, queue and A-B repeat carry over',
+      carryShorts: 'Shorts are hidden by default, one setting brings them back',
+      carrySponsor: 'SponsorBlock segments are skipped for you',
+      carryEngine: 'Video playback needs libmpv or FFmpeg, installed separately',
+      tapeFrom: 'onward in video',
+      tapeLabel: 'Where to press V',
+      tapeValue: 'Video from {time}',
+      handoffNote: 'Re-created with real app screenshots. Position and queue carry over when the native audio stream continues. Song and video are AI-made demo media.',
+      gallerySectionTitle: 'The real screens',
+      gallerySectionLead: 'Captured straight from the desktop app, here in its Japanese UI. Songs and lyrics are fictional.',
+      galleryTabsLabel: 'Choose a screen',
+      galStageTab: 'Player and synced lyrics',
+      galStageAlt: 'Album art on the left, the current lyric highlighted in the middle and the queue on the right',
+      galStageDesc: 'Follow the highlighted line, nudge its timing or loop a passage. Search the queue and reorder it without leaving the song.',
+      galEqTab: '10-band EQ',
+      galEqAlt: 'Ten-band gain curve with bass and treble raised, and the gain of every band under it',
+      galEqDesc: 'Drag the points on the curve. Or pick Match this track, and the app measures the song that is playing and suggests an EQ.',
+      galCopilotTab: 'AI Copilot',
+      galCopilotAlt: 'AI Copilot showing on-device EQ, focus mix and replay actions above a prompt for AI',
+      galCopilotDesc: 'Pick from 68 samples. A 25-minute focus mix, a replay of the last 10 seconds: 44 of them work without any AI connection.',
+      galHomeTab: 'Home',
+      galHomeAlt: 'Home with the song that is playing, Quick Picks beside it and songs to hear again below',
+      galHomeDesc: 'Resume where you stopped. Hover over a Quick Pick to play it next, add it to the queue or like it.',
+      keysSwitch: 'Use the V, L and E keys on this page too',
+      galFull: 'Open at full size (1536 × 864)',
+      keysTitle: 'More shortcuts',
+      keyPlay: 'Play / pause',
+      keyPalette: 'Command palette',
+      keyFind: 'Search the queue',
+      keyQueue: 'Show or hide the queue',
+      keyFull: 'Full screen',
+      keyGlobal: 'Play / pause from any app',
+      keyMini: 'Mini player',
+      keyHelp: 'All shortcuts',
+      downloadSectionTitle: 'Download',
+      releaseStatus: 'released {date} · early alpha',
+      quickInstallTitle: 'Install in one line',
+      installTabsLabel: 'Install method',
+      installMusicOnly: 'Music-Only edition',
+      installNoStartup: 'Do not start with the computer',
+      installHintWin: 'Verifies SHA256SUMS.txt by itself. Unless you opt out, it adds a Run registry entry that starts the app when you sign in.',
+      installHintUnix: 'Installs to ~/.local/bin and verifies SHA256SUMS.txt by itself. Linux needs glibc 2.35 or later.',
+      installHintSource: 'Builds with stable Rust. Debian and Ubuntu need development packages for GTK3, WebKit2GTK 4.1, ALSA, Vulkan and more. The README lists them.',
+      filesTitle: 'Or download the file',
+      colPlatform: 'System',
+      colFullArchive: 'Full (music + 4K video)',
+      colMusicOnly: 'Music-Only',
+      fileFull: '{name} (.{ext})',
+      fileMusicOnly: '{name} Music-Only (.{ext})',
+      openTitle: 'Opening it',
+      openText: 'Unpack it, then open UltraFastYT.exe in the bin folder (Windows), UltraFastYT.app (macOS) or bin/UltraFastYT (Linux).',
+      videoTitle: 'Video',
+      videoText: 'Video in the Full edition needs libmpv or FFmpeg. Music plays without them.',
+      signInTitle: 'Signing in',
+      signInText: 'Optional. Sign in with Google, and your likes, playlists and history are there too.',
+      viewAllReleases: 'Earlier releases',
+      verifyTitle: 'Check the SHA-256',
+      copy: 'Copy',
+      copied: 'Copied',
+      copyFailed: 'Copy failed',
+      mcpSectionTitle: 'Drive it from your AI, or from a shell.',
+      mcpSectionLead: 'Run playback, playlists and EQ from Claude Desktop, Cursor, VS Code or Codex CLI. UltraFastYT itself needs no AI provider key for that, and 44 built-in Copilot actions work with no AI at all.',
       toolsUnit: 'tools',
       resourcesUnit: 'resources',
       noUiTools: 'leave the screen alone',
@@ -432,26 +563,6 @@ rytm axis youtube`,
       snippetNoteCodex: 'The built-in AI Copilot works with Codex CLI, local Ollama, OpenRouter (OAuth) and an OpenAI API key (encrypted with DPAPI).',
       snippetNoteCli: 'UltraFastYT, rytm and ryt share the same commands and talk to the app that is already running.',
       readApiContract: 'API and MCP contract',
-      copy: 'Copy',
-      copied: 'Copied',
-      copyFailed: 'Copy failed',
-      downloadSectionTitle: 'Download',
-      quickInstallTitle: 'One line',
-      installTabsLabel: 'Install method',
-      installMusicOnly: 'Music-Only edition',
-      installNoStartup: 'Do not start with the computer',
-      installHintWin: 'Verifies SHA256SUMS.txt by itself. Unless you opt out, it adds a Run registry entry that starts the app when you sign in.',
-      installHintUnix: 'Installs to ~/.local/bin and verifies SHA256SUMS.txt by itself. Linux needs glibc 2.35 or later.',
-      installHintSource: 'Builds with stable Rust. Debian and Ubuntu need development packages for GTK3, WebKit2GTK 4.1, ALSA, Vulkan and more. The README lists them.',
-      filesTitle: 'Or take the archive',
-      releaseFallback: 'early alpha',
-      releaseAlphaLive: 'early alpha · {date}',
-      releaseStableLive: 'released {date}',
-      colPlatform: 'OS',
-      colFullArchive: 'Full (music + 4K video)',
-      colMusicOnly: 'Music-Only',
-      verifyTitle: 'Check the SHA-256',
-      viewAllReleases: 'Earlier releases',
       alphaSectionTitle: 'State of the alpha',
       alphaSectionLead: 'Here is what works, and what does not yet.',
       alphaNowTitle: 'Works today',
@@ -466,7 +577,6 @@ rytm axis youtube`,
       alphaCaveatTitle: 'Good to know first',
       alphaCaveat1: 'Settings, CLI flags and MCP tools may change between builds',
       alphaCaveat2: 'Files are unsigned, so SmartScreen and Gatekeeper will ask',
-      alphaReportIssueBtn: 'Write on GitHub Issues instead',
       feedbackTitle: 'Bugs and requests',
       feedbackPrivacyNote: 'No GitHub account required. Submissions are posted publicly to GitHub Issues and read with AI assistance during fixes. Do not include personal names, emails, or contact details.',
       feedbackKind: 'Type',
@@ -480,22 +590,30 @@ rytm axis youtube`,
       feedbackWishPlaceholder: 'What would you like to do, and when would it help?',
       feedbackOtherPlaceholder: 'Share your experience or anything else you noticed.',
       feedbackSubmit: 'Post publicly',
+      alphaReportIssueBtn: 'Write on GitHub Issues instead',
       feedbackSending: 'Posting your feedback.',
       feedbackSuccess: 'Posted to GitHub Issues.',
       feedbackSlow: 'Please wait a moment before trying again.',
       feedbackFull: 'The submission limit has been reached. Please try again later.',
       feedbackTooShort: 'Please enter at least 5 non-space characters.',
       feedbackError: 'We could not confirm your submission. Check GitHub Issues before trying again.',
+      closingTitle: 'Try UltraFastYT free',
+      closingBody: 'No sign-in needed. Unzip it, open it and listen.',
+      closingSource: 'View the source on GitHub',
       footerLabel: 'Footer links',
-      footerContributors: 'Review and bug reports',
       footerDisclaimer: 'Unofficial desktop client. Not affiliated with YouTube, YouTube Music, or Google LLC.',
+      footerContributors: 'Review and bug reports',
     },
   });
 
   const root = document.documentElement;
   const byId = id => document.getElementById(id);
   const all = selector => document.querySelectorAll(selector);
+  const patch = (id, props) => Object.assign(byId(id) ?? {}, props);
   const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
+
+  const agent = `${navigator.userAgentData?.platform || navigator.platform || ''} ${navigator.userAgent || ''}`.toLowerCase();
+  const handheld = /android|iphone|ipad|mobile/.test(agent);
 
   const state = {
     lang: initialLang(),
@@ -510,7 +628,7 @@ rytm axis youtube`,
     headless: false,
     keys: recall(STORAGE.keys) !== 'off',
     feedback: null,
-    release: { live: false, prerelease: false, version: REPO.fallbackVersion, publishedAt: null, url: REPO.releasesUrl, assets: new Map() },
+    release: shippedRelease(),
   };
 
   function recall(key) {
@@ -561,9 +679,10 @@ rytm axis youtube`,
   }
 
   function announce(message) {
-    const live = byId('liveAnnouncer');
-    if (live) live.textContent = message;
+    patch('liveAnnouncer', { textContent: message });
   }
+
+  const localeListeners = [];
 
   function renderLocale() {
     root.lang = state.lang;
@@ -585,8 +704,6 @@ rytm axis youtube`,
     if (captions) captions.mode = state.lang === 'en' ? 'showing' : 'disabled';
   }
 
-  const localeListeners = [];
-
   function switchLang() {
     state.lang = state.lang === 'ja' ? 'en' : 'ja';
     remember(STORAGE.lang, state.lang);
@@ -599,7 +716,7 @@ rytm axis youtube`,
     root.dataset.mode = mode;
     byId('modeKey')?.setAttribute('aria-pressed', String(mode === 'cinema'));
     for (const part of all('[data-side]')) part.hidden = part.dataset.side !== mode;
-    for (const meta of all('meta[name="theme-color"]')) meta.content = mode === 'cinema' ? '#06080d' : '#0a0908';
+    if (byId('promoVideo').paused) showFilm(false);
     if (updateUrl) syncUrl();
   }
 
@@ -609,22 +726,23 @@ rytm axis youtube`,
     const flip = () => setMode(state.mode === 'music' ? 'cinema' : 'music');
     key.addEventListener('click', flip);
 
+    const shortcuts = {
+      v: flip,
+      M: () => setMode('music'),
+      l: () => pickScreen?.('stage'),
+      e: () => pickScreen?.('eq'),
+    };
     const typing = target => target.closest?.('textarea, select, video, [contenteditable], input:not([type="range"], [type="checkbox"], [type="radio"])');
     document.addEventListener('keydown', event => {
       if (!state.keys || event.repeat || event.ctrlKey || event.metaKey || event.altKey || typing(event.target)) return;
-      if (event.key === 'v') {
-        key.dataset.down = '';
-        flip();
-      } else if (event.key === 'M') {
-        setMode('music');
-      } else if (/^[1-4]$/.test(event.key)) {
-        pickScreen?.(Object.keys(SCREENS)[Number(event.key) - 1]);
-      }
+      if (event.key === 'v') key.dataset.down = '';
+      if (Object.hasOwn(shortcuts, event.key)) shortcuts[event.key]();
     });
     document.addEventListener('keyup', () => delete key.dataset.down);
     window.addEventListener('blur', () => delete key.dataset.down);
 
     const keys = byId('keysSwitch');
+    if (!keys) return;
     keys.checked = state.keys;
     keys.addEventListener('change', () => {
       state.keys = keys.checked;
@@ -669,18 +787,16 @@ rytm axis youtube`,
     const screen = SCREENS[state.screen];
     if (image.getAttribute('src') !== screen.src) image.src = screen.src;
     image.alt = t(screen.alt);
-    byId('galleryFull').href = screen.src;
-    byId('galleryDesc').textContent = t(screen.text);
+    patch('galleryFull', { href: screen.src });
+    patch('galleryDesc', { textContent: t(screen.text) });
   }
 
   function renderSnippet() {
-    const code = byId('snippetCodeBlock');
-    if (!code) return;
     const snippet = SNIPPETS[state.snippet];
-    code.textContent = state.headless ? snippet.code.replace('["mcp"]', '["mcp", "--no-ui-tools"]') : snippet.code;
-    byId('snippetFileLabel').textContent = snippet.file;
-    byId('snippetProtoLabel').textContent = snippet.proto;
-    byId('snippetNote').textContent = t(snippet.note);
+    patch('snippetCodeBlock', { textContent: state.headless ? snippet.code.replace('["mcp"]', '["mcp", "--no-ui-tools"]') : snippet.code });
+    patch('snippetFileLabel', { textContent: snippet.file });
+    patch('snippetProtoLabel', { textContent: snippet.proto });
+    patch('snippetNote', { textContent: t(snippet.note) });
   }
 
   function initTools() {
@@ -689,15 +805,14 @@ rytm axis youtube`,
     headless.addEventListener('change', () => {
       state.headless = headless.checked;
       byId('tools').dataset.headless = String(state.headless);
-      byId('toolsCount').textContent = state.headless ? '19' : '21';
-      byId('resourcesCount').textContent = state.headless ? '3' : '4';
+      patch('toolsCount', { textContent: state.headless ? '19' : '21' });
+      patch('resourcesCount', { textContent: state.headless ? '3' : '4' });
       renderSnippet();
     });
   }
 
   function detectPlatform() {
-    const agent = `${navigator.userAgentData?.platform || navigator.platform || ''} ${navigator.userAgent || ''}`.toLowerCase();
-    if (/win|android|iphone|ipad|mobile/.test(agent)) return 'win-x64';
+    if (handheld || agent.includes('win')) return 'win-x64';
     if (agent.includes('mac')) return 'mac-arm64';
     return /linux|x11/.test(agent) ? 'linux-x64' : 'win-x64';
   }
@@ -713,60 +828,64 @@ rytm axis youtube`,
     }
   }
 
+  function shippedRelease() {
+    const { version, publishedAt, bytes } = SHIPPED;
+    const assets = Object.entries(bytes).map(([name, size]) =>
+      [name, { name, size, browser_download_url: `${REPO.releasesUrl}/download/${version}/${name}` }]);
+    return { version, publishedAt, url: `${REPO.releasesUrl}/tag/${version}`, assets: new Map(assets) };
+  }
+
   function formatSize(bytes) {
     return Number.isFinite(bytes) && bytes > 0 ? `${(bytes / 1048576).toFixed(1)} MB` : '';
   }
 
   function formatDate(iso) {
-    const date = new Date(iso);
-    if (Number.isNaN(date.getTime())) return '';
-    return new Intl.DateTimeFormat(state.lang === 'ja' ? 'ja-JP' : 'en-US', { year: 'numeric', month: 'short', day: 'numeric' }).format(date);
+    return new Intl.DateTimeFormat(state.lang === 'ja' ? 'ja-JP' : 'en-US', { year: 'numeric', month: 'short', day: 'numeric' }).format(new Date(iso));
   }
 
   function resolveDownload(platformId, edition) {
     const { triple, altArch, ext } = PLATFORMS[platformId];
-    const { version, assets, url, live } = state.release;
+    const { version, assets, url } = state.release;
     const suffix = edition === 'musiconly' ? '-musiconly' : '';
     const names = [triple, altArch].map(arch => `${REPO.name}-${version}-${arch}${suffix}.${ext}`);
     const asset = names.map(name => assets.get(name)).find(found => found?.browser_download_url);
-    return {
-      name: asset ? asset.name : names[0],
-      url: asset ? asset.browser_download_url : live ? url : REPO.releasesUrl,
-      size: asset ? formatSize(asset.size) : '',
-    };
+    return { name: asset?.name ?? names[0], url: asset?.browser_download_url ?? url, size: formatSize(asset?.size) };
   }
 
   function renderRelease() {
-    const button = byId('primaryDownloadBtn');
-    if (!button) return;
-    const { version, publishedAt, prerelease, live, assets, url } = state.release;
-    const chosen = PLATFORMS[state.platform];
-    const main = resolveDownload(state.platform, state.edition);
-    button.href = main.url;
-    button.title = main.name;
-    byId('primaryDownloadLabel').textContent = t('downloadFor', { os: chosen.os });
-    byId('primaryDownloadMeta').textContent = [version, chosen.chip, chosen.ext, main.size].filter(Boolean).join(' · ');
-    byId('platformSelect').value = state.platform;
+    const { version, publishedAt, assets, url } = state.release;
+    const { os, chip, ext, name } = PLATFORMS[state.platform];
+    const file = resolveDownload(state.platform, state.edition);
+    const link = { href: file.url, title: file.name };
+    const label = t('downloadFor', { os });
+    const meta = [version, chip, state.edition === 'musiconly' && t('colMusicOnly'), ext, file.size].filter(Boolean).join(' · ');
+
+    patch('primaryDownloadBtn', link);
+    patch('primaryDownloadLabel', { textContent: label });
+    patch('primaryDownloadMeta', { textContent: meta });
+    patch('footerDownloadBtn', link);
+    patch('footerDownloadLabel', { textContent: label });
+    patch('footerDownloadMeta', { textContent: meta });
+    patch('headerDownloadBtn', handheld ? { href: '#download' } : link);
+    patch('headerDownloadLabel', { textContent: t('getFor', { os }) });
+    patch('platformName', { textContent: name });
+    patch('platformSelect', { value: state.platform });
     for (const radio of all('input[name="edition"]')) radio.checked = radio.value === state.edition;
 
-    const date = publishedAt && formatDate(publishedAt);
-    byId('matrixVersionTag').textContent = version;
-    byId('matrixReleaseStatus').textContent = live && date
-      ? t(prerelease ? 'releaseAlphaLive' : 'releaseStableLive', { date })
-      : t('releaseFallback');
-    byId('sha256Link').href = assets.get('SHA256SUMS.txt')?.browser_download_url || (live ? url : REPO.releasesUrl);
-    byId('verifyWinCode').textContent = `Get-FileHash .\\${resolveDownload('win-x64', 'full').name} -Algorithm SHA256`;
+    patch('matrixVersionTag', { textContent: version });
+    patch('matrixReleaseStatus', { textContent: t('releaseStatus', { date: formatDate(publishedAt) }) });
+    patch('sha256Link', { href: assets.get('SHA256SUMS.txt')?.browser_download_url ?? url });
+    patch('verifyWinCode', { textContent: `Get-FileHash .\\${resolveDownload('win-x64', 'full').name} -Algorithm SHA256` });
 
-    for (const link of all('[data-dl-platform]')) {
-      const file = resolveDownload(link.dataset.dlPlatform, link.dataset.dlEdition);
-      link.href = file.url;
-      link.title = file.name;
-      link.textContent = file.name.replace(`${REPO.name}-${version}-`, '');
-      if (file.size) {
-        const size = document.createElement('span');
-        size.textContent = file.size;
-        link.append(' ', size);
-      }
+    for (const row of all('[data-dl-platform]')) {
+      const { dlPlatform, dlEdition } = row.dataset;
+      const listed = resolveDownload(dlPlatform, dlEdition);
+      const size = document.createElement('span');
+      size.textContent = listed.size;
+      row.href = listed.url;
+      row.title = listed.name;
+      row.textContent = t(dlEdition === 'musiconly' ? 'fileMusicOnly' : 'fileFull', PLATFORMS[dlPlatform]);
+      row.append(' ', size);
     }
     for (const row of all('[data-row-platform]')) row.dataset.on = String(row.dataset.rowPlatform === state.platform);
   }
@@ -779,15 +898,12 @@ rytm axis youtube`,
       window.clearTimeout(timer);
       if (!response.ok) return;
       const [release] = await response.json();
-      const version = release.tag_name.trim();
-      if (!version) return;
+      if (!release.tag_name || !release.assets?.length) return;
       state.release = {
-        live: true,
-        prerelease: Boolean(release.prerelease) || /alpha|beta|rc/i.test(version),
-        version,
+        version: release.tag_name.trim(),
         publishedAt: release.published_at,
         url: release.html_url || REPO.releasesUrl,
-        assets: new Map((release.assets || []).map(asset => [asset.name, asset])),
+        assets: new Map(release.assets.map(asset => [asset.name, asset])),
       };
       renderRelease();
     } catch {
@@ -796,23 +912,20 @@ rytm axis youtube`,
   }
 
   function renderInstaller() {
-    const code = byId('installCommandCode');
-    if (!code) return;
     const installer = INSTALLERS[state.installer];
+    if (!installer) return;
     const music = state.edition === 'musiconly';
     const flags = [music && installer.musicFlag, state.quiet && installer.quietFlag].filter(Boolean);
-    code.textContent = installer.command(flags);
-    byId('installHint').textContent = t(installer.hint);
-    byId('optMusicOnly').checked = music;
-    byId('optMusicOnlyFlag').textContent = installer.musicFlag;
-    byId('optNoStartup').checked = state.quiet;
-    byId('optNoStartupFlag').textContent = installer.quietFlag;
-    byId('optNoStartupRow').hidden = !installer.quietFlag;
+    patch('installCommandCode', { textContent: installer.command(flags) });
+    patch('installHint', { textContent: t(installer.hint) });
+    patch('optMusicOnly', { checked: music });
+    patch('optMusicOnlyFlag', { textContent: installer.musicFlag });
+    patch('optNoStartup', { checked: state.quiet });
+    patch('optNoStartupFlag', { textContent: installer.quietFlag });
+    patch('optNoStartupRow', { hidden: !installer.quietFlag });
   }
 
   function initDownloads() {
-    const platform = byId('platformSelect');
-    if (!platform) return;
     const pickInstaller = initTabs('installTabs', name => {
       state.installer = name;
       renderInstaller();
@@ -822,19 +935,31 @@ rytm axis youtube`,
       renderRelease();
       renderInstaller();
     };
-    platform.addEventListener('change', () => {
+    const platform = byId('platformSelect');
+    platform?.addEventListener('change', () => {
       state.platform = platform.value;
       state.platformChosen = true;
-      pickInstaller(PLATFORMS[state.platform].install);
+      pickInstaller?.(PLATFORMS[state.platform].install);
       renderRelease();
     });
     for (const radio of all('input[name="edition"]')) radio.addEventListener('change', () => setEdition(radio.value));
-    byId('optMusicOnly').addEventListener('change', event => setEdition(event.target.checked ? 'musiconly' : 'full'));
-    byId('optNoStartup').addEventListener('change', event => {
+    byId('optMusicOnly')?.addEventListener('change', event => setEdition(event.target.checked ? 'musiconly' : 'full'));
+    byId('optNoStartup')?.addEventListener('change', event => {
       state.quiet = event.target.checked;
       renderInstaller();
     });
-    pickInstaller(PLATFORMS[state.platform].install);
+    pickInstaller?.(PLATFORMS[state.platform].install);
+
+    const menu = byId('dlMore');
+    if (!menu) return;
+    document.addEventListener('click', event => {
+      if (!menu.contains(event.target) || event.target.closest('a')) menu.open = false;
+    });
+    menu.addEventListener('keydown', event => {
+      if (event.key !== 'Escape') return;
+      menu.open = false;
+      menu.querySelector('summary').focus();
+    });
   }
 
   async function copyText(text) {
@@ -849,34 +974,41 @@ rytm axis youtube`,
     if (!done) throw new Error('clipboard unavailable');
   }
 
-  function initCopy() {
-    for (const button of all('[data-copy-target]')) {
-      let timer = 0;
-      button.addEventListener('click', async () => {
-        window.clearTimeout(timer);
-        const result = await copyText(byId(button.dataset.copyTarget).textContent).then(() => 'copied', () => 'copyFailed');
-        button.textContent = t(result);
-        announce(t(result));
-        timer = window.setTimeout(() => { button.textContent = t('copy'); }, 1800);
-      });
-    }
+  function wireCopy(button, label, read) {
+    let timer = 0;
+    button.addEventListener('click', async () => {
+      window.clearTimeout(timer);
+      const result = await copyText(read()).then(() => 'copied', () => 'copyFailed');
+      label.textContent = t(result);
+      announce(t(result));
+      timer = window.setTimeout(() => { label.textContent = t(label.dataset.i18n); }, 1800);
+    });
   }
 
-  function uncoverFilm() {
-    root.dataset.film = 'open';
-    byId('promoVideo').inert = false;
+  function initCopy() {
+    for (const button of all('[data-copy-target]')) wireCopy(button, button, () => byId(button.dataset.copyTarget).textContent);
+    const page = byId('copyPageUrlBtn');
+    if (page) wireCopy(page, page.querySelector('[data-i18n]'), () => window.location.href.split('#')[0]);
+  }
+
+  function showFilm(open) {
+    if (open) root.dataset.film = 'open';
+    else delete root.dataset.film;
+    byId('promoVideo').inert = !open;
   }
 
   function initFilm() {
     const video = byId('promoVideo');
-    video.inert = true;
-    byId('promoSoundBtn').addEventListener('click', () => {
-      uncoverFilm();
+    const start = () => {
+      showFilm(true);
       video.muted = false;
       video.currentTime = 0;
       video.play().catch(() => {});
       video.focus?.({ preventScroll: true });
-    });
+    };
+    byId('promoSoundBtn').addEventListener('click', start);
+    byId('filmCover')?.addEventListener('click', start);
+    video.addEventListener('ended', () => showFilm(false));
   }
 
   function clock(seconds) {
@@ -884,21 +1016,27 @@ rytm axis youtube`,
   }
 
   function initTape() {
+    const tape = byId('tape');
+    if (!tape) return;
     const range = byId('tapeRange');
-    if (!range) return;
     byId('tapeWave').setAttribute('d', [...TAPE.levels].map((level, index) => {
       const half = 1 + parseInt(level, 36) / 35 * 47;
       return `M${index + 0.2} ${(50 - half).toFixed(1)}h.6v${(half * 2).toFixed(1)}h-.6z`;
     }).join(''));
     const render = () => {
+      if (tape.dataset.live === undefined) range.value = TAPE.shown[state.lang];
       const second = Number(range.value);
       const frame = Math.floor(second / TAPE.frameEvery);
-      byId('tape').style.setProperty('--at', second / TAPE.seconds);
-      byId('tapeTime').textContent = clock(second);
+      tape.style.setProperty('--at', second / TAPE.seconds);
       range.setAttribute('aria-valuetext', t('tapeValue', { time: clock(second) }));
+      patch('tapeTime', { textContent: clock(second) });
+      patch('tapeClock', { textContent: clock(second) });
       byId('tapeFrame').style.backgroundPosition = `${frame % TAPE.columns / (TAPE.columns - 1) * 100}% ${Math.floor(frame / TAPE.columns) / (TAPE.rows - 1) * 100}%`;
     };
-    range.addEventListener('input', render);
+    range.addEventListener('input', () => {
+      tape.dataset.live = '';
+      render();
+    });
     localeListeners.push(render);
   }
 
@@ -936,7 +1074,7 @@ rytm axis youtube`,
     const inputs = EQ.hz.map((hz, index) => {
       const band = document.createElement('label');
       const input = document.createElement('input');
-      const value = document.createElement('output');
+      const value = document.createElement('b');
       const name = document.createElement('span');
       Object.assign(input, { type: 'range', min: -EQ.limit, max: EQ.limit, step: 0.1 });
       name.textContent = label(hz);
@@ -1013,7 +1151,7 @@ rytm axis youtube`,
         video.pause();
         return;
       }
-      uncoverFilm();
+      showFilm(true);
       if (!audio) connect();
       video.muted = false;
       video.play().catch(() => {});
@@ -1046,12 +1184,21 @@ rytm axis youtube`,
     const meter = byId('meter');
     if (!meter) return;
     const buttons = [...meter.querySelectorAll('[data-meter]')];
+    let library = 'library';
+    const render = () => {
+      const used = MEMORY[library];
+      meter.style.setProperty('--used', used / MEMORY.scale);
+      patch('meterValue', { textContent: `${used} MB` });
+      patch('meterShare', { textContent: t('meterShare', { share: Math.round(used / MEMORY.chrome * 100) }) });
+      for (const button of buttons) button.setAttribute('aria-pressed', String(button.dataset.meter === library));
+    };
     for (const button of buttons) {
       button.addEventListener('click', () => {
-        meter.dataset.show = button.dataset.meter;
-        for (const other of buttons) other.setAttribute('aria-pressed', String(other === button));
+        library = button.dataset.meter;
+        render();
       });
     }
+    localeListeners.push(render);
   }
 
   function initHeader() {
@@ -1060,15 +1207,6 @@ rytm axis youtube`,
     const settle = () => header.toggleAttribute('data-stuck', window.scrollY > 32);
     window.addEventListener('scroll', settle, { passive: true });
     settle();
-  }
-
-  function initPlate() {
-    const plate = document.querySelector?.('.lit-music');
-    if (!plate) return;
-    const source = /url\("([^"]+)"\)/.exec(getComputedStyle(plate).backgroundImage);
-    const probe = new Image();
-    probe.onerror = () => { root.dataset.plate = 'missing'; };
-    if (source) probe.src = source[1];
   }
 
   function renderFeedbackFields() {
@@ -1171,10 +1309,9 @@ rytm axis youtube`,
 
   byId('langToggle').addEventListener('click', switchLang);
   initHeader();
-  initPlate();
   initMode();
-  setMode(state.mode, false);
   initFilm();
+  setMode(state.mode, false);
   initTape();
   pickScreen = initTabs('deckTabs', name => {
     state.screen = name;

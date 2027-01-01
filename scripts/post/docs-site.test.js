@@ -11,6 +11,7 @@ const html = read('index.html');
 const app = read('app.js');
 const keys = [...html.matchAll(/data-i18n="([^"]+)"/g)].map(match => match[1]);
 const issues = 'https://github.com/yebisu0529-ship-it/UltraFastYT/issues';
+const downloads = 'https://github.com/yebisu0529-ship-it/UltraFastYT/releases/download/';
 const relay = 'https://ultrafastyt-post.studioyebisu.workers.dev/';
 
 test('site uses current fallbacks and local video assets', () => {
@@ -70,12 +71,13 @@ function element(tagName) {
   };
 }
 
-function mount(status, data) {
+function mount(status, data, latest = async () => ({ ok: false, status: 403 })) {
   const copy = Object.fromEntries(keys.map(key => [key, element('span')]));
   for (const [key, node] of Object.entries(copy)) node.dataset.i18n = key;
   const nodes = {};
   for (const id of ['langToggle', 'promoVideo', 'promoSoundBtn', 'feedbackForm', 'feedbackText',
-    'feedbackSetup', 'feedbackSetupGroup', 'feedbackSubmitBtn', 'feedbackStatus']) {
+    'feedbackSetup', 'feedbackSetupGroup', 'feedbackSubmitBtn', 'feedbackStatus', 'platformSelect',
+    'primaryDownloadBtn', 'primaryDownloadMeta', 'headerDownloadBtn', 'footerDownloadBtn']) {
     assert.ok(html.includes('id="' + id + '"'), id);
     nodes[id] = copy[id] || element();
   }
@@ -107,7 +109,7 @@ function mount(status, data) {
     document, navigator: {}, URLSearchParams, AbortController, AbortSignal,
     window: { location: { search: '' }, setTimeout, clearTimeout },
     async fetch(url, options) {
-      if (url.startsWith('https://api.github.com/')) return { ok: false };
+      if (url.startsWith('https://api.github.com/')) return latest();
       requests.push({ url, ...options });
       if (data instanceof Error) throw data;
       return { status, ok: status >= 200 && status < 300, json: async () => data };
@@ -242,6 +244,45 @@ test('short padded text shows length message without calling relay or linking Is
   }
 });
 
+for (const [answer, latest] of [
+  ['status 403', async () => ({ ok: false, status: 403 })],
+  ['no answer', async () => { throw new TypeError('offline'); }],
+]) {
+  test('downloads stay direct and sized when the GitHub API gives ' + answer, async () => {
+    const page = mount(undefined, undefined, latest);
+    await new Promise(setImmediate);
+    const file = downloads + 'v0.2.5/UltraFastYT-v0.2.5-windows-x86_64.zip';
+    assert.equal(page.primaryDownloadBtn.href, file);
+    assert.equal(page.headerDownloadBtn.href, file);
+    assert.equal(page.footerDownloadBtn.href, file);
+    assert.ok(page.primaryDownloadMeta.textContent.includes('19.9 MB'));
+    for (const [platform, name, size] of [
+      ['mac-arm64', 'aarch64-apple-darwin.tar.gz', '19.5 MB'],
+      ['mac-x64', 'x86_64-apple-darwin.tar.gz', '21.0 MB'],
+      ['linux-x64', 'x86_64-unknown-linux-gnu.tar.gz', '25.6 MB'],
+    ]) {
+      page.platformSelect.value = platform;
+      page.platformSelect.fire('change');
+      assert.equal(page.primaryDownloadBtn.href, downloads + 'v0.2.5/UltraFastYT-v0.2.5-' + name);
+      assert.ok(page.primaryDownloadMeta.textContent.includes(size), platform);
+    }
+  });
+}
+
+test('a newer release from the GitHub API replaces the built-in one', async () => {
+  const name = 'UltraFastYT-v9.9.9-windows-x86_64.zip';
+  const page = mount(undefined, undefined, async () => ({
+    ok: true,
+    json: async () => [{
+      tag_name: 'v9.9.9', published_at: '2030-01-01T00:00:00Z', html_url: downloads,
+      assets: [{ name, size: 10485760, browser_download_url: downloads + 'v9.9.9/' + name }],
+    }],
+  }));
+  await new Promise(setImmediate);
+  assert.equal(page.primaryDownloadBtn.href, downloads + 'v9.9.9/' + name);
+  assert.match(page.primaryDownloadMeta.textContent, /v9\.9\.9.*10\.0 MB/);
+});
+
 const repo = file => fs.readFileSync(path.join(root, file), 'utf8');
 const constant = name => vm.runInNewContext(app.match(new RegExp('const ' + name + ' = (Object\\.freeze\\(\\{[\\s\\S]*?\\n  \\}\\));'))[1]);
 const words = constant('I18N');
@@ -303,6 +344,17 @@ test('installer options exist in the installers', () => {
       assert.ok(app.includes(`'${flag}'`), flag);
       assert.ok(source.includes(flag.startsWith('--') ? flag : '$' + flag.slice(1)), flag);
     }
+  }
+});
+
+test('the file table links straight to the files of this version without the script', () => {
+  const version = repo('Cargo.toml').match(/^version = "([^"]+)"/m)[1];
+  const links = [...html.matchAll(/data-dl-edition="(\w+)" title="([^"]+)" href="([^"]+)"/g)];
+  assert.equal(links.length, 8);
+  for (const [, edition, name, href] of links) {
+    assert.ok(name.startsWith('UltraFastYT-v' + version + '-'), name);
+    assert.equal(name.includes('-musiconly.'), edition === 'musiconly', name);
+    assert.equal(href, downloads + 'v' + version + '/' + name);
   }
 });
 
