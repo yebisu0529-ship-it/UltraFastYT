@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
@@ -39,6 +40,19 @@ test('site uses current fallbacks and local video assets', () => {
     const file = 'assets/' + name;
     assert.ok(html.includes('"' + file + '"'), file);
     assert.ok(fs.statSync(path.join(docs, file)).size > 0, file);
+  }
+  assert.match(repo('Cargo.toml'), /^license = "GPL-3\.0-only"$/m);
+  assert.match(repo('.gitattributes'), /^LICENSE text eol=lf$/m);
+  const licenseBytes = fs.readFileSync(path.join(root, 'LICENSE'));
+  assert.equal(licenseBytes.length, 35149);
+  assert.equal(
+    crypto.createHash('sha256').update(licenseBytes).digest('hex'),
+    '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986',
+  );
+  for (const file of ['docs/index.html', 'docs/app.js', 'README.md', 'README.ja.md']) {
+    const body = repo(file);
+    assert.ok(body.includes('GPL-3.0-only'), file);
+    assert.doesNotMatch(body, /GPL-3\.0-or-later|MIT License|MIT 公開|MIT source/, file);
   }
   assert.match(html, /<track kind="captions"[^>]*srclang="en"/);
 });

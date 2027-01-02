@@ -411,8 +411,10 @@ Pushing a `v*` tag builds full and Music-only archives for Windows x64, macOS Ap
 
 [@MaryCache](https://github.com/MaryCache) reviewed the [native player](https://github.com/yebisu0529-ship-it/UltraFastYT/issues/1), [audio engine and storage](https://github.com/yebisu0529-ship-it/UltraFastYT/issues/2), and [Web UI and documentation](https://github.com/yebisu0529-ship-it/UltraFastYT/issues/3). Their reports helped us find playback, synchronization, and usability problems.
 
-## License, copyright, and unofficial status
+## License, copyright, and trademarks
 
-Copyright © 2026 yebisu0529-ship-it / UltraFastYT Contributors · MIT License. See [LICENSE](LICENSE).
+Copyright © 2026-2027 Studio Yebisu / Yebisu (yebisu0529-ship-it) and UltraFastYT Contributors · Source code is licensed under the GNU General Public License v3.0 only (`GPL-3.0-only`). See [LICENSE](LICENSE).
+
+`UltraFastYT` and `Studio Yebisu`, along with the project wordmarks and application icons, are brand identifiers of Studio Yebisu. `GPL-3.0-only` grants copyright permissions for the software (including verbatim redistribution under GPL-3.0) and does not grant trademark rights to market or present modified forks as official `UltraFastYT` or `Studio Yebisu` releases beyond uses permitted by applicable law.
 
 UltraFastYT is an independent, unofficial client. It is not affiliated with YouTube, YouTube Music, or Google LLC.

@@ -411,8 +411,10 @@ Windows では `scripts/package.ps1`、macOS と Linux では `bash scripts/pack
 
 [@MaryCache](https://github.com/MaryCache) さんが[ネイティブプレイヤー](https://github.com/yebisu0529-ship-it/UltraFastYT/issues/1)、[音声エンジンとストレージ](https://github.com/yebisu0529-ship-it/UltraFastYT/issues/2)、[Web UIとドキュメント](https://github.com/yebisu0529-ship-it/UltraFastYT/issues/3)をレビューし、再生や同期、操作性の問題を報告してくれました。
 
-## ライセンス・著作権・非公式クライアントについて
+## ライセンス・著作権・商標・非公式クライアントについて
 
-Copyright © 2026 yebisu0529-ship-it / UltraFastYT Contributors · MIT License。詳細は [LICENSE](LICENSE) を参照してください。
+Copyright © 2026-2027 Studio Yebisu / Yebisu (yebisu0529-ship-it) and UltraFastYT Contributors · ソースコードは GNU General Public License v3.0 のみ (`GPL-3.0-only`) で公開しています。詳細は [LICENSE](LICENSE) を参照してください。
+
+`UltraFastYT` と `Studio Yebisu` の名称、ロゴ、アプリアイコンは Studio Yebisu のブランド表示です。`GPL-3.0-only` はソフトウェアに対する著作権上の許諾 (GPL-3.0 に従った無改変での再配布を含む) を与えるものであり、適用法で認められる範囲を超えて改変フォークを公式の `UltraFastYT` または `Studio Yebisu` 製品として配布・表示する商標権を許諾するものではありません。
 
 UltraFastYT は独立して開発されている非公式クライアントです。YouTube、YouTube Music、Google LLC との提携関係はありません。
