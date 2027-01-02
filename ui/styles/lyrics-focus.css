@@ -1,0 +1,141 @@
+/* Synced lyrics: one line holds the eye, the text around it stays still, and one tap leads back to it.
+   Loaded after kodama.css. */
+
+.lyrics-host {
+  position: relative;
+  container: lyrics-host / inline-size;
+}
+
+/* Reserve space inside the scrollable content. Padding on the viewport would
+   stop the flex item from shrinking when the window gets shorter. */
+.lyrics-scroller.lyrics-synced {
+  --lyric-size: calc(clamp(17px, 6.6cqi, 21px) * var(--lyric-scale, 1));
+  --lyric-ahead: var(--text-secondary);
+  --lyric-behind: var(--text-muted);
+  padding-block: 0;
+  min-height: 0;
+}
+
+.lyrics-scroller.lyrics-synced > .lyric-item:first-child {
+  margin-block-start: var(--lyric-lead, 28px);
+}
+
+.lyrics-scroller.lyrics-synced > .lyric-item:last-child {
+  margin-block-end: var(--lyric-tail, 96px);
+}
+
+.lyrics-scroller.lyrics-synced.lyrics-focus-on {
+  --lyric-ahead: var(--text-muted);
+}
+
+/* Every row keeps one size and weight, so a line change repaints colour and never moves the text.
+   The second selector outranks the smaller focus-mode rows of kodama.css. */
+.lyrics-scroller.lyrics-synced .lyric-item,
+.lyrics-scroller.lyrics-synced.lyrics-focus-on .lyric-item:not(.active) {
+  font-size: var(--lyric-size);
+  font-weight: 600;
+  color: var(--lyric-tone, var(--lyric-ahead));
+}
+
+.lyrics-scroller.lyrics-synced .lyric-item.past {
+  --lyric-tone: var(--lyric-behind);
+}
+
+.lyrics-scroller.lyrics-synced .lyric-item:is(.active, .upnext, :focus-visible) {
+  --lyric-tone: var(--text-primary);
+}
+
+.lyrics-scroller.lyrics-synced .lyric-item.upnext {
+  border-inline-start-color: color-mix(in srgb, var(--text-primary) 40%, transparent);
+}
+
+@media (hover: hover) {
+  .lyrics-scroller.lyrics-synced .lyric-item:hover {
+    --lyric-tone: var(--text-primary);
+  }
+}
+
+.lyrics-scroller.lyrics-synced .lyric-translation {
+  font-size: 0.66em;
+  color: inherit;
+}
+
+.lyrics-scroller.lyrics-synced .lyric-item.active .lyric-translation {
+  color: var(--text-secondary);
+}
+
+.lyrics-scroller .lyrics-plain {
+  font-size: calc(15px * var(--lyric-scale, 1));
+}
+
+.lyrics-host > .lyrics-return {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: 16px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  max-width: calc(100% - 32px);
+  min-height: 34px;
+  margin-inline: auto;
+  padding: 6px 14px 6px 12px;
+  border: 1px solid var(--border-accent);
+  border-radius: var(--radius-pill);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  box-shadow: var(--shadow-card);
+}
+
+/* The display above would otherwise show a control that lyrics.js has hidden. */
+.lyrics-host > .lyrics-return[hidden] {
+  display: none;
+}
+
+.lyrics-host > .lyrics-return:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent-luminous);
+}
+
+.lyrics-host > .lyrics-return::before {
+  content: "";
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 2px 0 0 2px;
+  transform: translateY(2px) rotate(45deg);
+}
+
+.lyrics-host > .lyrics-return[data-direction="down"]::before {
+  transform: translateY(-2px) rotate(225deg);
+}
+
+@media (pointer: coarse) {
+  .lyrics-host > .lyrics-return {
+    min-height: 44px;
+    padding-inline: 16px 18px;
+  }
+}
+
+@container lyrics-host (max-width: 380px) {
+  .lyrics-header {
+    gap: 6px 8px;
+    padding-bottom: 8px;
+    margin-bottom: 6px;
+  }
+
+  .lyrics-header .tag-pill:not(.lyrics-section-pill) {
+    display: none;
+  }
+
+  .lyrics-scroller.lyrics-synced {
+    gap: 14px;
+    padding-inline: 4px;
+  }
+}

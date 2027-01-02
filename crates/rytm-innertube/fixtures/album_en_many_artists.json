@@ -1,0 +1,100 @@
+{
+ "contents": {
+  "twoColumnBrowseResultsRenderer": {
+   "secondaryContents": {
+    "sectionListRenderer": {
+     "contents": [
+      {
+       "musicShelfRenderer": {
+        "contents": [
+         {"musicResponsiveListItemRenderer": {"overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchEndpoint": {"videoId": "QpOkxBeng2I", "playlistId": "OLAK5uy_kJsSu1D3gBJdjd3XSMD2Fl1gzBdzgJuLQ", "index": 0, "playlistSetVideoId": "7F796457CC8FA475", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}}}}}}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Black Panther", "navigationEndpoint": {"watchEndpoint": {"videoId": "QpOkxBeng2I", "playlistId": "OLAK5uy_kJsSu1D3gBJdjd3XSMD2Fl1gzBdzgJuLQ", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Kendrick Lamar", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCprAFmT0C6O4X0ToEXpeFTQ", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "7M plays"}]}}}], "fixedColumns": [{"musicResponsiveListItemFixedColumnRenderer": {"text": {"runs": [{"text": "2:11"}]}}}], "badges": [{"musicInlineBadgeRenderer": {"icon": {"iconType": "MUSIC_EXPLICIT_BADGE"}}}], "playlistItemData": {"playlistSetVideoId": "7F796457CC8FA475", "videoId": "QpOkxBeng2I"}, "index": {"runs": [{"text": "1"}]}}},
+         {"musicResponsiveListItemRenderer": {"overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchEndpoint": {"videoId": "JQbjS0_ZfJ0", "playlistId": "OLAK5uy_kJsSu1D3gBJdjd3XSMD2Fl1gzBdzgJuLQ", "index": 1, "playlistSetVideoId": "D5CDEBA39142EA7B", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_OMV"}}}}}}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "All The Stars (From \"Black Panther: The Album\")", "navigationEndpoint": {"watchEndpoint": {"videoId": "JQbjS0_ZfJ0", "playlistId": "OLAK5uy_kJsSu1D3gBJdjd3XSMD2Fl1gzBdzgJuLQ", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_OMV"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Kendrick Lamar", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCprAFmT0C6O4X0ToEXpeFTQ", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": " & "}, {"text": "SZA", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCeKDV9JgivrXehVluw5bKFA", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "1.3B plays"}]}}}], "fixedColumns": [{"musicResponsiveListItemFixedColumnRenderer": {"text": {"runs": [{"text": "3:53"}]}}}], "badges": [{"musicInlineBadgeRenderer": {"icon": {"iconType": "MUSIC_EXPLICIT_BADGE"}}}], "playlistItemData": {"playlistSetVideoId": "D5CDEBA39142EA7B", "videoId": "JQbjS0_ZfJ0"}, "index": {"runs": [{"text": "2"}]}}},
+         {"musicResponsiveListItemRenderer": {"overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchEndpoint": {"videoId": "rAAdQQhEc2I", "playlistId": "OLAK5uy_kJsSu1D3gBJdjd3XSMD2Fl1gzBdzgJuLQ", "index": 2, "playlistSetVideoId": "90EA49734104AB0C", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}}}}}}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "X", "navigationEndpoint": {"watchEndpoint": {"videoId": "rAAdQQhEc2I", "playlistId": "OLAK5uy_kJsSu1D3gBJdjd3XSMD2Fl1gzBdzgJuLQ", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "ScHoolboy Q", "navigationEndpoint": {"browseEndpoint": {"browseId": "UC40b2qG4-4d2kwseUrMIW1Q", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": ", "}, {"text": "2 Chainz", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCvNe1IHe_tf5g-J-jZF0ERQ", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": " & "}, {"text": "Saudi", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCPpd-lsh28b2fwio77eNXmw", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "26M plays"}]}}}], "fixedColumns": [{"musicResponsiveListItemFixedColumnRenderer": {"text": {"runs": [{"text": "4:28"}]}}}], "badges": [{"musicInlineBadgeRenderer": {"icon": {"iconType": "MUSIC_EXPLICIT_BADGE"}}}], "playlistItemData": {"playlistSetVideoId": "90EA49734104AB0C", "videoId": "rAAdQQhEc2I"}, "index": {"runs": [{"text": "3"}]}}},
+         {"musicResponsiveListItemRenderer": {"overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchEndpoint": {"videoId": "VwAnsAUYnw4", "playlistId": "OLAK5uy_kJsSu1D3gBJdjd3XSMD2Fl1gzBdzgJuLQ", "index": 8, "playlistSetVideoId": "9A097ED585114BA4", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_OMV"}}}}}}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "King's Dead", "navigationEndpoint": {"watchEndpoint": {"videoId": "VwAnsAUYnw4", "playlistId": "OLAK5uy_kJsSu1D3gBJdjd3XSMD2Fl1gzBdzgJuLQ", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_OMV"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Jay Rock", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCiKRoVXKO9Fzrjo4eO-XDDQ", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": ", "}, {"text": "Kendrick Lamar", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCprAFmT0C6O4X0ToEXpeFTQ", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": ", "}, {"text": "Future", "navigationEndpoint": {"browseEndpoint": {"browseId": "UC1_liDR4fRFJgH4HoJeV8cw", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": " & "}, {"text": "James Blake", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCx90L12QXzc18AGYFRof-EA", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "248M plays"}]}}}], "fixedColumns": [{"musicResponsiveListItemFixedColumnRenderer": {"text": {"runs": [{"text": "3:46"}]}}}], "badges": [{"musicInlineBadgeRenderer": {"icon": {"iconType": "MUSIC_EXPLICIT_BADGE"}}}], "playlistItemData": {"playlistSetVideoId": "9A097ED585114BA4", "videoId": "VwAnsAUYnw4"}, "index": {"runs": [{"text": "9"}]}}}
+        ]
+       }
+      },
+      {
+       "musicCarouselShelfRenderer": {
+        "header": {
+         "musicCarouselShelfBasicHeaderRenderer": {
+          "title": {"runs": [{"text": "Other versions"}]},
+          "headerStyle": "MUSIC_CAROUSEL_SHELF_BASIC_HEADER_STYLE_DEFAULT"
+         }
+        },
+        "contents": [
+         {"musicTwoRowItemRenderer": {"thumbnailRenderer": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/7KEW0KKIdZ4O7ot81fpmFLf0vlkvw77SEYCf-cN69rObpCTWERNWbFWbloPsjshSku_qSaBrWWojegKbRA=w226-h226-l90-rj", "width": 226, "height": 226}, {"url": "https://yt3.googleusercontent.com/7KEW0KKIdZ4O7ot81fpmFLf0vlkvw77SEYCf-cN69rObpCTWERNWbFWbloPsjshSku_qSaBrWWojegKbRA=w544-h544-l90-rj", "width": 544, "height": 544}]}}}, "aspectRatio": "MUSIC_TWO_ROW_ITEM_THUMBNAIL_ASPECT_RATIO_SQUARE", "title": {"runs": [{"text": "Black Panther The Album Music From And Inspired By", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_268SxYCSXBS", "params": "ggMrGilPTEFLNXV5X21CdW5zTjRkSnRRUERTOG9JQmRHVS0xTUF0aXN3SmdKbw%3D%3D", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}}]}, "subtitle": {"runs": [{"text": "Album"}, {"text": " • "}, {"text": "Kendrick Lamar", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCprAFmT0C6O4X0ToEXpeFTQ", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": " & "}, {"text": "SZA", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCeKDV9JgivrXehVluw5bKFA", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}]}, "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_268SxYCSXBS", "params": "ggMrGilPTEFLNXV5X21CdW5zTjRkSnRRUERTOG9JQmRHVS0xTUF0aXN3SmdKbw%3D%3D", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}, "thumbnailOverlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "OLAK5uy_mBunsN4dJtQPDS8oIBdGU-1MAtiswJgJo"}}}}}}}}
+        ]
+       }
+      }
+     ]
+    }
+   },
+   "tabs": [
+    {
+     "tabRenderer": {
+      "content": {
+       "sectionListRenderer": {
+        "contents": [
+         {
+          "musicResponsiveHeaderRenderer": {
+           "thumbnail": {
+            "musicThumbnailRenderer": {
+             "thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/7WL2nSAzkdfNf9o9MJzGv8zXYqT46XSEnhHWAPr7UPMKT3INypOyAT-m2fo0qlTBRG2C47BBZz5oAqHvNQ=w60-h60-l90-rj", "width": 60, "height": 60}, {"url": "https://yt3.googleusercontent.com/7WL2nSAzkdfNf9o9MJzGv8zXYqT46XSEnhHWAPr7UPMKT3INypOyAT-m2fo0qlTBRG2C47BBZz5oAqHvNQ=w544-h544-l90-rj", "width": 544, "height": 544}]}
+            }
+           },
+           "buttons": [
+            {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "OLAK5uy_kJsSu1D3gBJdjd3XSMD2Fl1gzBdzgJuLQ"}}}},
+            {
+             "menuRenderer": {
+              "items": [
+               {"menuNavigationItemRenderer": {"text": {"runs": [{"text": "Shuffle play"}]}, "icon": {"iconType": "MUSIC_SHUFFLE"}, "navigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "OLAK5uy_kJsSu1D3gBJdjd3XSMD2Fl1gzBdzgJuLQ", "params": "wAEB8gECKAE%3D"}}}},
+               {"menuNavigationItemRenderer": {"text": {"runs": [{"text": "Start mix"}]}, "icon": {"iconType": "MIX"}, "navigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "RDAMPLOLAK5uy_kJsSu1D3gBJdjd3XSMD2Fl1gzBdzgJuLQ", "params": "wAEB"}}}},
+               {"menuNavigationItemRenderer": {"text": {"runs": [{"text": "Go to artist"}]}, "icon": {"iconType": "ARTIST"}, "navigationEndpoint": {"browseEndpoint": {"browseId": "UCprAFmT0C6O4X0ToEXpeFTQ", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}}
+              ]
+             }
+            }
+           ],
+           "title": {"runs": [{"text": "Black Panther The Album Music From And Inspired By"}]},
+           "subtitle": {"runs": [{"text": "Album"}, {"text": " • "}, {"text": "2018"}]},
+           "straplineTextOne": {"runs": [{"text": "Kendrick Lamar", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCprAFmT0C6O4X0ToEXpeFTQ", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": " & "}, {"text": "SZA", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCeKDV9JgivrXehVluw5bKFA", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}]},
+           "subtitleBadge": [
+            {
+             "musicInlineBadgeRenderer": {
+              "icon": {
+               "iconType": "MUSIC_EXPLICIT_BADGE"
+              }
+             }
+            }
+           ],
+           "description": {
+            "musicDescriptionShelfRenderer": {
+             "description": {"runs": [{"text": "The soundtrack for the 2018 American sup…"}]},
+             "straplineBadge": [
+              {
+               "musicInlineBadgeRenderer": {
+                "icon": {
+                 "iconType": "MUSIC_EXPLICIT_BADGE"
+                }
+               }
+              }
+             ]
+            }
+           },
+           "secondSubtitle": {"runs": [{"text": "14 songs"}, {"text": " • "}, {"text": "49 minutes"}]}
+          }
+         }
+        ]
+       }
+      }
+     }
+    }
+   ]
+  }
+ },
+ "microformat": {
+  "microformatDataRenderer": {
+   "urlCanonical": "https://music.youtube.com/playlist?list=OLAK5uy_kJsSu1D3gBJdjd3XSMD2Fl1gzBdzgJuLQ"
+  }
+ }
+}

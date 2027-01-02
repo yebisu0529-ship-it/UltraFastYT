@@ -1,0 +1,28 @@
+{
+ "contents": {
+  "tabbedSearchResultsRenderer": {
+   "tabs": [
+    {
+     "tabRenderer": {
+      "content": {
+       "sectionListRenderer": {
+        "contents": [
+         {
+          "musicShelfRenderer": {
+           "title": {"runs": [{"text": "アルバム"}]},
+           "contents": [
+            {"musicResponsiveListItemRenderer": {"thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/4FbhnxMzqgFg7zYBz-vh8YmJBBz3lxbt-osyL1nZyy6L_vdKQmk-3F9BFUGInKj4P91yYl6mYngXAN-auA=w60-h60-l90-rj", "width": 60, "height": 60}, {"url": "https://yt3.googleusercontent.com/4FbhnxMzqgFg7zYBz-vh8YmJBBz3lxbt-osyL1nZyy6L_vdKQmk-3F9BFUGInKj4P91yYl6mYngXAN-auA=w544-h544-l90-rj", "width": 544, "height": 544}]}}}, "overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "OLAK5uy_k86HOgPkEA7HHDgC57CRsrmdNpzzpusH4"}}}}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "春が灯り - When Spring Glows"}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "シングル"}, {"text": " • "}, {"text": "米津玄師", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCC_OGcKdYY-aWFvVMFVGbzw", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": " • "}, {"text": "2026年"}]}}}], "badges": [{"textBadgeRenderer": {"label": {"runs": [{"text": "新着"}]}, "textColor": 4278387459, "borderColor": 2868903935}}], "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_ipuNgUBADKP", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}}},
+            {"musicResponsiveListItemRenderer": {"thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/q9Lyw1VlID5yZOpLSw-LPPTdXYmvtvlO1qM4d3zd4k84UOzQKCA_-YIHJPDh2XJR-R9Gko1DXoE0Piql=w60-h60-l90-rj", "width": 60, "height": 60}, {"url": "https://yt3.googleusercontent.com/q9Lyw1VlID5yZOpLSw-LPPTdXYmvtvlO1qM4d3zd4k84UOzQKCA_-YIHJPDh2XJR-R9Gko1DXoE0Piql=w544-h544-l90-rj", "width": 544, "height": 544}]}}}, "overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"commandMetadata": {"interactionLoggingCommandMetadata": {"screenVisualElement": {"uiType": 214295}}}, "showDialogCommand": {"panelLoadingStrategy": {"requestTemplate": {"panelId": "PApremium_upsell", "params": "igkCCA0%3D"}, "screenVe": 214295}}}}}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "BOOTLEG"}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "アルバム"}, {"text": " • "}, {"text": "米津玄師", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCC_OGcKdYY-aWFvVMFVGbzw", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": " • "}, {"text": "2017年"}]}}}], "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_kH0IloslCQi", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}}},
+            {"musicResponsiveListItemRenderer": {"thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/x35pQltTJ4MZULsMAfNdNKR5jIytavtdWSw_Jdregx3UXx9vzLcO2miKFIMC80iUcCauihe0tV_WFrLbyw=w60-h60-l90-rj", "width": 60, "height": 60}, {"url": "https://yt3.googleusercontent.com/x35pQltTJ4MZULsMAfNdNKR5jIytavtdWSw_Jdregx3UXx9vzLcO2miKFIMC80iUcCauihe0tV_WFrLbyw=w544-h544-l90-rj", "width": 544, "height": 544}]}}}, "overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "OLAK5uy_lviMPh30cOC0O2bDh0OvHLbf2dysSU1LU"}}}}}}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "YANKEE"}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "アルバム"}, {"text": " • "}, {"text": "米津玄師", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCC_OGcKdYY-aWFvVMFVGbzw", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": " • "}, {"text": "2014年"}]}}}], "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_NnSQrGZDyMk", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}}}
+           ]
+          }
+         }
+        ]
+       }
+      }
+     }
+    }
+   ]
+  }
+ }
+}
